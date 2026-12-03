@@ -12,6 +12,7 @@
 //! pattern `App<D>` itself already uses.
 
 pub mod share;
+pub mod social;
 pub mod state;
 pub mod watch;
 
@@ -22,7 +23,7 @@ use axum::{
     Json, Router,
 };
 use holochain_moq_app::{App, AppState};
-use holochain_moq_node::SessionDirectory;
+use holochain_moq_node::{SessionDirectory, SocialDirectory};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -41,6 +42,9 @@ pub struct AppHandle<D: SessionDirectory + Send + Sync + 'static> {
     /// Who owns the active watch (its id, token hash, and owner-attendance clock); see
     /// [`crate::ownership`]. A std mutex, held only for short, non-awaiting sections.
     pub watches: Arc<std::sync::Mutex<crate::ownership::WatchRegistry>>,
+    /// Optional durable social directory (`moq_social` DNA). `None` when running against a
+    /// directory-only installation; social routes return 503 rather than simulated data.
+    pub social: Option<Arc<dyn SocialDirectory>>,
 }
 
 impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
@@ -50,6 +54,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
             liveness: self.liveness.clone(),
             lifecycle: self.lifecycle.clone(),
             watches: self.watches.clone(),
+            social: self.social.clone(),
         }
     }
 }
@@ -62,7 +67,13 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             liveness: Arc::new(Liveness::new()),
             lifecycle,
             watches: Arc::default(),
+            social: None,
         }
+    }
+
+    pub fn with_social(mut self, social: Arc<dyn SocialDirectory>) -> Self {
+        self.social = Some(social);
+        self
     }
 
     /// The watch registry. A poisoned lock only means another request panicked mid-update of
@@ -366,6 +377,13 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -472,6 +490,35 @@ pub fn router_with_policy<D: SessionDirectory + Send + Sync + 'static>(
         .route(
             "/api/watch/video",
             get(crate::video_ws::get_watch_video::<D>),
+        )
+        // Durable social-plane routes (Phase 5, backed by moq_social DNA).
+        .route(
+            "/api/social/profiles/{agent}",
+            get(social::get_profile::<D>),
+        )
+        .route("/api/social/profile", post(social::post_profile::<D>))
+        .route("/api/social/follows/{agent}", get(social::get_follows::<D>))
+        .route(
+            "/api/social/follow/{broadcaster}",
+            post(social::post_follow::<D>).delete(social::delete_follow::<D>),
+        )
+        .route(
+            "/api/social/categories/{slug}",
+            get(social::get_category_channels::<D>)
+                .post(social::post_category::<D>)
+                .delete(social::delete_category::<D>),
+        )
+        .route(
+            "/api/social/moderation/{broadcaster}",
+            get(social::get_moderation::<D>),
+        )
+        .route(
+            "/api/social/moderators/{target}",
+            post(social::post_moderator::<D>).delete(social::delete_moderator::<D>),
+        )
+        .route(
+            "/api/social/bans/{target}",
+            post(social::post_ban::<D>).delete(social::delete_ban::<D>),
         )
         .with_state(handle)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))

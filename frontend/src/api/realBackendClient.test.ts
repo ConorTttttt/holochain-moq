@@ -79,7 +79,7 @@ describe('RealBackendClient', () => {
     assert.equal(seen.length, 2);
     assert.equal(seen[0].url, 'http://127.0.0.1:4480/api/state');
     assert.equal(seen[0].auth, 'Bearer secret-token-123');
-    assert.equal(seen[1].url, 'http://127.0.0.1:4480/api/watches/watch-42/stop');
+    assert.equal(seen[1].url, 'http://127.0.0.1:4480/api/watch/watch-42/stop');
     assert.equal(seen[1].method, 'POST');
     assert.equal(seen[1].auth, 'Bearer secret-token-123');
   });

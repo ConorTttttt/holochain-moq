@@ -161,7 +161,7 @@ export class RealBackendClient {
 
   stopWatch(watchId: string, watchToken: string): Promise<AppStateView> {
     return this.requestJson<AppStateView>(
-      `/api/watches/${encodeURIComponent(watchId)}/stop`,
+      `/api/watch/${encodeURIComponent(watchId)}/stop`,
       {
         method: 'POST',
         headers: {

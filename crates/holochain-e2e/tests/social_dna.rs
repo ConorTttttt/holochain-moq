@@ -919,3 +919,122 @@ async fn social_dna_persists_across_conductor_restart() {
         .await;
     assert_eq!(followers, vec![bob_key.clone()]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dual_role_bridge_connects_directory_and_social_cells_with_preserved_identity() {
+    use holochain_moq_hdk_bridge::{ConductorConfig, HolochainSocialDirectory};
+    use holochain_moq_node::{PeerDirectory, SocialDirectory};
+    use holochain_moq_protocol::ChannelProfile as ProtocolProfile;
+    use std::net::SocketAddr;
+
+    let dir_dna = SweetDnaFile::from_bundle(&directory_dna_path())
+        .await
+        .expect("moq_directory.dna should exist");
+    let social_dna = SweetDnaFile::from_bundle(&social_dna_path())
+        .await
+        .expect("moq_social.dna should exist");
+    assert_eq!(dir_dna.dna_hash().to_string(), BASELINE_DIRECTORY_DNA_HASH);
+
+    let dir_role = dir_dna.dna_hash().to_string();
+    let social_role = social_dna.dna_hash().to_string();
+
+    let mut conductors = SweetConductorBatch::standard(2).await;
+    let apps = conductors
+        .setup_app("moq-dual-role-test", &[dir_dna, social_dna])
+        .await
+        .unwrap();
+    let apps_vec = apps.into_inner();
+    let alice_cells = apps_vec[0].cells();
+    let bob_cells = apps_vec[1].cells();
+    // Both roles share the exact same AgentPubKey and preserve the moq_directory CellId.
+    assert_eq!(alice_cells[0].agent_pubkey(), alice_cells[1].agent_pubkey());
+    assert_eq!(
+        alice_cells[0].cell_id().dna_hash().to_string(),
+        BASELINE_DIRECTORY_DNA_HASH
+    );
+    conductors.exchange_peer_info().await;
+
+    let admin0 = conductors[0]
+        .get_arbitrary_admin_websocket_port()
+        .expect("admin port 0");
+    let admin1 = conductors[1]
+        .get_arbitrary_admin_websocket_port()
+        .expect("admin port 1");
+
+    let mut cfg0 = ConductorConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], admin0)),
+        "moq-dual-role-test",
+    );
+    cfg0.role_name = dir_role.clone();
+    let (alice_dir, alice_social) =
+        HolochainSocialDirectory::connect_dual_role(cfg0, social_role.clone())
+            .await
+            .expect("connect Alice dual-role bridge");
+
+    let mut cfg1 = ConductorConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], admin1)),
+        "moq-dual-role-test",
+    );
+    cfg1.role_name = dir_role;
+    let (bob_dir, bob_social) =
+        HolochainSocialDirectory::connect_dual_role(cfg1, social_role)
+            .await
+            .expect("connect Bob dual-role bridge");
+
+    let alice_id = alice_dir.local_identity().await.unwrap();
+    let bob_id = bob_dir.local_identity().await.unwrap();
+    assert_eq!(alice_id, alice_social.local_identity().await.unwrap());
+    assert_eq!(bob_id, bob_social.local_identity().await.unwrap());
+
+    let published = alice_social
+        .publish_profile(ProtocolProfile {
+            display_name: "Alice Bridge".into(),
+            bio: "Dual-role conductor bridge".into(),
+            avatar_url: Some("https://example.com/bridge.png".into()),
+        })
+        .await
+        .expect("publish profile over HDK bridge");
+    assert_eq!(published.agent, alice_id);
+
+    alice_social
+        .set_channel_category("holochain-p2p")
+        .await
+        .expect("set category over HDK bridge");
+    bob_social
+        .follow_channel(&alice_id)
+        .await
+        .expect("follow over HDK bridge");
+    alice_social
+        .assign_moderator(&bob_id)
+        .await
+        .expect("assign moderator over HDK bridge");
+
+    await_consistency_s(60, [&alice_cells[1], &bob_cells[1]])
+        .await
+        .unwrap();
+
+    let fetched = bob_social
+        .get_latest_profile(&alice_id)
+        .await
+        .expect("get_latest_profile")
+        .expect("profile should be visible to Bob");
+    assert_eq!(fetched.display_name, "Alice Bridge");
+
+    let cat_channels = bob_social
+        .get_channels_by_category("holochain-p2p")
+        .await
+        .expect("get_channels_by_category");
+    assert_eq!(cat_channels, vec![alice_id.clone()]);
+
+    let alice_follows = alice_social
+        .get_follow_lists(&alice_id)
+        .await
+        .expect("get_follow_lists");
+    assert_eq!(alice_follows.followers, vec![bob_id.clone()]);
+
+    let mod_lists = bob_social
+        .get_moderation_lists(&alice_id)
+        .await
+        .expect("get_moderation_lists");
+    assert_eq!(mod_lists.moderators, vec![bob_id]);
+}

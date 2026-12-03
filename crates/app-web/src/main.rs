@@ -21,8 +21,10 @@ mod wire;
 use anyhow::{Context, Result};
 use clap::Parser;
 use holochain_moq_app::App;
-use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory};
-use holochain_moq_node::RealtimeNode;
+use holochain_moq_hdk_bridge::{
+    ConductorConfig, HolochainPeerDirectory, HolochainSocialDirectory, DEFAULT_SOCIAL_ROLE_NAME,
+};
+use holochain_moq_node::{RealtimeNode, SocialDirectory};
 use holochain_moq_realtime::AdmissionSigner;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -61,6 +63,12 @@ struct Args {
     /// The installed app id of the moq_directory hApp.
     #[arg(long, default_value = "moq_directory")]
     app_id: String,
+    /// Optional installed app id hosting the `moq_social` DNA (defaults to `--app-id`).
+    #[arg(long)]
+    social_app_id: Option<String>,
+    /// Role name of the `moq_social` DNA cell.
+    #[arg(long, default_value = DEFAULT_SOCIAL_ROLE_NAME)]
+    social_role: String,
     /// Address the local HTTP control surface listens on. Loopback by default; binding
     /// anywhere else exposes an *unauthenticated* control interface (it can start/stop
     /// sharing and choose who may watch a private session) - see the README before
@@ -86,7 +94,8 @@ async fn main() -> Result<()> {
     // conductor, construct the existing Holochain-backed directory, load identity, reach
     // `Ready`. Identity provisioning and conductor/sandbox bootstrapping stay outside
     // this binary, exactly as they do for `holochain-moq-app`.
-    let directory = HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id))
+    let directory =
+        HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id.clone()))
         .await
         .context("connecting to the Holochain conductor")?;
     // Stage 15.2: how a browser Watch proves *this process's own* Holochain identity to a
@@ -111,7 +120,24 @@ async fn main() -> Result<()> {
     app.connect().await.context("loading the local identity")?;
     tracing::info!(agent = %app.agent().await?, "connected and ready");
 
-    let handle = routes::AppHandle::new(app);
+    let mut handle = routes::AppHandle::new(app);
+    let mut social_cfg = ConductorConfig::new(
+        args.admin,
+        args.social_app_id.unwrap_or_else(|| args.app_id.clone()),
+    );
+    social_cfg.role_name = args.social_role;
+    match HolochainSocialDirectory::connect(social_cfg).await {
+        Ok(social) => {
+            tracing::info!("connected to durable social DNA (moq_social)");
+            let social: Arc<dyn SocialDirectory> = Arc::new(social);
+            handle = handle.with_social(social);
+        }
+        Err(err) => {
+            tracing::warn!(
+                "moq_social DNA not connected ({err}); /api/social/* routes will return 503"
+            );
+        }
+    }
     // A Watch whose page went away is left, not kept alive forever (Stage 15.3).
     routes::spawn_abandoned_watch_watchdog(
         handle.clone(),
