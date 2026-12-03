@@ -27,3 +27,18 @@ Before the initial-buffer refinement, the sequential realtime and native audio t
 The initial candidate made a short AV1 test's deferred second viewer lose frames from the startup buffer. The refinement restores initial buffering while retaining the age budget during consumption. All four real AV1 transport tests, including the deferred two-viewer test, passed after the refinement. All five AV1 keyframe recovery tests and the original sustained-slow assertion also passed in the refined run. The earlier traced and concurrent failures leave transport stress acceptance open.
 
 The candidate bounds the local queued age span during live consumption and removes a subscriber-side head-of-line wait when newer data has arrived. It leaves upstream MoQ publisher pending-task limits and exact QUIC/OS buffering measurements open. A complete end-to-end bound under constrained transport requires a per-session upstream scheduling and cancellation budget, plus measurements under paced, lossy and bandwidth-limited links. Leave the original fanout assertions in place.
+
+## Stress follow-up on 87f40ed
+
+The unchanged fanout test passed all 15 repeats. Six quiet runs used both two and four Tokio workers. Three further runs used four workers with upstream stream tracing. Six CPU-contention runs pinned the test and its two Tokio workers to two logical CPUs, held one of those CPUs busy with a disposable hashing process, and split repeats equally between quiet and traced runs.
+
+| Condition | Pass | Largest sequence gap | Largest delivered age | Peak queue after pop | Peak traced stream backlog |
+|---|---:|---:|---:|---:|---:|
+| Quiet loopback, two and four workers | 6/6 | 252 | 503 ms | 250 objects / 8,500 bytes | Unmeasured |
+| Traced loopback, four workers | 3/3 | 252 | 503 ms | 250 objects / 8,500 bytes | 4 streams / 132 payload bytes |
+| Two CPUs with a busy worker, quiet | 3/3 | 253 | 509 ms | 243 objects / 8,064 bytes | Unmeasured |
+| Two CPUs with a busy worker, traced | 3/3 | 254 | 511 ms | 234 objects / 7,888 bytes | 6 streams / 204 payload bytes |
+
+The table reports maxima across each set. Every pass includes the original fast-viewer progress and zero application-overflow assertions, and the original slow-viewer eviction assertion. Use `TOKIO_WORKER_THREADS=2` or `4` with the command above. For the contention runs, use `taskset` to pin the test to two allowed CPUs, start a CPU load on the first CPU, and terminate that load after the test. Raw local evidence is under `/tmp/moq-stress-followup-SfHZVi` and `/tmp/moq-stress-cpu-c_0e6xgo`.
+
+The earlier overflow-count failure did not reproduce under these tested loads. This closes the repeatable loopback CPU stress check for this candidate. Lossy and bandwidth-limited links, upstream task limits and aggregate QUIC buffering remain outside these measurements.
