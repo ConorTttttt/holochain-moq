@@ -110,7 +110,7 @@ async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
         ));
     }
 
-    let (source, video) = match build_video_source(&req.source) {
+    let (source, video) = match build_video_source(&req.source, handle.synthetic_profile) {
         Ok(v) => v,
         Err(e) => {
             ensure_ready(&mut app).await;

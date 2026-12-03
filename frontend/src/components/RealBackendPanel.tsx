@@ -23,6 +23,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { RealBackendClient } from '../api/realBackendClient';
+import { playWatchVideo } from '../api/watchVideo';
 import {
   AppStateView,
   DurableChannelProfile,
@@ -55,8 +56,6 @@ interface RealBackendPanelProps {
   onSelectAppView: (view: AppView) => void;
   onSwitchToSimulation: () => void;
 }
-
-const AV1_CODEC = 'av01.0.08M.08';
 
 function formatElapsedSeconds(createdAtSec: number | null, nowMs: number): string {
   if (!createdAtSec) return '00:00';
@@ -249,128 +248,32 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
     return () => window.clearInterval(id);
   }, [refresh]);
 
-  // Connect real AV1 WebSocket video stream when watching
-  const isWatching = appState?.state === 'watching';
-  const activeWatchId = appState?.watch?.watch_id ?? null;
+  const watch = appState?.state === 'watching' ? appState.watch : null;
+  const activeWatchId = watch?.finished ? null : watch?.watch_id ?? null;
 
   useEffect(() => {
-    if (!isWatching || !activeWatchId || !watchTokenRef.current) {
+    const token = watchTokenRef.current;
+    if (!activeWatchId || !token) {
       setVideoStatus('Idle');
       return;
     }
-    if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
-      setVideoStatus('WebCodecs VideoDecoder unavailable in this browser');
-      return;
-    }
 
-    let closed = false;
-    let decoder: VideoDecoder | null = null;
-    let currentEpoch = 0;
-    let waitingForKey = true;
-
-    const resetDecoder = () => {
-      if (decoder && decoder.state !== 'closed') {
-        try {
-          decoder.close();
-        } catch {
-          // ignore
+    return playWatchVideo({
+      url: client.videoWebSocketUrl(),
+      token,
+      ownsWatch: () => watchTokenRef.current === token,
+      drawFrame(frame) {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
         }
-      }
-      waitingForKey = true;
-      decoder = new VideoDecoder({
-        output: (frame) => {
-          const canvas = canvasRef.current;
-          if (canvas) {
-            if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-              canvas.width = frame.displayWidth;
-              canvas.height = frame.displayHeight;
-            }
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-            }
-          }
-          frame.close();
-          setVideoStatus('Decoding live AV1');
-        },
-        error: () => {
-          waitingForKey = true;
-          setVideoStatus('Decoder recovering (waiting for keyframe)');
-        },
-      });
-      try {
-        decoder.configure({ codec: AV1_CODEC, optimizeForLatency: true });
-      } catch {
-        decoder.configure({ codec: AV1_CODEC });
-      }
-    };
-
-    resetDecoder();
-    const ws = new WebSocket(client.videoWebSocketUrl(), [
-      'moq-watch.v1',
-      `moq-watch-token.${watchTokenRef.current}`,
-    ]);
-    ws.binaryType = 'arraybuffer';
-    setVideoStatus('Connecting video socket...');
-
-    ws.onopen = () => {
-      if (!closed) setVideoStatus('Waiting for keyframe...');
-    };
-    ws.onmessage = (ev) => {
-      if (closed || !(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 1) return;
-      const view = new DataView(ev.data);
-      const opcode = view.getUint8(0);
-      if (opcode === 2 && ev.data.byteLength >= 5) {
-        currentEpoch = view.getUint32(1, false);
-        resetDecoder();
-        return;
-      }
-      if (opcode === 1 && ev.data.byteLength >= 14) {
-        const flags = view.getUint8(1);
-        const epoch = view.getUint32(2, false);
-        const tsMs = Number(view.getBigUint64(6, false));
-        const isKey = (flags & 1) !== 0;
-        if (epoch !== currentEpoch) return;
-        if (waitingForKey && !isKey) return;
-        if (isKey) waitingForKey = false;
-        const payload = new Uint8Array(ev.data, 14);
-        if (decoder && decoder.state === 'configured') {
-          try {
-            decoder.decode(
-              new EncodedVideoChunk({
-                type: isKey ? 'key' : 'delta',
-                timestamp: tsMs * 1000,
-                data: payload,
-              })
-            );
-          } catch {
-            waitingForKey = true;
-          }
-        }
-      }
-    };
-    ws.onclose = (ev) => {
-      if (!closed) {
-        setVideoStatus(`Video socket closed (${ev.code})`);
-      }
-    };
-
-    return () => {
-      closed = true;
-      try {
-        ws.close();
-      } catch {
-        // ignore
-      }
-      if (decoder && decoder.state !== 'closed') {
-        try {
-          decoder.close();
-        } catch {
-          // ignore
-        }
-      }
-    };
-  }, [client, isWatching, activeWatchId]);
+        canvas.getContext('2d')?.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      },
+      setStatus: setVideoStatus,
+    });
+  }, [client, activeWatchId]);
 
   const handleStartShare = async (e: React.FormEvent) => {
     e.preventDefault();

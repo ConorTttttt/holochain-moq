@@ -81,6 +81,9 @@ struct Args {
     /// Loopback UDP port for outgoing shares. Use 0 for an isolated ephemeral port.
     #[arg(long, default_value_t = 4443)]
     media_port: u16,
+    /// Synthetic capture resolution. Standard uses 1280x720, compact uses 320x180.
+    #[arg(long, value_enum, default_value = "standard")]
+    synthetic_profile: config::SyntheticProfile,
 }
 
 #[tokio::main]
@@ -125,6 +128,7 @@ async fn main() -> Result<()> {
 
     let mut handle = routes::AppHandle::new(app);
     handle.media_port = args.media_port;
+    handle.synthetic_profile = args.synthetic_profile;
     let mut social_cfg = ConductorConfig::new(
         args.admin,
         args.social_app_id.unwrap_or_else(|| args.app_id.clone()),

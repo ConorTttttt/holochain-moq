@@ -24,7 +24,11 @@ QA_BROWSER=firefox node scripts/live-qa/run.mjs
 QA_CHECKOUT=/path/to/reconciled-ui node scripts/live-qa/run.mjs
 ```
 
-Use `npm ci --prefix /path/to/reconciled-ui/frontend` before the last command. `QA_CHECKOUT` selects the frontend under test. The integration checkout still supplies the hApp artifacts and default `app-web` binary. Set `QA_APP_WEB` to an absolute path to select a different build with `--media-port` support. Record the frontend and backend revisions for comparison.
+Use `npm ci --prefix /path/to/reconciled-ui/frontend` before the last command. `QA_CHECKOUT` selects the frontend under test. The integration checkout still supplies the hApp artifacts and default `app-web` binary. Set `QA_APP_WEB` to an absolute path to select a different build with `--media-port` and `--synthetic-profile` support. Record the frontend and backend revisions for comparison.
+
+By default, the runner uses a 320×180 synthetic source and asserts the decoded canvas dimensions. Set `QA_SYNTHETIC_PROFILE=standard` to test the app’s default 1280×720 synthetic source. Both profiles use the same native AV1 pipeline. Screen capture uses the existing app settings.
+
+Before starting media, the runner checks that the viewer can read the disposable publisher’s real Holochain profile across conductors. This records convergence separately from session discovery. Directory failure reports distinguish empty successful reads, HTTP failures and request timeouts. The remaining checks still run after a failure.
 
 The runner prints its evidence directory under `TMPDIR` by default. Set `QA_ARTIFACT_ROOT` to an existing directory to retain evidence elsewhere. It writes the exact browser version and WebCodecs probe, assertions, browser errors, and bounded process logs with QA credentials and installation paths redacted. It captures no raw network trace, browser storage or conductor database. It returns nonzero for an assertion failure, startup failure or browser launch error. Browser-dependent cases require a successful launch and playback. Read the individual results to see how far the run progressed.
 
