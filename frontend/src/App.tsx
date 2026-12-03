@@ -332,7 +332,7 @@ export default function App() {
     }
     if (window.location.pathname !== targetPath) {
       try {
-        window.history.replaceState(null, '', targetPath);
+        window.history.replaceState(null, '', `${targetPath}${window.location.search}`);
       } catch {
         // Ignore history restrictions inside sandboxed iframes
       }
