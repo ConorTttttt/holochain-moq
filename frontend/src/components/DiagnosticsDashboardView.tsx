@@ -211,7 +211,7 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
               data-testid="backend-mode-real"
               className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                 backendMode === 'real_backend'
-                  ? 'bg-amber-600 text-white'
+                  ? 'bg-amber-800 text-white'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -317,20 +317,14 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
                     key={metric.id}
                     className="py-3 first:pt-1 last:pb-0 space-y-1"
                   >
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <dt className="text-xs font-medium text-slate-200">
-                        {metric.label}
-                      </dt>
-                      <div className="flex items-center gap-2.5 shrink-0">
-                        <dd className="font-mono text-xs font-semibold text-white tabular-nums">
-                          {metric.value}
-                        </dd>
+                    <dt className="text-xs font-medium text-slate-200">{metric.label}</dt>
+                    <dd className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="font-mono text-xs font-semibold text-white tabular-nums">{metric.value}</span>
                         <ProvenanceBadge provenance={metric.provenance} />
                       </div>
-                    </div>
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
-                      {metric.detail}
-                    </p>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">{metric.detail}</p>
+                    </dd>
                   </div>
                 ))}
               </dl>
@@ -363,6 +357,8 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
         {showJsonPreview && (
           <pre
             data-testid="sanitized-json-preview"
+            tabIndex={0}
+            aria-label="Sanitized JSON preview"
             className="p-4 rounded-lg bg-[#0B0E14] border border-white/10 font-mono text-[11px] text-slate-300 overflow-x-auto max-h-80"
           >
             {serializedJson}
@@ -381,7 +377,7 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
           </p>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Frontend integration contracts">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-white/10 text-slate-400 font-mono text-[11px]">

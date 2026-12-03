@@ -73,7 +73,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         Skip to main content
       </a>
 
-      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
         {/* Zone 1: Single-line Brand Wordmark */}
         <a
           href="#top"
@@ -151,7 +151,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </nav>
 
         {/* Zone 3: Explicit Backend Mode Switcher + Workbench Mode Switcher */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onToggleBackendMode}

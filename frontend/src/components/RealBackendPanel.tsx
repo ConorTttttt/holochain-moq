@@ -901,7 +901,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                 />
                 <button
                   type="submit"
-                  className="min-h-[44px] px-5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-xl cursor-pointer"
+                  className="min-h-[44px] px-5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-600 rounded-xl cursor-pointer"
                 >
                   Query Category
                 </button>
