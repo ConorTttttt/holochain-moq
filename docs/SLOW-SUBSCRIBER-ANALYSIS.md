@@ -1,36 +1,26 @@
-# Slow-Subscriber End-to-End Staleness Analysis (Task 5)
+# Slow-subscriber staleness
 
-## 1. Observed Failure
+The existing test `a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_queue_stale` uses a paced 2 ms source, one fast subscriber and one subscriber reading every 100 ms. It retains the original age-in-sequence bound (356), monotonicity, generated count, fast subscriber progress, zero fast queue drops and slow overflow count assertions.
 
-Test: `crates/realtime/tests/live_fanout.rs::a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_queue_stale`
+## Measurements
 
-- **Test parameters:** `Source::start("sustained-slow", 2, None)` (500 subgroups/sec = 1 new MoQ subgroup / QUIC unidirectional stream every `2 ms`), slow subscriber reads 1 frame per `100 ms`, assertion bound: `generated_now - seq <= SUBSCRIPTION_QUEUE_CAPACITY (256) + 100 = 356`.
-- **Reproduced baseline results (unchanged `fba4ccf`):**
-  - Parallel test run: `seq = 43`, `generated_now = 427` -> total staleness = `384` (+28 over bound).
-  - Single-threaded test run (`--test-threads=1`): `seq = 593`, `generated_now = 951` -> total staleness = `358` (+2 over bound).
+| Run | Largest generation-to-delivery sequence gap | Largest delivered frame age | Peak queue after pop | Largest traced stream backlog |
+|---|---:|---:|---:|---:|
+| Baseline without trace | 342 | 912 ms | 255 objects / 8,670 bytes | Unmeasured |
+| Baseline with trace, stopped at first age failure | 360 | 723 ms | 255 objects / 8,391 bytes | 6 streams / 198 media payload bytes |
+| Candidate repeat without trace | 232 | 517 ms | 151 objects / 5,134 bytes | Unmeasured |
+| Candidate repeat with trace | 251 | 515 ms | 154 objects / 5,236 bytes | 15 streams / 510 media payload bytes |
 
-## 2. Layer-by-Layer Staleness Decomposition
+Frame age measures source timestamp to application delivery on the same host. The test also records source and publication sequence progress, cumulative subscribed objects and bytes, and application queue drops. Track subgroup start and send-header events, publisher completions and matching subscriber receive completions by group ID in the single-track test. The trace backlog counts data streams with a sent MoQ header awaiting receiver completion across both viewers. It tracks media payload bytes when logged and excludes network headers, kernel buffers, QUIC retransmissions and acknowledgements. The QUIC receive limit is configuration, whereas these trace counts are observed behaviour. Comparing different-duration runs gives context about buffering and does not establish a throughput comparison.
 
-Total delivered-frame staleness (`generated_now - delivered_seq`) decomposes into four distinct stages:
+A downstream queue of 256 objects can cover a wider span than 256 source frames after MoQ skips groups. Publisher and receiver each retain the latest subgroup in the relevant `SubgroupsReader`, while moq-transport's per-session tasks can still queue work and wait for stream credit. The application reader can additionally wait for a current group's object or FIN. Application depth alone cannot measure sender-to-viewer staleness.
 
-| Stage | Mechanism | Bound / Behavior |
-|---|---|---|
-| **1. Publisher generation -> MoQ write** | `src.generated.fetch_add(1)` runs before `publication.send()` and `moq-transport`'s per-session serve task | Unbounded by `ObjectQueue`; at 500 Hz, 10–30 ms of Tokio scheduling jitter adds 5–15 objects |
-| **2. Quinn QUIC in-flight streams** | `MoqLivePublication::send` opens 1 MoQ subgroup (1 QUIC unidirectional stream) per object. Quinn's default `max_concurrent_uni_streams` is **100** | Up to **100** concurrent QUIC streams in flight across loopback UDP + Quinn receive buffers |
-| **3. `moq-transport` `SubgroupsReader`** | `moq-transport 0.16.2` retains only `state.latest_subgroup_reader` (1 subgroup), so `SubgroupsReader` itself holds at most 1 subgroup | **1** subgroup, *except* `forward_subgroups` awaits `subgroup_reader.read_next().await` until stream FIN before polling `subgroups_reader.next()` |
-| **4. Application `ObjectQueue`** | `crates/realtime/src/subscribe.rs::ObjectQueue` (`VecDeque`, drop-oldest on `push`) | Strictly bounded to **256** objects (`SUBSCRIPTION_QUEUE_CAPACITY`) and **32 MiB** (`SUBSCRIPTION_QUEUE_MAX_BYTES`) |
+Run with `cargo test --locked -p holochain-moq-realtime --test live_fanout a_persistently_slow_subscriber -- --nocapture`. Add `MOQ_FANOUT_TRACE=1` to include upstream stream and subgroup events. Measure both variants because logging affects the scheduler and the results.
 
-### Quantitative Conclusion
+## Candidate correction
 
-`app_queue_depth (<= 256)` + `quinn_uni_stream_window (<= 100)` + `publisher_scheduling_jitter (2–28)` = **358–384 objects** at 500 subgroups/sec.
+Keep the existing object and byte caps. On arrival, evict old application entries when the queue's ingress-time span exceeds 500 ms. Keep the newest object available at sparse delivery or clean end. In the subgroup reader, prefer available data from the current group and allow a newer group to replace a stalled read after a 100 ms grace period. Advance in group order and drain the final group after clean end when no successor exists. Each subscriber enforces its own policy. There is no wire change or shared publisher throttle.
 
-This is **not** a harmless test-only quirk and **not** an `ObjectQueue` leak: it demonstrates that end-to-end subscriber staleness is the **sum** of the application queue (`256`) PLUS the QUIC/MoQ transport's in-flight stream window (`~100`). Under sustained high object rates, a slow subscriber can experience staleness exceeding `SUBSCRIPTION_QUEUE_CAPACITY` by the full QUIC unidirectional stream concurrency window.
+The sequential realtime and native audio transport runs passed including all 13 fanout cases and the fast-viewer assertions. The targeted repeat during concurrent QA and the trace repeat held the sequence gap below 356 but failed the original slow queue overflow count: 751 and 766 evictions, respectively, against required >1,000. Another concurrent repeat recorded 809. The source published more frames than crossed the transport into that subscriber's queue. These results leave the full gate open for load and reproducibility.
 
-## 3. Recommended Transport Remediation (Separate Branch: `fix/realtime-bounded-staleness`)
-
-Without weakening `live_fanout.rs` assertions or changing the media wire format:
-
-1. **Expose transport-vs-application staleness metrics:** Record `objects_received` and `queue_depth` (`SubscriptionStats`) alongside frame timestamps so diagnostics can separate `ObjectQueue` depth from QUIC in-flight lag.
-2. **Bound Quinn unidirectional stream concurrency / receive window** in `moq_native_ietf::quic::Config` (or `crates/realtime` transport config) to a tighter live-media budget (e.g., `max_concurrent_uni_streams` sized to active tracks + recovery headroom rather than 100), OR:
-3. **Skip stale subgroups in `forward_subgroups`:** When a newer `group_id` is already available on `SubgroupsReader::latest()`, stop draining an old stalled subgroup stream (reset/drop `SubgroupReader`) so head-of-line QUIC stream FIN waits cannot accumulate behind live.
-4. **Do not weaken `live_fanout.rs`:** Keep the existing `SUBSCRIPTION_QUEUE_CAPACITY + 100` assertion intact as the acceptance gate for the separate transport branch.
+The candidate bounds the local queued age span and removes a subscriber-side head-of-line wait when newer data has arrived. It leaves upstream MoQ publisher pending-task limits and exact QUIC/OS buffering measurements open. A complete end-to-end bound under constrained transport requires a per-session upstream scheduling and cancellation budget, plus measurements under paced, lossy and bandwidth-limited links. Leave the original fanout assertions in place.

@@ -37,8 +37,9 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
+    time::Duration,
 };
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 use url::Url;
 
 /// Stage 14F: proves possession of a Holochain agent key over a publisher-issued
@@ -406,28 +407,59 @@ async fn forward_subgroups(
     mut subgroups_reader: SubgroupsReader,
     queue: Arc<ObjectQueue>,
 ) -> Result<()> {
-    while let Some(mut subgroup_reader) = subgroups_reader.next().await? {
-        // Read this subgroup to completion before moving to the next one.
-        // MoqPublication::send opens one subgroup per published message, so
-        // for this milestone "subgroup order" is "message order" and an
-        // out-of-order delivery (which an earlier, concurrent version of
-        // this function could produce by spawning a task per subgroup) is
-        // confusing rather than useful. A real continuous media track
-        // (Phase 6+) is a different situation - there, a slow/late group
-        // genuinely should not block a fresher one, and that tradeoff
-        // should be revisited then rather than assumed here.
-        while let Some(object) = subgroup_reader.read_next().await? {
-            queue.push(object);
+    let mut subgroup = subgroups_reader.next().await?;
+    let mut track_ended = false;
+    while let Some(mut current) = subgroup {
+        loop {
+            // Read from the current group first. Give a pending object/FIN a
+            // grace period before switching to an available newer group. Once
+            // a newer group arrives, abandoning this read is intentional,
+            // including any incomplete object locally buffered by read_next.
+            let read = current.read_next();
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                object = &mut read => match object? {
+                    Some(object) => queue.push(object),
+                    None => {
+                        subgroup = if track_ended { None } else { subgroups_reader.next().await? };
+                        break;
+                    }
+                },
+                newer = async {
+                    tokio::time::sleep(SUBGROUP_STALL_GRACE).await;
+                    subgroups_reader.next().await
+                }, if !track_ended => match newer? {
+                    Some(newer) => {
+                        subgroup = Some(newer);
+                        break;
+                    }
+                    None => {
+                        // The track ended with no successor. Drain the final
+                        // group so tail objects and clean-end behavior survive.
+                        track_ended = true;
+                        if let Some(object) = read.await? {
+                            queue.push(object);
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// Objects a subscription buffers for its application. When the application
-/// falls further behind than this, the *oldest* buffered objects are dropped
-/// (never the newest, never blocking the reader), so a slow subscriber's
-/// data is at most this many objects stale and its memory is fixed.
+const SUBGROUP_STALL_GRACE: Duration = Duration::from_millis(100);
+
+/// Maximum number of objects waiting for the application.
 pub const SUBSCRIPTION_QUEUE_CAPACITY: usize = 256;
+
+/// Maximum retained ingress-time span of the application queue during live
+/// delivery. Keep the newest object so a sparse or finished track can still
+/// deliver its last object. This budget does not include source or network age.
+const SUBSCRIPTION_QUEUE_AGE: Duration = Duration::from_millis(500);
 
 /// The most bytes a subscription's queue retains. The object COUNT is bounded by
 /// [`SUBSCRIPTION_QUEUE_CAPACITY`], but objects are arbitrary in size, so without a
@@ -450,7 +482,7 @@ struct ObjectQueue {
 }
 
 struct QueueState {
-    items: VecDeque<Bytes>,
+    items: VecDeque<(Instant, Bytes)>,
     /// Bytes currently queued (the sum of `items`' lengths).
     bytes: usize,
     closed: bool,
@@ -485,17 +517,19 @@ impl ObjectQueue {
         {
             let mut st = self.state.lock().unwrap();
             let len = object.len();
-            while !st.items.is_empty()
-                && (st.items.len() >= self.capacity
-                    || st.bytes.saturating_add(len) > self.max_bytes)
-            {
-                if let Some(old) = st.items.pop_front() {
+            let now = Instant::now();
+            while st.items.front().is_some_and(|(received, _)| {
+                st.items.len() >= self.capacity
+                    || st.bytes.saturating_add(len) > self.max_bytes
+                    || now.duration_since(*received) > SUBSCRIPTION_QUEUE_AGE
+            }) {
+                if let Some((_, old)) = st.items.pop_front() {
                     st.bytes -= old.len();
                 }
                 st.dropped += 1;
             }
             st.bytes += len;
-            st.items.push_back(object);
+            st.items.push_back((now, object));
         }
         self.notify.notify_one();
     }
@@ -510,7 +544,7 @@ impl ObjectQueue {
         loop {
             {
                 let mut st = self.state.lock().unwrap();
-                if let Some(object) = st.items.pop_front() {
+                if let Some((_, object)) = st.items.pop_front() {
                     st.bytes -= object.len();
                     return Some(object);
                 }
@@ -800,8 +834,8 @@ mod queue_tests {
         let (n, bytes, dropped) = retained(&q);
         assert_eq!((n, bytes, dropped), (2, 80, 3));
         let st = q.state.lock().unwrap();
-        assert_eq!(st.items.back().unwrap()[0], 4, "the newest is kept");
-        assert_eq!(st.items.front().unwrap()[0], 3);
+        assert_eq!(st.items.back().unwrap().1[0], 4, "the newest is kept");
+        assert_eq!(st.items.front().unwrap().1[0], 3);
     }
 
     #[test]
@@ -817,6 +851,51 @@ mod queue_tests {
             (1, 10, 3),
             "and it is not kept beside the next"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_subgroup_yields_to_a_newer_group_without_reordering() {
+        let (track, reader) =
+            serve::Track::new(TrackNamespace::from_utf8_path("test"), "live").produce();
+        let mut writer = track.subgroups().unwrap();
+        let mut stalled = writer.append(0).unwrap();
+        stalled.write(Bytes::from_static(b"old")).unwrap();
+
+        let TrackReaderMode::Subgroups(reader) = reader.mode().await.unwrap() else {
+            panic!("expected subgroups");
+        };
+        let queue = Arc::new(ObjectQueue::new(10));
+        let forward = tokio::spawn(forward_subgroups(reader, queue.clone()));
+        assert_eq!(queue.pop().await.unwrap(), b"old"[..]);
+
+        let mut fresh = writer.append(0).unwrap();
+        fresh.write(Bytes::from_static(b"new")).unwrap();
+        assert_eq!(queue.pop().await.unwrap(), b"new"[..]);
+
+        assert!(matches!(
+            stalled.write(Bytes::from_static(b"late")),
+            Err(serve::ServeError::Cancel)
+        ));
+        fresh.write(Bytes::from_static(b"tail")).unwrap();
+        assert_eq!(queue.pop().await.unwrap(), b"tail"[..]);
+        drop((stalled, fresh, writer));
+        forward.await.unwrap().unwrap();
+        assert_eq!(retained(&queue), (0, 0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arrivals_discard_stale_backlog_even_below_count_and_byte_limits() {
+        let q = ObjectQueue::with_budget(10, 100);
+        q.push(obj(1, 1));
+        tokio::time::advance(SUBSCRIPTION_QUEUE_AGE).await;
+        q.push(obj(1, 2));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        q.push(obj(1, 3));
+        assert_eq!(retained(&q), (2, 2, 1));
+        assert_eq!(q.pop().await.unwrap()[0], 2);
+        q.close();
+        assert_eq!(q.pop().await.unwrap()[0], 3);
+        assert!(q.pop().await.is_none());
     }
 
     #[test]
