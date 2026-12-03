@@ -457,8 +457,9 @@ const SUBGROUP_STALL_GRACE: Duration = Duration::from_millis(100);
 pub const SUBSCRIPTION_QUEUE_CAPACITY: usize = 256;
 
 /// Maximum retained ingress-time span of the application queue during live
-/// delivery. Keep the newest object so a sparse or finished track can still
-/// deliver its last object. This budget does not include source or network age.
+/// delivery once the reader is active or the initial backlog overflows. Keep
+/// the existing initial buffer for short streams. This budget does not include
+/// source or network age.
 const SUBSCRIPTION_QUEUE_AGE: Duration = Duration::from_millis(500);
 
 /// The most bytes a subscription's queue retains. The object COUNT is bounded by
@@ -486,6 +487,7 @@ struct QueueState {
     /// Bytes currently queued (the sum of `items`' lengths).
     bytes: usize,
     closed: bool,
+    has_read: bool,
     dropped: u64,
 }
 
@@ -502,6 +504,7 @@ impl ObjectQueue {
                 items: VecDeque::with_capacity(capacity),
                 bytes: 0,
                 closed: false,
+                has_read: false,
                 dropped: 0,
             }),
             notify: Notify::new(),
@@ -521,7 +524,8 @@ impl ObjectQueue {
             while st.items.front().is_some_and(|(received, _)| {
                 st.items.len() >= self.capacity
                     || st.bytes.saturating_add(len) > self.max_bytes
-                    || now.duration_since(*received) > SUBSCRIPTION_QUEUE_AGE
+                    || ((st.has_read || st.dropped > 0)
+                        && now.duration_since(*received) > SUBSCRIPTION_QUEUE_AGE)
             }) {
                 if let Some((_, old)) = st.items.pop_front() {
                     st.bytes -= old.len();
@@ -546,6 +550,7 @@ impl ObjectQueue {
                 let mut st = self.state.lock().unwrap();
                 if let Some((_, object)) = st.items.pop_front() {
                     st.bytes -= object.len();
+                    st.has_read = true;
                     return Some(object);
                 }
                 if st.closed {
@@ -886,7 +891,12 @@ mod queue_tests {
     #[tokio::test(start_paused = true)]
     async fn arrivals_discard_stale_backlog_even_below_count_and_byte_limits() {
         let q = ObjectQueue::with_budget(10, 100);
+        q.push(obj(1, 0));
+        tokio::time::advance(SUBSCRIPTION_QUEUE_AGE).await;
+        tokio::time::advance(Duration::from_millis(1)).await;
         q.push(obj(1, 1));
+        // Initial buffering preserves a short stream until reading starts.
+        assert_eq!(q.pop().await.unwrap()[0], 0);
         tokio::time::advance(SUBSCRIPTION_QUEUE_AGE).await;
         q.push(obj(1, 2));
         tokio::time::advance(Duration::from_millis(1)).await;
