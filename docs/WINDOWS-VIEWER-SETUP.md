@@ -7,19 +7,25 @@ Use this procedure on computer B. The Windows browser talks to its own local Vit
 | Component | Native Windows x64 | WSL2 |
 | --- | --- | --- |
 | Holochain 0.7.0 | Official MSVC `holochain.exe` and `hc.exe`, including the conductor and sandbox tooling. Run the preflight below on the actual machine. | Official Linux GNU executables inside Ubuntu. |
-| `holochain-moq-app-web` viewer | Build this package and binary with MSVC. It uses the Holochain Rust client, SQLite and libsodium through the bridge/client graph, plus Rust async, QUIC/TLS and codecs. The watch path neither spawns capture tools nor links against GStreamer. | Build the same package and use the same pinned dependencies. Vite and app-web are Linux processes. |
+| `holochain-moq-app-web` viewer | Build this package and binary with MSVC. The Holochain client pulls in libsodium and SQLite/SQLCipher with vendored OpenSSL. QUIC/TLS also uses native crypto build dependencies. The watch path neither spawns capture tools nor links against GStreamer. | Build the same package and use the same pinned dependencies. Vite and app-web are Linux processes. |
 | Capture and workspace extras | The workspace contains Linux-only V4L2 with target-gated `v4l`/bindgen and requires Linux video devices for real camera capture. ALSA mic uses `arecord`. Screen capture uses GStreamer `ximagesrc` on X11. File video uses `gst-discoverer-1.0` and `gst-launch-1.0`; the native CLI display uses GStreamer too. Their presence in the source tree does not require them at viewer runtime. Whole-workspace tests include Linux shell and platform assumptions. | The viewer requires no capture packages, graphics forwarding or capture device access. |
 | AV1 | The default native publisher encoder is rav1e. The optional SVT-AV1 experiment uses dynamic loading of a Linux shared library. Neither is used for decoding in the browser watch path. | The Windows host browser performs decoding in this mode as well. |
+| React toolchain | The npm lockfile includes Windows x64 binaries for the Vite bundler and Tailwind's native dependencies. | `npm ci` selects the Linux binaries in Ubuntu. |
 
 Native Holochain support was verified by checking the official x64 release artifacts and published hashes. End-to-end native Windows and WSL2 execution require computer B. A viewer pass requires its own real conductor, independent agent, Holochain discovery and live playback. Keep Windows capture out of the acceptance run. [Holochain 0.7.0 release assets](https://github.com/holochain/holochain/releases/expanded_assets/holochain-0.7.0)
 
+The Linux `/proc` process metrics can be absent in native Windows diagnostics. Use the media counters and browser evidence for playback measurements.
+
 ## Preferred path · Native Windows x64
 
-Install the prerequisites in PowerShell. Accept the Windows installer elevation requests where applicable. Open a fresh **Developer PowerShell for VS 2022** after Build Tools installs. This supplies the MSVC x64 linker, C/C++ compiler and Windows SDK environment.
+Install the prerequisites in PowerShell. Accept the Windows installer elevation requests where applicable. Open a fresh **Developer PowerShell for VS 2022** with the x64 tools after Build Tools installs. This supplies the MSVC x64 linker, C/C++ compiler and Windows SDK environment. [OpenSSL build requirements](https://github.com/openssl/openssl/blob/master/NOTES-WINDOWS.md)
 
 ```powershell
 winget install --id Git.Git -e
 winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install --id StrawberryPerl.StrawberryPerl -e
+winget install --id NASM.NASM -e
+winget install --id Kitware.CMake -e
 winget install --id Rustlang.Rustup -e
 $NodeMsi = Join-Path $env:TEMP 'node-v22.22.0-x64.msi'
 Invoke-WebRequest https://nodejs.org/dist/v22.22.0/node-v22.22.0-x64.msi -OutFile $NodeMsi
@@ -31,7 +37,7 @@ In Developer PowerShell, ensure `cl.exe` and `link.exe` resolve to MSVC. Use `np
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-Get-Command cl.exe, link.exe, git.exe, rustup.exe, npm.cmd
+Get-Command cl.exe, link.exe, nmake.exe, perl.exe, nasm.exe, cmake.exe, git.exe, rustup.exe, npm.cmd
 rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
 node --version
 npm.cmd --version
