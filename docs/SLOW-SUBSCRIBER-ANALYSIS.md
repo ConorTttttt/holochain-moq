@@ -42,3 +42,29 @@ The unchanged fanout test passed all 15 repeats. Six quiet runs used both two an
 The table reports maxima across each set. Every pass includes the original fast-viewer progress and zero application-overflow assertions, and the original slow-viewer eviction assertion. Use `TOKIO_WORKER_THREADS=2` or `4` with the command above. For the contention runs, use `taskset` to pin the test to two allowed CPUs, start a CPU load on the first CPU, and terminate that load after the test. Raw local evidence is under `/tmp/moq-stress-followup-SfHZVi` and `/tmp/moq-stress-cpu-c_0e6xgo`.
 
 The earlier overflow-count failure did not reproduce under these tested loads. This closes the repeatable loopback CPU stress check for this candidate. Lossy and bandwidth-limited links, upstream task limits and aggregate QUIC buffering remain outside these measurements.
+
+## Impaired slow path follow-up
+
+Set `MOQ_FANOUT_IMPAIRED=1` on the same fanout command. The test starts a loopback UDP forwarder for the slow viewer only and processes real QUIC end to end. The forwarder delays downstream packets by a nominal 10 ms, paces them at 4 Mbit/s, and drops every hundredth received downstream datagram. The upstream and fast-viewer paths remain direct at the application level. The relay caps its queue at 64 datagrams and logs observed packet and byte counters. The original test assertions remain in force.
+
+| Dependency | Impaired passes | Largest sequence gap | Largest delivered age | Max application queue |
+|---|---:|---:|---:|---:|
+| Locked moq-transport 0.16.2 | 0/4 | 406 | 812 ms | 88 objects / 2,841 bytes |
+| Local cancellation patch | 4/4 | 258 | 515 ms | 247 objects / 8,364 bytes |
+
+Each set included one traced run. The local patch also passed all 13 original fanout tests. Each patched impaired run dropped 21 packets intentionally. The largest relay backlog was 9 datagrams and 1,338 bytes, with zero queue-overflow drops in the relay. The pinned runs terminated at the first assertion failure, so their observed application queue peaks reflect shorter runs.
+
+The trace shows a delayed group 127 arriving after group 137 had advanced the receiver. The older subgroup had lost its local reader, so its object write returned `ServeError::Cancel`. The dependency interpreted that subgroup-local result as terminal for the whole subscription. The publisher and direct viewer continued while the affected viewer drained older queued objects. The compatible 0.16.4 source inspected for this review retains the relevant cancellation propagation. [moq-transport 0.16.4 source](https://docs.rs/crate/moq-transport/0.16.4/source/src/session/subscriber.rs)
+
+The [prototype patch](../patches/moq-transport-0.16.2-subgroup-cancellation.patch) handles cancellation at the subgroup object writer. Errors from acquiring the track writer and genuine session failure still propagate. This preserves the existing wire format. It also preserves the distinction between cancelling a unidirectional media stream and ending a subscription in the [MoQ transport specification](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-18#section-11.4.1).
+
+Apply the patch to a disposable copy of the registry's 0.16.2 crate and use a disposable checkout for Cargo's temporary lockfile:
+
+```bash
+patch -d /path/to/disposable/moq-transport-0.16.2 -p1 < patches/moq-transport-0.16.2-subgroup-cancellation.patch
+MOQ_FANOUT_IMPAIRED=1 TOKIO_WORKER_THREADS=4 cargo test \
+  --config 'patch.crates-io.moq-transport.path="/path/to/disposable/moq-transport-0.16.2"' \
+  -p holochain-moq-realtime --test live_fanout a_persistently_slow_subscriber -- --nocapture
+```
+
+The prototype is an independently reviewable backport. The branch still resolves the published dependency by default, so impaired-path acceptance requires an approved dependency fix. Absolute upstream buffering, more severe loss and sustained bandwidth overload remain open. Local raw evidence is under `/tmp/moq-impaired-fanout-QZidXg` and `/tmp/moq-impaired-prototype-QHsjtE`.

@@ -2,6 +2,9 @@
 //! history policy of `MoqLivePublication` (latest object only; slow
 //! subscribers skip, never queue). Real QUIC/TLS/MoQ throughout.
 
+#[path = "support/impaired_path.rs"]
+mod impaired_path;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use holochain_moq_protocol::TransportIdentity;
@@ -134,7 +137,11 @@ struct Sub {
 }
 
 async fn subscribe(src: &Source) -> Sub {
-    let url = url::Url::parse(&format!("https://{}", src.addr)).unwrap();
+    subscribe_at(src, src.addr).await
+}
+
+async fn subscribe_at(src: &Source, address: SocketAddr) -> Sub {
+    let url = url::Url::parse(&format!("https://{address}")).unwrap();
     let mut node = MoqSubscribeNode::new_with_pinned_identity(url, "alice", src.identity).unwrap();
     node.connect().await.unwrap();
     let sub = node.subscribe("generated").await.unwrap();
@@ -516,7 +523,9 @@ async fn dropping_subscriptions_is_harmless_in_any_state_and_any_order() {
 async fn a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_queue_stale() {
     if std::env::var_os("MOQ_FANOUT_TRACE").is_some() {
         tracing_subscriber::fmt()
-            .with_env_filter("moq_transport::session::subscribed=trace,moq_transport::session::subscriber=trace")
+            .with_env_filter(
+                "moq_transport::session::subscribed=trace,moq_transport::session::subscriber=trace",
+            )
             .with_writer(std::io::stderr)
             .with_ansi(false)
             .init();
@@ -525,7 +534,13 @@ async fn a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_q
     // 256-object queue overflows many times over.
     let mut src = Source::start("sustained-slow", 2, None).await;
     let mut fast = subscribe(&src).await;
-    let mut slow = subscribe(&src).await;
+    // Keep the original workload as the default and the fast viewer direct.
+    let path = if std::env::var_os("MOQ_FANOUT_IMPAIRED").is_some() {
+        Some(impaired_path::ImpairedPath::start(src.addr).await)
+    } else {
+        None
+    };
+    let mut slow = subscribe_at(&src, path.as_ref().map_or(src.addr, |relay| relay.addr)).await;
 
     let (fast_stop, mut fast_stop_rx) = oneshot::channel::<()>();
     let fast_task = tokio::spawn(async move {
@@ -578,6 +593,9 @@ async fn a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_q
     );
     let _ = fast_stop.send(());
     let (fast, fast_seqs) = fast_task.await.unwrap();
+    if let Some(path) = path {
+        assert!(path.stats().intentional_loss > 0);
+    }
 
     let fast_report = SequenceReport::of(&fast_seqs);
     let slow_report = SequenceReport::of(&slow_seqs);
