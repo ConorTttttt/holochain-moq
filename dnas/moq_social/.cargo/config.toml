@@ -1,0 +1,5 @@
+# Zomes import their host functions (`__hc__*`) from the conductor, so the
+# wasm linker must tolerate undefined symbols.
+# getrandom's custom backend: HDK provides the randomness host function.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", 'getrandom_backend="custom"', "-C", "link-arg=--allow-undefined"]

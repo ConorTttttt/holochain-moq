@@ -26,3 +26,7 @@ __pycache__/
 # Local development certificates
 dev/certs/
 crates/screenshare/scripts/browser/dev/certs/
+
+# React frontend build output and dependencies
+frontend/node_modules/
+frontend/dist/

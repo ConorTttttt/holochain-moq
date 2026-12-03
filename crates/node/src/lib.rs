@@ -28,6 +28,7 @@ pub mod node;
 pub mod reconnect;
 pub mod select;
 pub mod session;
+pub mod social;
 
 pub use directory::PeerDirectory;
 pub use error::{BoxError, DirectoryError, NodeError};
@@ -38,3 +39,4 @@ pub use reconnect::{
 };
 pub use select::{select_endpoint, select_path, transport_path, SelectError};
 pub use session::SessionDirectory;
+pub use social::{InMemorySocialDirectory, SocialDirectory};

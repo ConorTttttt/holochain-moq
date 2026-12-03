@@ -27,6 +27,9 @@ use holochain_moq_protocol::{
 use serde::{de::DeserializeOwned, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 
+pub mod social;
+pub use social::{HolochainSocialDirectory, DEFAULT_SOCIAL_ROLE_NAME, SOCIAL_ZOME_NAME};
+
 /// Name of the coordinator zome in `dna/` (`dna/workdir/dna.yaml`).
 pub const ZOME_NAME: &str = "moq_directory";
 /// Role name in `dna/workdir/happ.yaml`.

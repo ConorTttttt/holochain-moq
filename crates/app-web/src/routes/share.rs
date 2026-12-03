@@ -110,7 +110,7 @@ async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
         ));
     }
 
-    let (source, video) = match build_video_source(&req.source) {
+    let (source, video) = match build_video_source(&req.source, handle.synthetic_profile) {
         Ok(v) => v,
         Err(e) => {
             ensure_ready(&mut app).await;
@@ -119,8 +119,10 @@ async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     };
 
     app.adopt_op(op);
+    let mut config = share_config(title);
+    config.bind.set_port(handle.media_port);
     match app
-        .start_share(share_config(title), None, source, video, access)
+        .start_share(config, None, source, video, access)
         .await
     {
         Ok(()) => Ok(Json(AppStateView::from_app(&app))),

@@ -1,0 +1,19 @@
+# Standalone Holochain Durable Social DNA workspace (wasm32-unknown-unknown).
+# Independent of dna/ (moq_directory) so the directory DNA hash is never altered.
+[workspace]
+resolver = "2"
+members = ["integrity", "coordinator", "adversarial_coordinator"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+hdi = "=0.8.0"
+hdk = "=0.7.0"
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "z"
+lto = true
