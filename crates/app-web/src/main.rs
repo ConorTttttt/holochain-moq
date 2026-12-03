@@ -78,6 +78,9 @@ struct Args {
     /// Port for the local HTTP control surface.
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
+    /// Loopback UDP port for outgoing shares. Use 0 for an isolated ephemeral port.
+    #[arg(long, default_value_t = 4443)]
+    media_port: u16,
 }
 
 #[tokio::main]
@@ -121,6 +124,7 @@ async fn main() -> Result<()> {
     tracing::info!(agent = %app.agent().await?, "connected and ready");
 
     let mut handle = routes::AppHandle::new(app);
+    handle.media_port = args.media_port;
     let mut social_cfg = ConductorConfig::new(
         args.admin,
         args.social_app_id.unwrap_or_else(|| args.app_id.clone()),
@@ -151,7 +155,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding the local HTTP control surface on {addr}"))?;
-    tracing::info!("listening on http://{addr}");
+    tracing::info!("listening on http://{}", listener.local_addr()?);
     if !addr.ip().is_loopback() {
         tracing::warn!(
             "bound beyond loopback ({addr}): this control interface is NOT authenticated - \
