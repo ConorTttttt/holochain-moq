@@ -1,0 +1,63 @@
+[
+  {
+    "check": "social service unavailable (503), directory still ready",
+    "result": "PASS"
+  },
+  {
+    "check": "publisher local profile write",
+    "result": "PASS"
+  },
+  {
+    "check": "cross-conductor session discovery",
+    "result": "PASS"
+  },
+  {
+    "check": "watch token ownership and isolation",
+    "result": "PASS"
+  },
+  {
+    "check": "public admission and independent simultaneous subscribers",
+    "result": "PASS"
+  },
+  {
+    "check": "chromium browser launch",
+    "result": "PASS"
+  },
+  {
+    "check": "browser real Browse and AV1 canvas playback",
+    "result": "PASS"
+  },
+  {
+    "check": "browser WebSocket interruption and automatic playback recovery",
+    "result": "FAIL",
+    "detail": "Timed out waiting for replacement video socket"
+  },
+  {
+    "check": "active browser refresh preserves real mode and permits fresh decoding",
+    "result": "PASS"
+  },
+  {
+    "check": "browser console and uncaught errors",
+    "result": "FAIL",
+    "detail": "browser errors during live QA (see browser-console.json)\n\n1 !== 0\n"
+  },
+  {
+    "check": "broadcast stops and disappears from viewer directory",
+    "result": "FAIL",
+    "detail": "The operation was aborted due to timeout"
+  },
+  {
+    "check": "invite-only rejects unauthorised remote agent",
+    "result": "FAIL",
+    "detail": "The operation was aborted due to timeout"
+  },
+  {
+    "check": "invite-only admits explicitly authorised remote agent",
+    "result": "FAIL",
+    "detail": "The operation was aborted due to timeout"
+  },
+  {
+    "check": "cross-conductor profile and verified follow",
+    "result": "PASS"
+  }
+]

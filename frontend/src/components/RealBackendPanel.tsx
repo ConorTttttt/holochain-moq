@@ -2,18 +2,25 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Ban,
+  Clock,
+  Compass,
+  Grid2x2,
   Heart,
-  Lock,
+  MessageSquareOff,
   Radio,
   RefreshCw,
+  Search,
   Server,
   ShieldAlert,
   ShieldCheck,
   Square,
   Tag,
   Tv,
+  User,
   UserCog,
   Users,
+  Video,
+  WifiOff,
 } from 'lucide-react';
 import { RealBackendClient } from '../api/realBackendClient';
 import { playWatchVideo } from '../api/watchVideo';
@@ -25,18 +32,48 @@ import {
   SocialFollowLists,
   SocialModerationLists,
 } from '../api/types';
+import type { RealIdentityState } from '../services/activeIdentity';
 import { AppView } from './TopBar';
+import { ChannelAvatar } from './ChannelAvatar';
+import { EmptyState } from './ui/EmptyState';
+import { StreamGridSkeleton } from './ui/SkeletonCard';
+import {
+  AccessBadge,
+  ConnectionBadgeState,
+  LiveBadge,
+  ProvenanceBadge,
+} from './ui/StatusBadge';
+import { StreamCard } from './ui/StreamCard';
+import { VideoPlayerStage } from './ui/VideoPlayerStage';
 
 interface RealBackendPanelProps {
   client: RealBackendClient;
+  onIdentityChange?: (identity: RealIdentityState) => void;
   appView: AppView;
+  searchQuery?: string;
+  onSearchQueryChange?: (q: string) => void;
+  theatreModeDefault?: boolean;
   onSelectAppView: (view: AppView) => void;
   onSwitchToSimulation: () => void;
 }
 
+function formatElapsedSeconds(createdAtSec: number | null, nowMs: number): string {
+  if (!createdAtSec) return '00:00';
+  const sec = Math.max(0, Math.floor(nowMs / 1000 - createdAtSec));
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(rem)}` : `${pad(mins)}:${pad(rem)}`;
+}
+
 export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   client,
+  onIdentityChange,
   appView,
+  searchQuery = '',
+  onSearchQueryChange,
+  theatreModeDefault = false,
   onSelectAppView,
   onSwitchToSimulation,
 }) => {
@@ -46,11 +83,24 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [theatreMode, setTheatreMode] = useState(theatreModeDefault);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   // Durable social state (strictly from /api/social/*; never simulated)
-  const [socialAvailable, setSocialAvailable] = useState<boolean>(true);
+  const [socialAvailable, setSocialAvailable] = useState<boolean>(false);
   const [socialNotice, setSocialNotice] = useState<string | null>(null);
-  const [localProfile, setLocalProfile] = useState<DurableChannelProfile | null>(null);
+  const [profileResult, setLocalProfile] = useState<DurableChannelProfile | null>(null);
+  const localProfile = profileResult?.agent === appState?.agent ? profileResult : null;
+  const socialAgentRef = useRef<string | null>(null);
+  const initializedProfileAgent = useRef<string | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    onIdentityChange?.({ appState, profile: socialAvailable ? localProfile : null });
+  }, [appState, localProfile, socialAvailable, onIdentityChange]);
   const [profilesByAgent, setProfilesByAgent] = useState<
     Record<string, DurableChannelProfile | null>
   >({});
@@ -84,6 +134,12 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [videoStatus, setVideoStatus] = useState<string>('Idle');
 
+  useEffect(() => {
+    if (appState?.state !== 'sharing') return;
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [appState?.state]);
+
   const refreshSocial = useCallback(
     async (agent: string, discoveredSessions: SessionView[]) => {
       try {
@@ -92,17 +148,18 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
           client.getFollowLists(agent),
           client.getModerationLists(agent),
         ]);
+        if (!mounted.current || socialAgentRef.current !== agent) return;
         setSocialAvailable(true);
         setSocialNotice(null);
         setLocalProfile(prof);
         setFollowLists(follows);
         setModerationLists(mods);
-        if (prof && !profileDisplayName) {
+        if (prof && initializedProfileAgent.current !== agent) {
+          initializedProfileAgent.current = agent;
           setProfileDisplayName(prof.display_name);
           setProfileBio(prof.bio);
           setProfileAvatarUrl(prof.avatar_url ?? '');
         }
-        // Fetch profiles for discovered publishers
         const publishers = Array.from(
           new Set(discoveredSessions.map((s) => s.publisher))
         );
@@ -123,13 +180,16 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
           }));
         }
       } catch (err) {
-        if (err instanceof RealBackendError && err.category === 'service_unavailable') {
-          setSocialAvailable(false);
-          setSocialNotice(err.message);
-        }
+        if (!mounted.current || socialAgentRef.current !== agent) return;
+        setSocialAvailable(false);
+        setLocalProfile(null);
+        setProfilesByAgent({});
+        setFollowLists({ following: [], followers: [] });
+        setModerationLists({ moderators: [], banned: [] });
+        setSocialNotice(err instanceof Error ? err.message : String(err));
       }
     },
-    [client, profileDisplayName]
+    [client]
   );
 
   const refresh = useCallback(async () => {
@@ -138,6 +198,19 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
         client.getState(watchTokenRef.current),
         client.listSessions(),
       ]);
+      if (!mounted.current) return;
+      if (socialAgentRef.current !== st.agent) {
+        setLocalProfile(null);
+        setSocialAvailable(false);
+        setProfilesByAgent({});
+        setFollowLists({ following: [], followers: [] });
+        setModerationLists({ moderators: [], banned: [] });
+        setProfileDisplayName('');
+        setProfileBio('');
+        setProfileAvatarUrl('');
+        initializedProfileAgent.current = null;
+      }
+      socialAgentRef.current = st.agent;
       setAppState(st);
       setSessions(sess);
       setBackendError(null);
@@ -155,7 +228,12 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
           )
         );
       }
+      socialAgentRef.current = null;
       setAppState(null);
+      setLocalProfile(null);
+      setSocialAvailable(false);
+      setFollowLists({ following: [], followers: [] });
+      setModerationLists({ moderators: [], banned: [] });
       setSessions([]);
     } finally {
       setLoading(false);
@@ -356,67 +434,176 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
     }
   };
 
-  const statusTone = useMemo(() => {
-    if (backendError) return 'border-red-500/30 bg-red-500/10 text-red-200';
-    if (appState?.state === 'sharing')
-      return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200';
-    if (appState?.state === 'watching')
-      return 'border-blue-500/30 bg-blue-500/10 text-blue-200';
-    return 'border-white/10 bg-[#121721] text-slate-200';
-  }, [backendError, appState?.state]);
+  const filteredSessions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return sessions;
+    return sessions.filter((s) => {
+      const prof = profilesByAgent[s.publisher];
+      return (
+        (s.title ?? '').toLowerCase().includes(q) ||
+        s.publisher.toLowerCase().includes(q) ||
+        s.session_id.toLowerCase().includes(q) ||
+        (prof?.display_name ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [sessions, profilesByAgent, searchQuery]);
+
+  const followedSessions = useMemo(
+    () => sessions.filter((s) => followLists.following.includes(s.publisher)),
+    [sessions, followLists.following]
+  );
+
+  const watchConnectionState: ConnectionBadgeState = useMemo(() => {
+    const st = appState?.watch?.state;
+    if (st === 'live') return 'connected';
+    if (st === 'connecting' || st === 'discovering' || st === 'selecting') return 'connecting';
+    if (st === 'reconnecting') return 'reconnecting';
+    if (st === 'ended') return 'ended';
+    if (st === 'expired') return 'expired';
+    if (st === 'unauthorized' || appState?.last_error_kind === 'unauthorized') {
+      return 'unauthorized';
+    }
+    return 'offline';
+  }, [appState?.watch?.state, appState?.last_error_kind]);
+
+  const watchTerminalOverlay = useMemo(() => {
+    const st = appState?.watch?.state;
+    if (st === 'ended') {
+      return {
+        kind: 'ended' as const,
+        heading: 'Broadcast Ended',
+        message: 'The broadcaster ended this live MoQ session.',
+        actionLabel: 'Browse Live Sessions',
+        onAction: () => onSelectAppView('browse'),
+      };
+    }
+    if (st === 'expired') {
+      return {
+        kind: 'expired' as const,
+        heading: 'Session Expired',
+        message: 'This directory session expired before the stream could continue.',
+        actionLabel: 'Browse Live Sessions',
+        onAction: () => onSelectAppView('browse'),
+      };
+    }
+    if (st === 'unauthorized' || appState?.last_error_kind === 'unauthorized') {
+      return {
+        kind: 'unauthorized' as const,
+        heading: 'Admission Rejected',
+        message:
+          appState?.last_error ??
+          'Your Holochain agent identity is not on this invite-only stream allowlist.',
+        actionLabel: 'Back to Directory',
+        onAction: () => onSelectAppView('browse'),
+      };
+    }
+    return null;
+  }, [appState?.watch?.state, appState?.last_error_kind, appState?.last_error, onSelectAppView]);
+
+  const watchedSession = useMemo(
+    () => sessions.find((s) => s.session_id === appState?.watch?.session_id) ?? null,
+    [sessions, appState?.watch?.session_id]
+  );
+
+  const renderSessionCard = (s: SessionView) => {
+    const prof = profilesByAgent[s.publisher];
+    const isFollowed = followLists.following.includes(s.publisher);
+    const isSelf = appState?.agent === s.publisher;
+    return (
+      <div key={s.session_id} className="flex flex-col gap-2">
+        <StreamCard
+          title={s.title || 'Untitled Broadcast'}
+          channelName={prof?.display_name ?? `${s.publisher.slice(0, 14)}…`}
+          avatarUrl={prof?.avatar_url ?? null}
+          isLive={s.state !== 'ended'}
+          isPrivate={s.private}
+          sourceLabel={s.source}
+          metaText={`Session ${s.session_id.slice(0, 12)}…`}
+          disabled={busy || appState?.state !== 'ready'}
+          onWatch={() => void handleJoinSession(s.session_id)}
+        />
+        {socialAvailable && !isSelf && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleToggleFollow(s.publisher)}
+            aria-pressed={isFollowed}
+            className={`min-h-[40px] px-3 rounded-xl text-xs font-medium border inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              isFollowed
+                ? 'bg-rose-500/15 text-rose-200 border-rose-500/35'
+                : 'bg-[#13161F] text-slate-200 border-white/[0.1] hover:bg-[#1A1E2A]'
+            }`}
+          >
+            <Heart
+              className={`w-3.5 h-3.5 ${isFollowed ? 'fill-current' : ''}`}
+              aria-hidden="true"
+            />
+            <span>{isFollowed ? 'Following' : 'Follow Channel'}</span>
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  if (backendError) {
+    return (
+      <EmptyState
+        testId="real-backend-unavailable"
+        tone="error"
+        icon={<WifiOff className="w-6 h-6" />}
+        title="Real Backend Unavailable"
+        description={`${backendError.message} — Real Backend Mode never falls back to simulated channels or metrics.`}
+        primaryAction={{
+          label: 'Retry Connection',
+          onClick: () => void refresh(),
+        }}
+        secondaryAction={{
+          label: 'Switch to Simulation Mode',
+          onClick: onSwitchToSimulation,
+        }}
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">
-      {/* Real Backend Status Bar */}
-      <section
-        className={`rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${statusTone}`}
-      >
-        <div className="flex items-start gap-3 min-w-0">
-          <Server className="w-5 h-5 mt-0.5 shrink-0" aria-hidden="true" />
-          <div className="min-w-0">
-            <div className="text-sm font-semibold">
-              {backendError
-                ? 'Real Backend Unavailable (No Simulation Fallback)'
-                : loading
-                  ? 'Connecting to Holochain MoQ app-web...'
-                  : `Connected to Real Backend · State: ${appState?.state ?? 'unknown'}${
-                      localProfile ? ` · ${localProfile.display_name}` : ''
-                    }`}
-            </div>
-            <div className="text-xs opacity-80 font-mono truncate">
-              {backendError
-                ? backendError.message
-                : appState?.agent
-                  ? `AgentPubKey: ${appState.agent}`
-                  : 'Waiting for Holochain identity...'}
-            </div>
-          </div>
+      {/* Subtle Connected Status Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#13161F] border border-white/[0.08] text-xs">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Server className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+          <span className="font-medium text-slate-100 truncate">
+            {loading
+              ? 'Connecting to Holochain MoQ app-web...'
+              : `Real Backend Connected · ${appState?.state ?? 'ready'}${
+                  localProfile ? ` · ${localProfile.display_name}` : ''
+                }`}
+          </span>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          {watchTokenRef.current && appState?.watch && appView !== 'watch' && (
+            <button type="button" onClick={() => onSelectAppView('watch')} className="min-h-[44px] px-3 rounded-lg bg-blue-600 text-white">
+              Resume Watching
+            </button>
+          )}
+          <ProvenanceBadge provenance="measured" />
           <button
             type="button"
             onClick={() => void refresh()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white/10 hover:bg-white/15 rounded-lg transition-colors cursor-pointer"
+            className="min-h-[34px] px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Refresh</span>
           </button>
-          {backendError && (
-            <button
-              type="button"
-              onClick={onSwitchToSimulation}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 border border-amber-400/30 rounded-lg transition-colors cursor-pointer"
-            >
-              <span>Switch to Simulation</span>
-            </button>
-          )}
         </div>
-      </section>
+      </div>
 
-      {!backendError && !socialAvailable && socialNotice && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 flex items-center gap-2">
+      {!socialAvailable && socialNotice && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 flex items-center gap-2"
+        >
           <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>Durable Social DNA status: {socialNotice}</span>
+          <span>Durable Social DNA unavailable: {socialNotice}</span>
         </div>
       )}
 
@@ -445,131 +632,179 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
         </div>
       )}
 
-      {!backendError && appView === 'browse' && (
-        <div className="space-y-6">
-          <section className="space-y-4">
-            <div className="flex items-center justify-between gap-3 flex-wrap">
-              <div>
-                <h1 className="font-display text-2xl font-bold text-white">
-                  Discovered Holochain Sessions
-                </h1>
-                <p className="text-sm text-slate-400">
-                  Live sessions from <code className="font-mono">moq_directory</code> enriched with durable profiles &amp; follows from <code className="font-mono">moq_social</code>.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => onSelectAppView('studio')}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors cursor-pointer"
-              >
-                <Radio className="w-4 h-4" aria-hidden="true" />
-                <span>Open Broadcaster Studio</span>
-              </button>
-            </div>
-
-            {sessions.length === 0 ? (
-              <div className="rounded-xl border border-white/10 bg-[#121721] p-8 text-center space-y-2">
-                <p className="text-sm text-slate-300 font-medium">
-                  No active Holochain sessions discovered yet.
-                </p>
-                <p className="text-xs text-slate-400">
-                  Start a broadcast in Studio or connect another peer on the same Holochain DHT.
-                </p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {sessions.map((s) => {
-                  const prof = profilesByAgent[s.publisher];
-                  const isFollowed = followLists.following.includes(s.publisher);
-                  const isSelf = appState?.agent === s.publisher;
-                  return (
-                    <div
-                      key={s.session_id}
-                      className="rounded-xl border border-white/10 bg-[#121721] p-5 space-y-3 flex flex-col justify-between"
-                    >
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-semibold rounded bg-red-500/20 text-red-300">
-                            LIVE · {s.source}
-                          </span>
-                          {s.private && (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-amber-300">
-                              <Lock className="w-3 h-3" aria-hidden="true" />
-                              Invite-Only
-                            </span>
-                          )}
-                        </div>
-                        <h2 className="text-base font-semibold text-white truncate">
-                          {s.title || 'Untitled Broadcast'}
-                        </h2>
-                        <p className="text-xs text-slate-300 truncate">
-                          {prof ? prof.display_name : s.publisher}
-                        </p>
-                        <p className="text-[11px] font-mono text-slate-500 truncate">
-                          Session: {s.session_id}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={busy || appState?.state !== 'ready'}
-                          onClick={() => void handleJoinSession(s.session_id)}
-                          className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
-                        >
-                          <Tv className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Watch</span>
-                        </button>
-                        {socialAvailable && !isSelf && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleToggleFollow(s.publisher)}
-                            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                              isFollowed
-                                ? 'bg-pink-500/20 text-pink-200 border-pink-500/35'
-                                : 'bg-white/[0.06] text-slate-200 border-white/10 hover:bg-white/[0.12]'
-                            }`}
-                          >
-                            <Heart className="w-3.5 h-3.5" aria-hidden="true" />
-                            <span>{isFollowed ? 'Following' : 'Follow'}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          {/* Durable Category Browse (moq_social) */}
-          {socialAvailable && (
-            <section className="rounded-xl border border-white/10 bg-[#121721] p-5 space-y-4">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <div className="flex items-center gap-2">
-                  <Tag className="w-4 h-4 text-blue-400" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-white">
-                    Category Index (Durable Social DNA)
-                  </h2>
-                </div>
-                <span className="text-xs text-slate-400 font-mono">
-                  Following: {followLists.following.length} · Followers: {followLists.followers.length}
+      {/* HOME / BROWSE / SEARCH */}
+      {(appView === 'browse' || appView === 'directory' || appView === 'search') && (
+        <section className="space-y-6">
+          <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-4 border-b border-white/[0.08]">
+            <div className="space-y-1">
+              <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white flex items-center gap-2.5">
+                {appView === 'search' ? (
+                  <Search className="w-6 h-6 text-blue-400" aria-hidden="true" />
+                ) : (
+                  <Compass className="w-6 h-6 text-blue-400" aria-hidden="true" />
+                )}
+                <span>
+                  {appView === 'search'
+                    ? 'Search Live Sessions'
+                    : 'Live Holochain Broadcasts'}
                 </span>
+              </h1>
+              <p className="text-sm text-slate-300">
+                Genuine sessions discovered on <code className="font-mono text-xs">moq_directory</code> enriched with durable <code className="font-mono text-xs">moq_social</code> profiles.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSelectAppView('studio')}
+              className="min-h-[44px] px-5 rounded-xl bg-[#E11D48] hover:bg-[#BE123C] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer self-start sm:self-auto"
+            >
+              <Video className="w-4 h-4" aria-hidden="true" />
+              <span>Go Live</span>
+            </button>
+          </header>
+
+          {appView === 'search' && (
+            <div className="max-w-md">
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => onSearchQueryChange?.(e.target.value)}
+                placeholder="Filter discovered sessions by title or publisher..."
+                aria-label="Filter discovered sessions"
+                className="w-full min-h-[44px] px-4 text-sm rounded-xl bg-[#13161F] border border-white/[0.14] text-white placeholder:text-slate-400"
+              />
+            </div>
+          )}
+
+          {loading ? (
+            <StreamGridSkeleton count={3} label="Discovering live Holochain sessions..." />
+          ) : filteredSessions.length === 0 ? (
+            <EmptyState
+              icon={<Radio className="w-6 h-6" />}
+              title={
+                sessions.length === 0
+                  ? 'No active broadcasts on this DHT yet'
+                  : 'No sessions match your search'
+              }
+              description={
+                sessions.length === 0
+                  ? 'The real Holochain directory is currently empty. Start a live broadcast from Studio or connect another peer on the same DHT.'
+                  : 'Try clearing your search query to view all discovered sessions.'
+              }
+              primaryAction={{
+                label: 'Open Broadcaster Studio',
+                onClick: () => onSelectAppView('studio'),
+              }}
+            />
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-5">
+              {filteredSessions.map(renderSessionCard)}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* FOLLOWING */}
+      {appView === 'following' && (
+        <section className="space-y-6">
+          <header className="pb-4 border-b border-white/[0.08] space-y-1">
+            <h1 className="font-display text-2xl sm:text-3xl font-bold text-white flex items-center gap-2.5">
+              <Heart className="w-6 h-6 text-[#E11D48]" aria-hidden="true" />
+              <span>Following ({followLists.following.length})</span>
+            </h1>
+            <p className="text-sm text-slate-300">
+              Durable follow relationships stored in <code className="font-mono text-xs">moq_social</code>.
+            </p>
+          </header>
+
+          {followedSessions.length > 0 && (
+            <div className="space-y-3">
+              <h2 className="font-display text-base font-semibold text-white">
+                Live Now From Followed Channels
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-5">
+                {followedSessions.map(renderSessionCard)}
               </div>
+            </div>
+          )}
+
+          {followLists.following.length === 0 ? (
+            <EmptyState
+              icon={<Heart className="w-6 h-6" />}
+              title="Not following any channels yet"
+              description="Follow broadcasters from live sessions in Browse to see them here."
+              primaryAction={{
+                label: 'Browse Live Sessions',
+                onClick: () => onSelectAppView('browse'),
+              }}
+            />
+          ) : (
+            <div className="rounded-2xl bg-[#13161F] border border-white/[0.08] p-5 space-y-3">
+              <h2 className="font-display text-sm font-semibold text-white">
+                All Followed Agent Keys ({followLists.following.length})
+              </h2>
+              <ul className="space-y-2">
+                {followLists.following.map((agent) => (
+                  <li
+                    key={agent}
+                    className="px-3.5 py-2.5 rounded-xl bg-[#0A0B0F] border border-white/[0.06] flex items-center justify-between gap-3 text-xs"
+                  >
+                    <span className="font-mono text-slate-200 truncate">
+                      {profilesByAgent[agent]?.display_name ?? agent}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleToggleFollow(agent)}
+                      className="min-h-[34px] px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 cursor-pointer shrink-0"
+                    >
+                      Unfollow
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* CATEGORIES */}
+      {appView === 'categories' && (
+        <section className="space-y-6 max-w-3xl">
+          <header className="pb-4 border-b border-white/[0.08] space-y-1">
+            <h1 className="font-display text-2xl sm:text-3xl font-bold text-white flex items-center gap-2.5">
+              <Grid2x2 className="w-6 h-6 text-blue-400" aria-hidden="true" />
+              <span>Category Index</span>
+            </h1>
+            <p className="text-sm text-slate-300">
+              Query canonical category slugs and tag your channel in <code className="font-mono text-xs">moq_social</code>.
+            </p>
+          </header>
+
+          {!socialAvailable ? (
+            <EmptyState
+              tone="warning"
+              icon={<Tag className="w-6 h-6" />}
+              title={socialNotice ? 'Durable Social DNA Unavailable' : 'Loading categories…'}
+              description={socialNotice ? 'Connect the moq_social role to query or update channel categories.' : 'Checking the durable social service.'}
+            />
+          ) : (
+            <div className="rounded-2xl bg-[#13161F] border border-white/[0.08] p-6 space-y-4">
               <form
                 onSubmit={(e) => void handleBrowseCategory(e)}
-                className="flex flex-wrap items-center gap-2"
+                className="flex flex-col sm:flex-row gap-2.5"
               >
                 <input
                   type="text"
                   value={categorySlugInput}
                   onChange={(e) => setCategorySlugInput(e.target.value)}
                   placeholder="canonical slug, e.g. rust-dev"
-                  className="px-3 py-1.5 text-xs font-mono bg-[#0B0E14] border border-white/15 rounded-lg text-white"
+                  aria-label="Category slug"
+                  className="flex-1 min-h-[44px] px-3.5 text-sm font-mono bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
                 />
                 <button
                   type="submit"
-                  className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
+                  className="min-h-[44px] px-5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-600 rounded-xl cursor-pointer"
                 >
                   Query Category
                 </button>
@@ -577,22 +812,26 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                   type="button"
                   disabled={busy}
                   onClick={() => void handleTagSelfCategory()}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/[0.08] hover:bg-white/[0.15] rounded-lg cursor-pointer"
+                  className="min-h-[44px] px-4 text-sm font-medium text-slate-100 bg-white/[0.07] hover:bg-white/[0.12] border border-white/12 rounded-xl cursor-pointer"
                 >
                   Tag My Channel
                 </button>
               </form>
+
               {categoryResults !== null && (
-                <div className="text-xs text-slate-300 space-y-1">
-                  <div className="text-slate-400">
-                    Channels in <code className="font-mono">{categorySlugInput}</code> ({categoryResults.length}):
-                  </div>
+                <div className="pt-3 border-t border-white/[0.08] space-y-2 text-xs">
+                  <p className="text-slate-300 font-medium">
+                    Channels in <code className="font-mono text-white">{categorySlugInput}</code> ({categoryResults.length})
+                  </p>
                   {categoryResults.length === 0 ? (
-                    <div className="text-slate-500">None registered yet.</div>
+                    <p className="text-slate-400">No channels registered in this category yet.</p>
                   ) : (
-                    <ul className="space-y-1 font-mono text-[11px]">
+                    <ul className="space-y-1.5 font-mono">
                       {categoryResults.map((agent) => (
-                        <li key={agent} className="truncate">
+                        <li
+                          key={agent}
+                          className="px-3 py-2 rounded-lg bg-[#0A0B0F] border border-white/[0.06] text-slate-200 truncate"
+                        >
                           {agent}
                         </li>
                       ))}
@@ -600,204 +839,327 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                   )}
                 </div>
               )}
-            </section>
+            </div>
           )}
-        </div>
+        </section>
       )}
 
-      {!backendError && appView === 'studio' && (
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
-          {/* Broadcast Control */}
-          <section className="rounded-xl border border-white/10 bg-[#121721] p-6 space-y-5">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h1 className="font-display text-xl font-bold text-white">
-                  Real Broadcaster Studio
-                </h1>
-                <p className="text-xs text-slate-400">
-                  Publishes a real Holochain session and MoQ/QUIC AV1 stream via <code className="font-mono">POST /api/share</code>.
-                </p>
-              </div>
-              {appState?.state === 'sharing' && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleStopShare()}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-500 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
-                >
-                  <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                  <span>End Broadcast</span>
-                </button>
-              )}
+      {/* WATCH */}
+      {appView === 'watch' && (
+        <section className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="font-display text-xl sm:text-2xl font-bold text-white">
+                {watchedSession?.title || 'Live MoQ Broadcast'}
+              </h1>
+              <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                {appState?.watch?.session_id
+                  ? `Session ${appState.watch.session_id} · ${videoStatus}`
+                  : 'No active watch session'}
+              </p>
             </div>
-
-            {appState?.share ? (
-              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-4 space-y-2 text-xs">
-                <div className="font-semibold text-emerald-200">
-                  Broadcast Active ({appState.share.state})
-                </div>
-                <div className="font-mono text-slate-200">
-                  Session: {appState.share.session_id}
-                </div>
-                <div className="flex flex-wrap gap-4 text-slate-300">
-                  <span>Source: {appState.share.source}</span>
-                  <span>Access: {appState.share.access}</span>
-                  <span className="inline-flex items-center gap-1">
-                    <Users className="w-3.5 h-3.5" aria-hidden="true" />
-                    Viewers: {appState.share.viewers ?? 0}
-                  </span>
-                  <span>Objects: {appState.share.objects_published ?? 0}</span>
-                </div>
-              </div>
-            ) : (
-              <form onSubmit={(e) => void handleStartShare(e)} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1">
-                    Stream Title
-                  </label>
-                  <input
-                    type="text"
-                    value={shareTitle}
-                    onChange={(e) => setShareTitle(e.target.value)}
-                    placeholder="e.g. Live Holochain MoQ Screen Share"
-                    className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
-                  />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Capture Source
-                    </label>
-                    <select
-                      value={shareSource}
-                      onChange={(e) =>
-                        setShareSource(e.target.value as 'screen' | 'synthetic')
-                      }
-                      className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
-                    >
-                      <option value="synthetic">Synthetic Test Pattern (AV1)</option>
-                      <option value="screen">Linux Screen Capture (AV1)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Admission Policy
-                    </label>
-                    <select
-                      value={shareAccess}
-                      onChange={(e) =>
-                        setShareAccess(e.target.value as 'public' | 'allowed')
-                      }
-                      className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
-                    >
-                      <option value="public">Public (Anyone)</option>
-                      <option value="allowed">Invite-Only (Allowlist)</option>
-                    </select>
-                  </div>
-                </div>
-                {shareAccess === 'allowed' && (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Allowed AgentPubKeys (comma or newline separated)
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={allowedAgentsText}
-                      onChange={(e) => setAllowedAgentsText(e.target.value)}
-                      placeholder="uhCAk..."
-                      className="w-full px-3 py-2 text-xs font-mono bg-[#0B0E14] border border-white/15 rounded-lg text-white"
-                    />
-                  </div>
-                )}
-                <button
-                  type="submit"
-                  disabled={busy || appState?.state !== 'ready'}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
-                >
-                  <Radio className="w-4 h-4" aria-hidden="true" />
-                  <span>Start Real Broadcast</span>
-                </button>
-              </form>
+            {appState?.watch && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleLeaveWatch()}
+                className="min-h-[44px] px-4 rounded-xl text-xs font-semibold text-white bg-red-600 hover:bg-red-500 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                Leave Stream
+              </button>
             )}
-          </section>
+          </div>
 
-          {/* Durable Profile & Moderation (moq_social) */}
-          {socialAvailable && (
-            <div className="space-y-6">
-              <section className="rounded-xl border border-white/10 bg-[#121721] p-6 space-y-4">
-                <div className="flex items-center gap-2">
-                  <UserCog className="w-4 h-4 text-blue-400" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-white">
-                    Durable Channel Profile (Append-Only)
-                  </h2>
+          {!appState?.watch ? (
+            <EmptyState
+              icon={<Tv className="w-6 h-6" />}
+              title="No Active Watch Session"
+              description="Choose a live broadcast from the Holochain directory to begin AV1 WebCodecs playback."
+              primaryAction={{
+                label: 'Browse Live Broadcasts',
+                onClick: () => onSelectAppView('browse'),
+              }}
+            />
+          ) : (
+            <div
+              className={`grid gap-6 ${
+                theatreMode ? 'grid-cols-1' : 'grid-cols-1 xl:grid-cols-12'
+              }`}
+            >
+              <div className={theatreMode ? '' : 'xl:col-span-8'}>
+                <VideoPlayerStage
+                  title={watchedSession?.title || 'Live MoQ Broadcast'}
+                  isLive={appState.watch.state === 'live'}
+                  isPrivate={Boolean(watchedSession?.private)}
+                  connectionState={watchConnectionState}
+                  connectionLabel={
+                    appState.watch.state === 'reconnecting' && appState.watch.reconnect_attempt
+                      ? `Reconnecting (#${appState.watch.reconnect_attempt})`
+                      : undefined
+                  }
+                  statusDetail={videoStatus}
+                  codecLabel="AV1"
+                  resolutionLabel={
+                    appState.watch.width > 0
+                      ? `${appState.watch.width}×${appState.watch.height}`
+                      : undefined
+                  }
+                  theatreMode={theatreMode}
+                  onToggleTheatreMode={() => setTheatreMode((t) => !t)}
+                  terminalOverlay={watchTerminalOverlay}
+                  diagnosticsContent={
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h2 className="font-display text-sm font-semibold text-white">
+                          Real-Backend Stream Telemetry
+                        </h2>
+                        <ProvenanceBadge provenance="measured" />
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                        <div className="p-3 rounded-xl bg-[#0A0B0F] border border-white/[0.08]">
+                          <span className="text-slate-400 block">Watch State</span>
+                          <span className="font-mono text-white font-medium mt-0.5 block">
+                            {appState.watch.state}
+                          </span>
+                        </div>
+                        <div className="p-3 rounded-xl bg-[#0A0B0F] border border-white/[0.08]">
+                          <span className="text-slate-400 block">Decoded Pictures</span>
+                          <span className="font-mono text-white font-medium mt-0.5 block tabular-nums">
+                            {appState.watch.pictures.toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="p-3 rounded-xl bg-[#0A0B0F] border border-white/[0.08]">
+                          <span className="text-slate-400 block">Decoder Epoch</span>
+                          <span className="font-mono text-white font-medium mt-0.5 block tabular-nums">
+                            {appState.watch.epoch}
+                          </span>
+                        </div>
+                        <div className="p-3 rounded-xl bg-[#0A0B0F] border border-white/[0.08]">
+                          <span className="text-slate-400 block">Connection</span>
+                          <span className="font-mono text-white font-medium mt-0.5 block">
+                            {appState.watch.connection_state ?? 'n/a'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  }
+                >
+                  <canvas ref={canvasRef} className="w-full h-full object-contain" />
+                </VideoPlayerStage>
+              </div>
+
+              <aside className={theatreMode ? '' : 'xl:col-span-4'}>
+                <div className="rounded-2xl bg-[#13161F] border border-white/[0.08] p-5 space-y-4">
+                  <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
+                    <h2 className="font-display text-base font-semibold text-white">
+                      Live Chat &amp; Presence
+                    </h2>
+                    <span className="px-2 py-0.5 text-[11px] rounded-full bg-white/[0.06] text-slate-300 border border-white/10">
+                      Deferred (Phase 7)
+                    </span>
+                  </div>
+                  <div className="py-5 px-4 rounded-xl bg-[#0A0B0F] border border-white/[0.06] text-center space-y-2">
+                    <MessageSquareOff className="w-5 h-5 text-slate-400 mx-auto" aria-hidden="true" />
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      Realtime live chat and viewer presence are deferred backend features and are not enabled in this milestone.
+                    </p>
+                  </div>
                 </div>
-                <form onSubmit={(e) => void handlePublishProfile(e)} className="space-y-3">
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">
-                      Display Name (max 64 bytes)
+              </aside>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* BROADCASTER STUDIO */}
+      {appView === 'studio' && (
+        <div className="space-y-6">
+          <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-white/[0.08]">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <h1 className="font-display text-2xl font-bold text-white">
+                  Broadcaster Studio
+                </h1>
+                {appState?.state === 'sharing' && <LiveBadge label="ON AIR" size="md" />}
+              </div>
+              <p className="text-xs text-slate-400 mt-1">
+                Publishes a genuine Holochain session and native AV1 MoQ/QUIC stream via <code className="font-mono">POST /api/share</code>.
+              </p>
+            </div>
+            {appState?.state === 'sharing' && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleStopShare()}
+                className="min-h-[44px] px-5 rounded-xl text-sm font-semibold text-white bg-red-600 hover:bg-red-500 disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Square className="w-4 h-4 fill-current" aria-hidden="true" />
+                <span>End Broadcast</span>
+              </button>
+            )}
+          </header>
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+            <section className="xl:col-span-7 rounded-2xl border border-white/[0.08] bg-[#13161F] p-6 space-y-5">
+              {appState?.share ? (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <LiveBadge label={`LIVE · ${appState.share.state}`} size="md" />
+                      <AccessBadge isPrivate={appState.share.access === 'allowed'} />
+                    </div>
+                    <span className="text-xs font-mono text-slate-300 inline-flex items-center gap-1.5 tabular-nums">
+                      <Clock className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                      <span>{formatElapsedSeconds(appState.share.created_at, nowTick)}</span>
+                    </span>
+                  </div>
+
+                  <h2 className="font-display text-lg font-bold text-white">
+                    {appState.share.title || 'Active Live Broadcast'}
+                  </h2>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div className="p-3 rounded-xl bg-[#0A0B0F] border border-white/[0.06]">
+                      <span className="text-slate-400 block">Source</span>
+                      <span className="font-mono text-white font-semibold mt-0.5 block">
+                        {appState.share.source ?? 'unknown'}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#0A0B0F] border border-white/[0.06]">
+                      <span className="text-slate-400 block">Viewers</span>
+                      <span className="font-mono text-white font-semibold mt-0.5 block tabular-nums">
+                        {appState.share.viewers ?? 0}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#0A0B0F] border border-white/[0.06]">
+                      <span className="text-slate-400 block">Objects Published</span>
+                      <span className="font-mono text-white font-semibold mt-0.5 block tabular-nums">
+                        {appState.share.objects_published ?? 0}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#0A0B0F] border border-white/[0.06]">
+                      <span className="text-slate-400 block">Session ID</span>
+                      <span className="font-mono text-white font-medium mt-0.5 block truncate">
+                        {appState.share.session_id}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={(e) => void handleStartShare(e)} className="space-y-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="real-share-title"
+                      className="block text-xs font-medium text-slate-200"
+                    >
+                      Stream Title
                     </label>
                     <input
+                      id="real-share-title"
                       type="text"
-                      value={profileDisplayName}
-                      onChange={(e) => setProfileDisplayName(e.target.value)}
-                      placeholder="Your broadcaster name"
-                      className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
+                      value={shareTitle}
+                      onChange={(e) => setShareTitle(e.target.value)}
+                      placeholder="e.g. Live Holochain MoQ Screen Share"
+                      className="w-full min-h-[44px] px-3.5 text-sm bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">
-                      Bio (max 512 bytes)
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={profileBio}
-                      onChange={(e) => setProfileBio(e.target.value)}
-                      placeholder="About your channel..."
-                      className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="real-share-source"
+                        className="block text-xs font-medium text-slate-200"
+                      >
+                        Capture Source (Native Rust Backend)
+                      </label>
+                      <select
+                        id="real-share-source"
+                        value={shareSource}
+                        onChange={(e) =>
+                          setShareSource(e.target.value as 'screen' | 'synthetic')
+                        }
+                        className="w-full min-h-[44px] px-3 text-sm bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
+                      >
+                        <option value="synthetic">Synthetic Test Pattern (AV1)</option>
+                        <option value="screen">Linux Screen Capture (AV1)</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="real-share-access"
+                        className="block text-xs font-medium text-slate-200"
+                      >
+                        Admission Policy
+                      </label>
+                      <select
+                        id="real-share-access"
+                        value={shareAccess}
+                        onChange={(e) =>
+                          setShareAccess(e.target.value as 'public' | 'allowed')
+                        }
+                        className="w-full min-h-[44px] px-3 text-sm bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
+                      >
+                        <option value="public">Public (Anyone)</option>
+                        <option value="allowed">Invite-Only (Allowlist)</option>
+                      </select>
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">
-                      Avatar URL (optional, http:// or https://)
-                    </label>
-                    <input
-                      type="text"
-                      value={profileAvatarUrl}
-                      onChange={(e) => setProfileAvatarUrl(e.target.value)}
-                      placeholder="https://..."
-                      className="w-full px-3 py-2 text-xs font-mono bg-[#0B0E14] border border-white/15 rounded-lg text-white"
-                    />
-                  </div>
+                  {shareAccess === 'allowed' && (
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="real-allowed-agents"
+                        className="block text-xs font-medium text-slate-200"
+                      >
+                        Allowed AgentPubKeys (comma or newline separated)
+                      </label>
+                      <textarea
+                        id="real-allowed-agents"
+                        rows={3}
+                        value={allowedAgentsText}
+                        onChange={(e) => setAllowedAgentsText(e.target.value)}
+                        placeholder="uhCAk..."
+                        className="w-full p-3 text-xs font-mono bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
+                      />
+                    </div>
+                  )}
                   <button
                     type="submit"
-                    disabled={busy || !profileDisplayName.trim()}
-                    className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg cursor-pointer"
+                    disabled={busy || appState?.state !== 'ready'}
+                    className="min-h-[44px] px-6 rounded-xl text-sm font-semibold text-white bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-50 inline-flex items-center gap-2 transition-colors cursor-pointer"
                   >
-                    Publish Profile to DHT
+                    <Radio className="w-4 h-4" aria-hidden="true" />
+                    <span>Start Broadcast</span>
                   </button>
                 </form>
-              </section>
+              )}
+            </section>
 
-              <section className="rounded-xl border border-white/10 bg-[#121721] p-6 space-y-4">
-                <div className="flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-white">
-                    Channel Moderators &amp; Durable Bans
+            {/* Durable Moderation Panel (Real Backend) */}
+            {socialAvailable && (
+              <section className="xl:col-span-5 rounded-2xl border border-white/[0.08] bg-[#13161F] p-5 space-y-4">
+                <div>
+                  <h2 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                    <span>Durable Moderators &amp; Bans</span>
                   </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Stored in <code className="font-mono">moq_social</code>. Temporary timeouts remain deferred.
+                  </p>
                 </div>
+
                 <div className="flex flex-wrap gap-2">
                   <input
                     type="text"
                     value={modTargetAgent}
                     onChange={(e) => setModTargetAgent(e.target.value)}
                     placeholder="Target AgentPubKey (uhCAk...)"
-                    className="flex-1 min-w-[200px] px-3 py-1.5 text-xs font-mono bg-[#0B0E14] border border-white/15 rounded-lg text-white"
+                    aria-label="Target agent public key"
+                    className="flex-1 min-w-[180px] min-h-[40px] px-3 text-xs font-mono bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
                   />
                   <button
                     type="button"
                     disabled={busy || !modTargetAgent.trim()}
                     onClick={() => void handleModAction('assign_mod', modTargetAgent)}
-                    className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg cursor-pointer"
+                    className="min-h-[40px] px-3 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-xl cursor-pointer"
                   >
                     Assign Mod
                   </button>
@@ -805,7 +1167,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                     type="button"
                     disabled={busy || !modTargetAgent.trim()}
                     onClick={() => void handleModAction('ban', modTargetAgent)}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-500 disabled:opacity-50 rounded-lg cursor-pointer"
+                    className="min-h-[40px] px-3 text-xs font-semibold text-white bg-red-600 hover:bg-red-500 disabled:opacity-50 rounded-xl inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Ban className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Ban</span>
@@ -814,16 +1176,16 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                   <div className="space-y-1.5">
-                    <div className="font-medium text-slate-300">
+                    <div className="font-medium text-slate-200">
                       Moderators ({moderationLists.moderators.length})
                     </div>
                     {moderationLists.moderators.length === 0 ? (
-                      <div className="text-slate-500">None assigned</div>
+                      <div className="text-slate-400">None assigned</div>
                     ) : (
                       moderationLists.moderators.map((m) => (
                         <div
                           key={m}
-                          className="flex items-center justify-between gap-2 bg-[#0B0E14] px-2.5 py-1.5 rounded border border-white/10"
+                          className="flex items-center justify-between gap-2 bg-[#0A0B0F] px-3 py-2 rounded-xl border border-white/[0.08]"
                         >
                           <span className="font-mono text-[11px] truncate">{m}</span>
                           <button
@@ -838,16 +1200,16 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                     )}
                   </div>
                   <div className="space-y-1.5">
-                    <div className="font-medium text-slate-300">
+                    <div className="font-medium text-slate-200">
                       Durable Bans ({moderationLists.banned.length})
                     </div>
                     {moderationLists.banned.length === 0 ? (
-                      <div className="text-slate-500">None banned</div>
+                      <div className="text-slate-400">None banned</div>
                     ) : (
                       moderationLists.banned.map((b) => (
                         <div
                           key={b}
-                          className="flex items-center justify-between gap-2 bg-[#0B0E14] px-2.5 py-1.5 rounded border border-white/10"
+                          className="flex items-center justify-between gap-2 bg-[#0A0B0F] px-3 py-2 rounded-xl border border-white/[0.08]"
                         >
                           <span className="font-mono text-[11px] truncate">{b}</span>
                           <button
@@ -863,52 +1225,103 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                   </div>
                 </div>
               </section>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
 
-      {!backendError && appView === 'watch' && (
-        <section className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h1 className="font-display text-xl font-bold text-white">
-                Live MoQ Stream Viewer
-              </h1>
-              <p className="text-xs text-slate-400 font-mono">
-                {appState?.watch?.session_id
-                  ? `Session ${appState.watch.session_id} · ${appState.watch.state} · ${videoStatus}`
-                  : 'No active watch session. Choose a live stream in Browse.'}
-              </p>
+      {/* CHANNEL PROFILE (Real Durable Social Profile) */}
+      {appView === 'profile' && (
+        <section className="max-w-4xl space-y-6">
+          <div className="rounded-2xl bg-[#13161F] border border-white/[0.08] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-4 min-w-0">
+              <ChannelAvatar
+                displayName={localProfile?.display_name ?? 'Local Broadcaster'}
+                avatarUrl={localProfile?.avatar_url ?? null}
+                size="xl"
+              />
+              <div className="min-w-0 space-y-1">
+                <h1 className="font-display text-2xl font-bold text-white truncate">
+                  {localProfile?.display_name ?? 'Unnamed Channel'}
+                </h1>
+                <p className="text-xs font-mono text-slate-400 truncate">
+                  {appState?.agent ?? 'Connecting identity...'}
+                </p>
+                <p className="text-xs text-slate-300 flex items-center gap-3">
+                  <span className="inline-flex items-center gap-1">
+                    <Users className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                    {socialAvailable ? `${followLists.followers.length} followers` : 'Followers unavailable'}
+                  </span>
+                  <span>{socialAvailable ? `${followLists.following.length} following` : 'Following unavailable'}</span>
+                </p>
+              </div>
             </div>
-            {appState?.watch && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleLeaveWatch()}
-                className="px-3.5 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-500 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
-              >
-                Leave Stream
-              </button>
-            )}
           </div>
 
-          <div className="rounded-xl border border-white/10 bg-black aspect-video w-full max-w-4xl overflow-hidden flex items-center justify-center relative">
-            <canvas ref={canvasRef} className="w-full h-full object-contain" />
-            {!appState?.watch && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-slate-400">
-                <Tv className="w-8 h-8 opacity-50" aria-hidden="true" />
-                <p className="text-sm">Select a live session in Browse to start watching.</p>
-                <button
-                  type="button"
-                  onClick={() => onSelectAppView('browse')}
-                  className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
-                >
-                  Browse Live Sessions
-                </button>
+          {socialAvailable ? (
+            <form
+              onSubmit={(e) => void handlePublishProfile(e)}
+              className="rounded-2xl bg-[#13161F] border border-white/[0.08] p-6 space-y-4"
+            >
+              <div className="flex items-center gap-2">
+                <UserCog className="w-4 h-4 text-blue-400" aria-hidden="true" />
+                <h2 className="font-display text-base font-semibold text-white">
+                  Publish Durable Channel Profile (Append-Only)
+                </h2>
               </div>
-            )}
-          </div>
+              <div className="space-y-1.5">
+                <label htmlFor="real-prof-name" className="block text-xs text-slate-200">
+                  Display Name (max 64 bytes)
+                </label>
+                <input
+                  id="real-prof-name"
+                  type="text"
+                  value={profileDisplayName}
+                  onChange={(e) => setProfileDisplayName(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 text-sm bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="real-prof-bio" className="block text-xs text-slate-200">
+                  Biography (max 512 bytes)
+                </label>
+                <textarea
+                  id="real-prof-bio"
+                  rows={3}
+                  value={profileBio}
+                  onChange={(e) => setProfileBio(e.target.value)}
+                  className="w-full p-3.5 text-sm bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="real-prof-avatar" className="block text-xs text-slate-200">
+                  Avatar URL (optional, http:// or https://)
+                </label>
+                <input
+                  id="real-prof-avatar"
+                  type="url"
+                  value={profileAvatarUrl}
+                  onChange={(e) => setProfileAvatarUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full min-h-[44px] px-3.5 text-sm font-mono bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={busy || !profileDisplayName.trim()}
+                className="min-h-[44px] px-5 rounded-xl text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
+              >
+                Publish Profile to DHT
+              </button>
+            </form>
+          ) : (
+            <EmptyState
+              tone="warning"
+              icon={<User className="w-6 h-6" />}
+              title="Durable Social DNA Unavailable"
+              description="Connect moq_social to publish or view durable channel profiles."
+            />
+          )}
         </section>
       )}
     </div>

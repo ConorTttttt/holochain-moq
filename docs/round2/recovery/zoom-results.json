@@ -1,0 +1,12 @@
+{
+  "zoom": 2,
+  "before": {
+    "width": 1440,
+    "ratio": 1
+  },
+  "after": {
+    "width": 720,
+    "ratio": 2,
+    "overflow": false
+  }
+}

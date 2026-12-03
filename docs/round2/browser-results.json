@@ -1,0 +1,1213 @@
+{
+  "checks": [
+    "Different simulated and real identities: shell, Settings and durable profile publishing stay isolated",
+    "Refresh retains real backend and durable identity",
+    "Real frontend broadcast start and shell live status",
+    "Genuine session discovery, remote durable profile and real follow",
+    "Real durable category membership discovery",
+    "Real WebSocket AV1 WebCodecs canvas playback with nonzero pixels",
+    "Audio control disabled; realtime chat and presence explicitly unavailable",
+    "Owner token remains private from unauthenticated state across Settings and Diagnostics navigation",
+    "Owner can stop the active watch",
+    "Captured eleven views at all six requested viewport widths",
+    "Profile modal focus containment, Escape and focus restoration",
+    "Mobile drawer keyboard navigation, focus containment and Escape",
+    "Reduced motion, 200% visual scaling and CSS viewport reflow",
+    "Real frontend broadcast stop",
+    "Invite-only backend admission rejects unlisted agent and accepts allowed real agent",
+    "Missing social DNA is shown as unavailable without simulated relationships",
+    "Backend disconnection clears real identity and shows actionable error state"
+  ],
+  "layouts": [
+    {
+      "name": "watch",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    }
+  ],
+  "axe": [
+    {
+      "name": "watch-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 21
+    },
+    {
+      "name": "watch-1440",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 23
+    },
+    {
+      "name": "home-390",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 18
+    },
+    {
+      "name": "following-390",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 20
+    },
+    {
+      "name": "categories-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 22
+    },
+    {
+      "name": "search-390",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 20
+    },
+    {
+      "name": "studio-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 22
+    },
+    {
+      "name": "profile-390",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 21
+    },
+    {
+      "name": "settings-390",
+      "violations": [],
+      "incomplete": [],
+      "passes": 24
+    },
+    {
+      "name": "diagnostics-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 29
+    },
+    {
+      "name": "moderation-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 22
+    },
+    {
+      "name": "workbench-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 28
+    },
+    {
+      "name": "home-1440",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 23
+    },
+    {
+      "name": "following-1440",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 25
+    },
+    {
+      "name": "categories-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 25
+    },
+    {
+      "name": "search-1440",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 23
+    },
+    {
+      "name": "studio-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 25
+    },
+    {
+      "name": "profile-1440",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr"
+      ],
+      "passes": 24
+    },
+    {
+      "name": "settings-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 24
+    },
+    {
+      "name": "diagnostics-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 28
+    },
+    {
+      "name": "moderation-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 25
+    },
+    {
+      "name": "workbench-1440",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 27
+    }
+  ],
+  "errors": [],
+  "initialAxeFindings": [
+    {
+      "name": "categories-390",
+      "violations": [
+        {
+          "id": "color-contrast",
+          "impact": "serious",
+          "description": "Ensure the contrast between foreground and background colors meets WCAG 2 AA minimum contrast ratio thresholds",
+          "nodes": [
+            {
+              "target": [
+                ".px-5"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.76 (foreground color: #ffffff, background color: #2b7fff, font size: 10.5pt (14px), font weight: normal). Expected contrast ratio of 4.5:1"
+            }
+          ]
+        }
+      ],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 22
+    },
+    {
+      "name": "diagnostics-390",
+      "violations": [
+        {
+          "id": "color-contrast",
+          "impact": "serious",
+          "description": "Ensure the contrast between foreground and background colors meets WCAG 2 AA minimum contrast ratio thresholds",
+          "nodes": [
+            {
+              "target": [
+                ".bg-amber-600"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.19 (foreground color: #ffffff, background color: #e17100, font size: 9.0pt (12px), font weight: normal). Expected contrast ratio of 4.5:1"
+            }
+          ]
+        },
+        {
+          "id": "definition-list",
+          "impact": "serious",
+          "description": "Ensure <dl> elements are structured correctly",
+          "nodes": [
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl"
+              ],
+              "summary": "Fix all of the following:\n  dl element has direct children that are not allowed: div > div, div > p"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl"
+              ],
+              "summary": "Fix all of the following:\n  dl element has direct children that are not allowed: div > div, div > p"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl"
+              ],
+              "summary": "Fix all of the following:\n  dl element has direct children that are not allowed: div > div, div > p"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(4) > dl"
+              ],
+              "summary": "Fix all of the following:\n  dl element has direct children that are not allowed: div > div, div > p"
+            }
+          ]
+        },
+        {
+          "id": "dlitem",
+          "impact": "serious",
+          "description": "Ensure <dt> and <dd> elements are contained by a <dl>",
+          "nodes": [
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(4) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(4) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(5) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(5) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(4) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(4) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(5) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(5) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".py-3.first\\:pt-1.last\\:pb-0:nth-child(6) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".py-3.first\\:pt-1.last\\:pb-0:nth-child(6) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(4) > dl > .py-3.first\\:pt-1.last\\:pb-0 > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(4) > dl > .py-3.first\\:pt-1.last\\:pb-0 > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            }
+          ]
+        },
+        {
+          "id": "scrollable-region-focusable",
+          "impact": "serious",
+          "description": "Ensure elements that have scrollable content are accessible by keyboard in Safari",
+          "nodes": [
+            {
+              "target": [
+                ".overflow-x-auto"
+              ],
+              "summary": "Fix any of the following:\n  Element should have focusable content\n  Element should be focusable"
+            }
+          ]
+        }
+      ],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 26
+    },
+    {
+      "name": "workbench-390",
+      "violations": [
+        {
+          "id": "color-contrast",
+          "impact": "serious",
+          "description": "Ensure the contrast between foreground and background colors meets WCAG 2 AA minimum contrast ratio thresholds",
+          "nodes": [
+            {
+              "target": [
+                ".text-\\[11px\\].text-slate-400.justify-between > span:nth-child(1)"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 2.63 (foreground color: #90a1b9, background color: #ffffff, font size: 8.3pt (11px), font weight: normal). Expected contrast ratio of 4.5:1"
+            },
+            {
+              "target": [
+                ".text-\\[11px\\].text-slate-400.justify-between > span:nth-child(2)"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 2.63 (foreground color: #90a1b9, background color: #ffffff, font size: 8.3pt (11px), font weight: normal). Expected contrast ratio of 4.5:1"
+            },
+            {
+              "target": [
+                ".text-\\[11px\\].text-slate-400.justify-between > span:nth-child(3)"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 2.63 (foreground color: #90a1b9, background color: #ffffff, font size: 8.3pt (11px), font weight: normal). Expected contrast ratio of 4.5:1"
+            }
+          ]
+        },
+        {
+          "id": "scrollable-region-focusable",
+          "impact": "serious",
+          "description": "Ensure elements that have scrollable content are accessible by keyboard in Safari",
+          "nodes": [
+            {
+              "target": [
+                ".overflow-x-auto.text-\\[11px\\].text-slate-500"
+              ],
+              "summary": "Fix any of the following:\n  Element should have focusable content\n  Element should be focusable"
+            }
+          ]
+        }
+      ],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 28
+    },
+    {
+      "name": "categories-1440",
+      "violations": [
+        {
+          "id": "color-contrast",
+          "impact": "serious",
+          "description": "Ensure the contrast between foreground and background colors meets WCAG 2 AA minimum contrast ratio thresholds",
+          "nodes": [
+            {
+              "target": [
+                ".px-5"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.76 (foreground color: #ffffff, background color: #2b7fff, font size: 10.5pt (14px), font weight: normal). Expected contrast ratio of 4.5:1"
+            }
+          ]
+        }
+      ],
+      "incomplete": [],
+      "passes": 25
+    },
+    {
+      "name": "diagnostics-1440",
+      "violations": [
+        {
+          "id": "color-contrast",
+          "impact": "serious",
+          "description": "Ensure the contrast between foreground and background colors meets WCAG 2 AA minimum contrast ratio thresholds",
+          "nodes": [
+            {
+              "target": [
+                ".bg-amber-600"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.19 (foreground color: #ffffff, background color: #e17100, font size: 9.0pt (12px), font weight: normal). Expected contrast ratio of 4.5:1"
+            }
+          ]
+        },
+        {
+          "id": "definition-list",
+          "impact": "serious",
+          "description": "Ensure <dl> elements are structured correctly",
+          "nodes": [
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl"
+              ],
+              "summary": "Fix all of the following:\n  dl element has direct children that are not allowed: div > div, div > p"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl"
+              ],
+              "summary": "Fix all of the following:\n  dl element has direct children that are not allowed: div > div, div > p"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl"
+              ],
+              "summary": "Fix all of the following:\n  dl element has direct children that are not allowed: div > div, div > p"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(4) > dl"
+              ],
+              "summary": "Fix all of the following:\n  dl element has direct children that are not allowed: div > div, div > p"
+            }
+          ]
+        },
+        {
+          "id": "dlitem",
+          "impact": "serious",
+          "description": "Ensure <dt> and <dd> elements are contained by a <dl>",
+          "nodes": [
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(1) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(4) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(4) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(5) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(2) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(5) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(1) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(2) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(3) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(4) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(4) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(5) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(3) > dl > .py-3.first\\:pt-1.last\\:pb-0:nth-child(5) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".py-3.first\\:pt-1.last\\:pb-0:nth-child(6) > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".py-3.first\\:pt-1.last\\:pb-0:nth-child(6) > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(4) > dl > .py-3.first\\:pt-1.last\\:pb-0 > .items-baseline.flex-wrap.justify-between > dt"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            },
+            {
+              "target": [
+                ".rounded-2xl.bg-\\[\\#13161F\\].space-y-3:nth-child(4) > dl > .py-3.first\\:pt-1.last\\:pb-0 > .items-baseline.flex-wrap.justify-between > .gap-2\\.5.shrink-0.flex > dd"
+              ],
+              "summary": "Fix any of the following:\n  Description list item does not have a <dl> parent element"
+            }
+          ]
+        }
+      ],
+      "incomplete": [],
+      "passes": 26
+    },
+    {
+      "name": "workbench-1440",
+      "violations": [
+        {
+          "id": "color-contrast",
+          "impact": "serious",
+          "description": "Ensure the contrast between foreground and background colors meets WCAG 2 AA minimum contrast ratio thresholds",
+          "nodes": [
+            {
+              "target": [
+                ".text-\\[11px\\].text-slate-400.justify-between > span:nth-child(1)"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 2.63 (foreground color: #90a1b9, background color: #ffffff, font size: 8.3pt (11px), font weight: normal). Expected contrast ratio of 4.5:1"
+            },
+            {
+              "target": [
+                ".text-\\[11px\\].text-slate-400.justify-between > span:nth-child(2)"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 2.63 (foreground color: #90a1b9, background color: #ffffff, font size: 8.3pt (11px), font weight: normal). Expected contrast ratio of 4.5:1"
+            },
+            {
+              "target": [
+                ".text-\\[11px\\].text-slate-400.justify-between > span:nth-child(3)"
+              ],
+              "summary": "Fix any of the following:\n  Element has insufficient color contrast of 2.63 (foreground color: #90a1b9, background color: #ffffff, font size: 8.3pt (11px), font weight: normal). Expected contrast ratio of 4.5:1"
+            }
+          ]
+        }
+      ],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 27
+    }
+  ],
+  "reducedMotion": {
+    "prefersReducedMotion": true,
+    "transitionDuration": "1e-05s"
+  }
+}

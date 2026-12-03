@@ -1,0 +1,9 @@
+{
+  "checks": [
+    "Missing social DNA is shown as unavailable without simulated relationships",
+    "Backend disconnection clears real identity and shows actionable error state"
+  ],
+  "layouts": [],
+  "axe": [],
+  "errors": []
+}

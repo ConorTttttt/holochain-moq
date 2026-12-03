@@ -1,0 +1,97 @@
+{
+  "browser": "firefox 159.0",
+  "source": "compact",
+  "results": [
+    {
+      "check": "social service unavailable (503), directory still ready",
+      "result": "PASS"
+    },
+    {
+      "check": "publisher local profile write",
+      "result": "PASS"
+    },
+    {
+      "check": "cross-conductor profile discovery before media tests",
+      "result": "FAIL",
+      "detail": "Timed out waiting for profile discovery"
+    },
+    {
+      "check": "cross-conductor session discovery",
+      "result": "PASS"
+    },
+    {
+      "check": "watch token ownership and isolation",
+      "result": "PASS"
+    },
+    {
+      "check": "public admission and independent simultaneous subscribers",
+      "result": "PASS"
+    },
+    {
+      "check": "firefox browser launch",
+      "result": "PASS"
+    },
+    {
+      "check": "browser real Browse and AV1 canvas playback",
+      "result": "PASS"
+    },
+    {
+      "check": "browser WebSocket interruption and automatic playback recovery",
+      "result": "PASS"
+    },
+    {
+      "check": "active browser refresh preserves real mode and permits fresh decoding",
+      "result": "PASS"
+    },
+    {
+      "check": "browser console and uncaught errors",
+      "result": "PASS"
+    },
+    {
+      "check": "broadcast stops and disappears from viewer directory",
+      "result": "PASS"
+    },
+    {
+      "check": "remove denied invite-only broadcast",
+      "result": "PASS"
+    },
+    {
+      "check": "invite-only rejects unauthorised remote agent",
+      "result": "PASS"
+    },
+    {
+      "check": "remove admitted invite-only broadcast",
+      "result": "PASS"
+    },
+    {
+      "check": "invite-only admits explicitly authorised remote agent",
+      "result": "PASS"
+    },
+    {
+      "check": "cross-conductor verified follow",
+      "result": "PASS"
+    }
+  ],
+  "capabilities": {
+    "video": true,
+    "av1": true,
+    "audio": true
+  },
+  "videoRecovery": {
+    "connections": [
+      {
+        "opened": true,
+        "media": 5,
+        "keyframes": 1,
+        "closeCode": 1006
+      },
+      {
+        "opened": true,
+        "media": 3,
+        "keyframes": 1,
+        "closeCode": null
+      }
+    ],
+    "paints": 8
+  }
+}

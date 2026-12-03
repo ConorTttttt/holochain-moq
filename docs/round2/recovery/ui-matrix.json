@@ -1,0 +1,596 @@
+{
+  "checks": [
+    "Different simulated and real identities: shell, Settings and durable profile publishing stay isolated",
+    "Refresh retains real backend and durable identity",
+    "Real frontend broadcast start and shell live status",
+    "Genuine session discovery, remote durable profile and real follow",
+    "Real durable category membership discovery",
+    "Real WebSocket AV1 WebCodecs canvas playback with nonzero pixels",
+    "Audio control disabled; realtime chat and presence explicitly unavailable",
+    "Owner token remains private from unauthenticated state across Settings and Diagnostics navigation",
+    "Owner can stop the active watch",
+    "Captured eleven views at all six requested viewport widths",
+    "Profile modal focus containment, Escape and focus restoration",
+    "Mobile drawer keyboard navigation, focus containment and Escape",
+    "Reduced motion, 200% visual scaling and CSS viewport reflow",
+    "Real frontend broadcast stop"
+  ],
+  "layouts": [
+    {
+      "name": "watch",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "watch",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "home",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "following",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "search",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "studio",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "profile",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "settings",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "moderation",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    }
+  ],
+  "axe": [
+    {
+      "name": "watch-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 21
+    },
+    {
+      "name": "watch-1440",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 23
+    },
+    {
+      "name": "home-390",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 18
+    },
+    {
+      "name": "following-390",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 20
+    },
+    {
+      "name": "categories-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 22
+    },
+    {
+      "name": "search-390",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 20
+    },
+    {
+      "name": "studio-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 22
+    },
+    {
+      "name": "profile-390",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 21
+    },
+    {
+      "name": "settings-390",
+      "violations": [],
+      "incomplete": [],
+      "passes": 24
+    },
+    {
+      "name": "diagnostics-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 29
+    },
+    {
+      "name": "moderation-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 22
+    },
+    {
+      "name": "workbench-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 28
+    },
+    {
+      "name": "home-1440",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 23
+    },
+    {
+      "name": "following-1440",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 25
+    },
+    {
+      "name": "categories-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 25
+    },
+    {
+      "name": "search-1440",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr",
+        "color-contrast"
+      ],
+      "passes": 23
+    },
+    {
+      "name": "studio-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 25
+    },
+    {
+      "name": "profile-1440",
+      "violations": [],
+      "incomplete": [
+        "aria-prohibited-attr"
+      ],
+      "passes": 24
+    },
+    {
+      "name": "settings-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 24
+    },
+    {
+      "name": "diagnostics-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 28
+    },
+    {
+      "name": "moderation-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 25
+    },
+    {
+      "name": "workbench-1440",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 27
+    }
+  ],
+  "errors": [],
+  "unpassedCheck": {
+    "check": "Single-conductor invite-only refusal",
+    "expected": "unauthorized",
+    "observed": "connection_failed",
+    "note": "Both two-conductor browser runs separately passed typed refusal, no media for the denied viewer, and acceptance for the allowed viewer."
+  }
+}

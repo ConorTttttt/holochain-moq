@@ -199,7 +199,7 @@ export const LivePipelineView: React.FC<LivePipelineViewProps> = ({
                   Capture Source:
                 </span>
                 <div
-                  className="inline-flex p-0.5 bg-slate-100 rounded-lg border border-slate-200"
+                  className="inline-flex max-w-full flex-wrap p-0.5 bg-slate-100 rounded-lg border border-slate-200"
                   role="group"
                   aria-label="Video capture source"
                   data-testid="capture-source-switcher"
@@ -290,7 +290,7 @@ export const LivePipelineView: React.FC<LivePipelineViewProps> = ({
                   Network Topology:
                 </span>
                 <div
-                  className="inline-flex p-0.5 bg-slate-100 rounded-lg border border-slate-200"
+                  className="inline-flex max-w-full flex-wrap p-0.5 bg-slate-100 rounded-lg border border-slate-200"
                   role="group"
                   aria-label="Network topology mode"
                 >
@@ -578,7 +578,7 @@ export const LivePipelineView: React.FC<LivePipelineViewProps> = ({
                   >
                     Open 26-byte hex header →
                   </button>
-                  <div className="w-full font-mono text-[11px] text-slate-500 overflow-x-auto whitespace-nowrap">
+                  <div tabIndex={0} role="region" aria-label="Media object details" className="w-full font-mono text-[11px] text-slate-500 overflow-x-auto whitespace-nowrap">
                     26B Header: {bytesToHexArray(inspectedObj.wireHeader).join(' ')}
                   </div>
                 </div>
@@ -954,7 +954,7 @@ export const LivePipelineView: React.FC<LivePipelineViewProps> = ({
                   }
                   className="w-full accent-blue-600 cursor-pointer"
                 />
-                <div className="flex justify-between text-[11px] font-mono text-slate-400">
+                <div className="flex justify-between text-[11px] font-mono text-slate-600">
                   <span>180p (150k)</span>
                   <span>360p (650k)</span>
                   <span>720p (1.8M+)</span>
