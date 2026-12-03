@@ -1038,3 +1038,157 @@ async fn dual_role_bridge_connects_directory_and_social_cells_with_preserved_ide
         .expect("get_moderation_lists");
     assert_eq!(mod_lists.moderators, vec![bob_id]);
 }
+
+/// Task 3: Verify migration compatibility for users with an existing `moq_directory`
+/// installation. Installs `moq_directory` alone first, writes source-chain data, then
+/// installs `moq_social` side-by-side reusing the exact same `AgentPubKey`, verifies
+/// identity/CellId/data preservation, and verifies persistence across conductor restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_directory_install_adds_social_app_preserving_identity_and_data() {
+    use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory, HolochainSocialDirectory};
+    use holochain_moq_node::{PeerDirectory, SocialDirectory};
+    use holochain_moq_protocol::{
+        ChannelProfile as ProtocolProfile, Endpoint, EndpointKind, PeerEndpoint,
+        TransportIdentity,
+    };
+    use std::net::SocketAddr;
+
+    let dir_dna = SweetDnaFile::from_bundle(&directory_dna_path())
+        .await
+        .expect("moq_directory.dna should exist");
+    let social_dna = SweetDnaFile::from_bundle(&social_dna_path())
+        .await
+        .expect("moq_social.dna should exist");
+    assert_eq!(dir_dna.dna_hash().to_string(), BASELINE_DIRECTORY_DNA_HASH);
+
+    let dir_role = dir_dna.dna_hash().to_string();
+    let social_role = social_dna.dna_hash().to_string();
+
+    // 1. Existing user conductor with ONLY `moq_directory` installed.
+    let mut conductors = SweetConductorBatch::standard(1).await;
+    let conductor = &mut conductors[0];
+    let existing_agent = SweetAgents::one(conductor.keystore()).await;
+    let dir_app = conductor
+        .setup_app_for_agent("moq_directory", existing_agent.clone(), &[dir_dna])
+        .await
+        .expect("install existing moq_directory");
+    let original_cell_id = dir_app.cells()[0].cell_id().clone();
+    assert_eq!(
+        original_cell_id.dna_hash().to_string(),
+        BASELINE_DIRECTORY_DNA_HASH
+    );
+    assert_eq!(original_cell_id.agent_pubkey(), &existing_agent);
+
+    let admin_port = conductor
+        .get_arbitrary_admin_websocket_port()
+        .expect("admin port");
+    let mut dir_cfg = ConductorConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], admin_port)),
+        "moq_directory",
+    );
+    dir_cfg.role_name = dir_role.clone();
+
+    // 2. Write existing source-chain data into `moq_directory` before adding `moq_social`.
+    let peer_dir = HolochainPeerDirectory::connect(dir_cfg.clone())
+        .await
+        .expect("connect existing moq_directory");
+    let agent_b64 = peer_dir.local_identity().await.unwrap();
+    assert_eq!(agent_b64, existing_agent.to_string());
+    peer_dir
+        .publish_endpoint(PeerEndpoint {
+            agent: agent_b64.clone(),
+            endpoint: Endpoint {
+                kind: EndpointKind::Direct,
+                address: "127.0.0.1:4443".into(),
+                transport_identity: TransportIdentity {
+                    fingerprint: [0xAB; 32],
+                },
+            },
+        })
+        .await
+        .expect("publish existing directory endpoint");
+
+    // 3. Add `moq_social` as a separate installed app reusing the EXACT same AgentPubKey.
+    let social_app = conductor
+        .setup_app_for_agent("moq_social", existing_agent.clone(), &[social_dna])
+        .await
+        .expect("install moq_social alongside existing moq_directory");
+    let social_cell_id = social_app.cells()[0].cell_id().clone();
+    assert_eq!(social_cell_id.agent_pubkey(), &existing_agent);
+    assert_ne!(social_cell_id.dna_hash(), original_cell_id.dna_hash());
+
+    let mut social_cfg = ConductorConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], admin_port)),
+        "moq_social",
+    );
+    social_cfg.role_name = social_role.clone();
+    let social_dir = HolochainSocialDirectory::connect(social_cfg)
+        .await
+        .expect("connect side-by-side moq_social");
+    assert_eq!(social_dir.local_identity().await.unwrap(), agent_b64);
+
+    // 4. Write social data and verify existing directory data is untouched.
+    social_dir
+        .publish_profile(ProtocolProfile {
+            display_name: "Migrated Broadcaster".into(),
+            bio: "Existing moq_directory user upgraded with moq_social".into(),
+            avatar_url: Some("https://example.com/migrated.png".into()),
+        })
+        .await
+        .expect("publish social profile");
+    social_dir
+        .set_channel_category("rust-dev")
+        .await
+        .expect("set category");
+
+    let existing_peer = peer_dir
+        .find_peer(&agent_b64)
+        .await
+        .expect("find existing peer")
+        .expect("existing peer endpoint must still exist");
+    assert_eq!(existing_peer.endpoints[0].address, "127.0.0.1:4443");
+
+    // 5. Restart conductor and verify both cells, identity, and data persist.
+    conductor.shutdown().await;
+    conductor.startup().await;
+
+    let restarted_port = conductor
+        .get_arbitrary_admin_websocket_port()
+        .expect("restarted admin port");
+    let mut dir_cfg2 = ConductorConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], restarted_port)),
+        "moq_directory",
+    );
+    dir_cfg2.role_name = dir_role;
+    let peer_dir2 = HolochainPeerDirectory::connect(dir_cfg2)
+        .await
+        .expect("reconnect moq_directory after restart");
+    assert_eq!(peer_dir2.local_identity().await.unwrap(), agent_b64);
+    let persisted_peer = peer_dir2
+        .find_peer(&agent_b64)
+        .await
+        .unwrap()
+        .expect("directory peer must persist across restart");
+    assert_eq!(persisted_peer.endpoints[0].address, "127.0.0.1:4443");
+
+    let mut social_cfg2 = ConductorConfig::new(
+        SocketAddr::from(([127, 0, 0, 1], restarted_port)),
+        "moq_social",
+    );
+    social_cfg2.role_name = social_role;
+    let social_dir2 = HolochainSocialDirectory::connect(social_cfg2)
+        .await
+        .expect("reconnect moq_social after restart");
+    assert_eq!(social_dir2.local_identity().await.unwrap(), agent_b64);
+    let persisted_profile = social_dir2
+        .get_latest_profile(&agent_b64)
+        .await
+        .unwrap()
+        .expect("social profile must persist across restart");
+    assert_eq!(persisted_profile.display_name, "Migrated Broadcaster");
+    let persisted_cat = social_dir2
+        .get_channels_by_category("rust-dev")
+        .await
+        .unwrap();
+    assert_eq!(persisted_cat, vec![agent_b64]);
+}

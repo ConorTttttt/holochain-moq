@@ -56,7 +56,14 @@
 
 - `moq_social` is an independent DNA with its own hash, leaving `moq_directory`'s DNA hash untouched (`uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`).
 - Existing users keep their `AgentPubKey` and `moq_directory` `CellId` and source chain intact.
-- Introducing `moq_social` to an existing conductor uses a separate role (`moq_social`) in a combined hApp manifest for fresh installs, or an explicit side-by-side app install (`moq_social` app id) / provisioned role for existing installations, with per-cell signing credential authorization in `crates/hdk-bridge`.
+- **Fresh installations:** Install the combined two-role manifest `dnas/moq_social/workdir/happ-combined.yaml` (roles `moq_directory` + `moq_social`) under one installed app ID (e.g. `holochain_moq`) and launch `holochain-moq-app-web --app-id holochain_moq`.
+- **Existing `moq_directory` installations (verified on a disposable conductor in `social_dna::existing_directory_install_adds_social_app_preserving_identity_and_data`):**
+  1. Do **not** uninstall or modify the existing `moq_directory` app.
+  2. Read the user's existing `AgentPubKey` from `moq_directory`.
+  3. Install `dnas/moq_social/workdir/moq_social.dna` as a separate installed app (`--app-id moq_social`) specifying the **same `AgentPubKey`**.
+  4. Enable the `moq_social` app.
+  5. Launch `holochain-moq-app-web --app-id moq_directory --social-app-id moq_social --social-role <role>`.
+  6. `crates/hdk-bridge` authorizes signing credentials per cell for both `moq_directory` and `moq_social`; both cells share the same `AgentPubKey` and survive conductor restarts.
 
 ## 7. Build & Test Commands
 
