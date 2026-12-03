@@ -21,6 +21,13 @@ const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 const FPS: u32 = 15;
 
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+pub enum SyntheticProfile {
+    #[default]
+    Standard,
+    Compact,
+}
+
 /// Same bind/cert-dir defaults `crates/app`'s CLI and `screenshare`'s own CLI use.
 pub fn share_config(title: Option<String>) -> ShareConfig {
     ShareConfig {
@@ -40,15 +47,19 @@ pub fn share_config(title: Option<String>) -> ShareConfig {
 /// is a client error, not a state to invent.
 pub fn build_video_source(
     source: &str,
+    synthetic_profile: SyntheticProfile,
 ) -> Result<(ShareSource, Box<dyn VideoFrameSource>), ApiError> {
     match source {
-        "synthetic" => Ok((
-            ShareSource::Synthetic,
-            Box::new(
-                SyntheticVideoFrameSource::new(WIDTH as usize, HEIGHT as usize, FPS, u64::MAX)
-                    .paced(),
-            ),
-        )),
+        "synthetic" => {
+            let (width, height) = match synthetic_profile {
+                SyntheticProfile::Standard => (WIDTH as usize, HEIGHT as usize),
+                SyntheticProfile::Compact => (320, 180),
+            };
+            Ok((
+                ShareSource::Synthetic,
+                Box::new(SyntheticVideoFrameSource::new(width, height, FPS, u64::MAX).paced()),
+            ))
+        }
         "screen" => {
             let capture = ScreenSource::open(ScreenConfig {
                 width: WIDTH,

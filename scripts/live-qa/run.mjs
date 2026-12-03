@@ -13,6 +13,8 @@ import { chromium, firefox } from 'playwright-core';
 const repo = path.resolve(import.meta.dirname, '../..');
 const checkout = path.resolve(process.env.QA_CHECKOUT ?? repo);
 const engine = process.env.QA_BROWSER ?? 'chromium';
+const syntheticProfile = process.env.QA_SYNTHETIC_PROFILE ?? 'compact';
+assert.ok(['standard', 'compact'].includes(syntheticProfile), 'QA_SYNTHETIC_PROFILE must be standard or compact');
 assert.ok(['chromium', 'firefox'].includes(engine), 'QA_BROWSER must be chromium or firefox');
 const work = fs.mkdtempSync(path.join('/tmp', 'moq-qa-'));
 const artifacts = fs.mkdtempSync(path.join(path.resolve(process.env.QA_ARTIFACT_ROOT ?? os.tmpdir()), 'moq-evidence-'));
@@ -257,7 +259,11 @@ async function main() {
   });
   // Keep one isolated publisher endpoint across broadcasts. The directory may
   // return an earlier advertisement for the same publisher while gossip settles.
-  const publisher = await startApp('publisher', admins[0], ['--media-port', String(await mediaPort())]);
+  const publisher = await startApp('publisher', admins[0], [
+    '--media-port', String(await mediaPort()), '--synthetic-profile', syntheticProfile,
+  ]);
+  writeEvidence('synthetic-profile.txt', `${syntheticProfile}
+`);
   const viewer = await startApp('viewer', admins[1]);
   const second = await startApp('second-viewer', admins[1], ['--social-role', 'qa_missing_role']);
   const alice = (await expectStatus(publisher, '/state', 200)).agent;
@@ -428,6 +434,11 @@ async function main() {
       await browse();
       await clickWatch();
       await decode();
+      const resolution = await page.locator('canvas').evaluateAll(canvases =>
+        canvases.map(canvas => [canvas.width, canvas.height]));
+      const expected = syntheticProfile === 'compact' ? [320, 180] : [1280, 720];
+      assert.ok(resolution.some(([width, height]) => width === expected[0] && height === expected[1]),
+        `decoded canvas does not match the ${syntheticProfile} profile`);
     });
     if (playback) {
       phase = 'interruption';
