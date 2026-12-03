@@ -1,4 +1,6 @@
-# Holochain MoQ — Accessibility & Responsive Verification Report (WCAG 2.2 AA)
+# Holochain MoQ accessibility and responsive verification
+
+See [Round 2 browser verification](round2/README.md) for Chromium screenshots, keyboard and zoom checks, and axe results. This document records the original redesign’s static checks.
 
 ## 1. Automated Verification Results
 

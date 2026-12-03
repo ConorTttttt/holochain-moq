@@ -2,6 +2,12 @@
 
 Branch: `feat/moq-ui-ux` (based on `feat/ai-studio-integration` commit `ff6b3e6bad473a60352d8873ef94b2ee30f25ce9`).
 
+## Round 2 integration
+
+Real Backend mode now uses the authenticated Holochain agent, durable profile and backend broadcast status throughout the shell and Settings. The profile editor publishes through app-web. Watch ownership stays in memory during navigation, and switching connection mode updates the URL for refresh. Diagnostics exclude simulated metrics in Real Backend mode, and the workbench is identified as a simulation environment. The profile modal and mobile drawer contain keyboard focus and restore it on dismissal.
+
+See the [merge, test and browser results](round2/README.md).
+
 ## Added
 - **Design System (`design-system/holochain-moq/MASTER.md`, `docs/DESIGN-SYSTEM.md`):** Consumer-media charcoal dark theme, restrained `#E11D48` live broadcast accents, WCAG 2.2 AA typography/contrast tokens, spacing, radii, shadows, reduced-motion, and `scroll-padding-top` focus rules.
 - **Reusable UI Primitives (`frontend/src/components/ui/`):**

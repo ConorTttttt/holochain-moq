@@ -1,0 +1,160 @@
+{
+  "checks": [],
+  "layouts": [
+    {
+      "name": "categories",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 320,
+      "scroll": 320,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 390,
+      "scroll": 390,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 768,
+      "scroll": 768,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 1024,
+      "scroll": 1024,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 1440,
+      "scroll": 1440,
+      "overflow": false
+    },
+    {
+      "name": "categories",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "diagnostics",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    },
+    {
+      "name": "workbench",
+      "width": 1920,
+      "scroll": 1920,
+      "overflow": false
+    }
+  ],
+  "axe": [
+    {
+      "name": "categories-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 22
+    },
+    {
+      "name": "diagnostics-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 29
+    },
+    {
+      "name": "workbench-390",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 28
+    },
+    {
+      "name": "categories-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 25
+    },
+    {
+      "name": "diagnostics-1440",
+      "violations": [],
+      "incomplete": [],
+      "passes": 28
+    },
+    {
+      "name": "workbench-1440",
+      "violations": [],
+      "incomplete": [
+        "color-contrast"
+      ],
+      "passes": 27
+    }
+  ],
+  "errors": []
+}
