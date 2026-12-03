@@ -18,6 +18,100 @@ import {
   SocialModerationLists,
   WatchRequest,
 } from './types';
+import { BackendHealthProbe } from '../services/backendContracts';
+
+const VALID_OUTER_STATES = new Set(['starting', 'ready', 'sharing', 'watching']);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function assertStrictBoolean(val: unknown, field: string): boolean {
+  if (typeof val !== 'boolean') {
+    throw new RealBackendError(
+      `Malformed backend response: expected boolean for "${field}", got ${typeof val}`,
+      'server_error'
+    );
+  }
+  return val;
+}
+
+function assertStrictString(val: unknown, field: string): string {
+  if (typeof val !== 'string') {
+    throw new RealBackendError(
+      `Malformed backend response: expected string for "${field}", got ${typeof val}`,
+      'server_error'
+    );
+  }
+  return val;
+}
+
+function assertStrictNumber(val: unknown, field: string): number {
+  if (typeof val !== 'number' || Number.isNaN(val)) {
+    throw new RealBackendError(
+      `Malformed backend response: expected number for "${field}", got ${typeof val}`,
+      'server_error'
+    );
+  }
+  return val;
+}
+
+export function validateAppStateView(raw: unknown): AppStateView {
+  if (!isRecord(raw) || typeof raw.state !== 'string' || !VALID_OUTER_STATES.has(raw.state)) {
+    throw new RealBackendError(
+      'Malformed backend response: invalid AppStateView.state',
+      'server_error'
+    );
+  }
+  if (raw.agent !== null && raw.agent !== undefined && typeof raw.agent !== 'string') {
+    throw new RealBackendError(
+      'Malformed backend response: invalid AppStateView.agent',
+      'server_error'
+    );
+  }
+  if (raw.share !== null && raw.share !== undefined) {
+    if (!isRecord(raw.share)) {
+      throw new RealBackendError('Malformed backend response: invalid share object', 'server_error');
+    }
+    assertStrictString(raw.share.state, 'share.state');
+    assertStrictBoolean(raw.share.finished, 'share.finished');
+  }
+  if (raw.watch !== null && raw.watch !== undefined) {
+    if (!isRecord(raw.watch)) {
+      throw new RealBackendError('Malformed backend response: invalid watch object', 'server_error');
+    }
+    assertStrictString(raw.watch.state, 'watch.state');
+    assertStrictBoolean(raw.watch.finished, 'watch.finished');
+    assertStrictNumber(raw.watch.pictures, 'watch.pictures');
+    assertStrictNumber(raw.watch.epoch, 'watch.epoch');
+  }
+  return raw as unknown as AppStateView;
+}
+
+export function validateSessionViewList(raw: unknown): SessionView[] {
+  if (!Array.isArray(raw)) {
+    throw new RealBackendError(
+      'Malformed backend response: /api/sessions must return an array',
+      'server_error'
+    );
+  }
+  return raw.map((item, idx) => {
+    if (!isRecord(item)) {
+      throw new RealBackendError(
+        `Malformed backend response: session[${idx}] is not an object`,
+        'server_error'
+      );
+    }
+    assertStrictString(item.session_id, `sessions[${idx}].session_id`);
+    assertStrictString(item.publisher, `sessions[${idx}].publisher`);
+    assertStrictString(item.source, `sessions[${idx}].source`);
+    assertStrictString(item.state, `sessions[${idx}].state`);
+    assertStrictNumber(item.created_at, `sessions[${idx}].created_at`);
+    assertStrictNumber(item.expires_at, `sessions[${idx}].expires_at`);
+    assertStrictBoolean(item.private, `sessions[${idx}].private`);
+    return item as unknown as SessionView;
+  });
+}
 
 export type FetchLike = (
   input: string | URL,
@@ -124,43 +218,48 @@ export class RealBackendClient {
 
   // --- Existing app-web control & discovery routes ---
 
-  getState(watchToken?: string | null): Promise<AppStateView> {
+  async getState(watchToken?: string | null): Promise<AppStateView> {
     const headers: Record<string, string> = {};
     if (watchToken) {
       headers.Authorization = `Bearer ${watchToken}`;
     }
-    return this.requestJson<AppStateView>('/api/state', {
+    const raw = await this.requestJson<unknown>('/api/state', {
       method: 'GET',
       headers,
     });
+    return validateAppStateView(raw);
   }
 
-  listSessions(): Promise<SessionView[]> {
-    return this.requestJson<SessionView[]>('/api/sessions', { method: 'GET' });
+  async listSessions(): Promise<SessionView[]> {
+    const raw = await this.requestJson<unknown>('/api/sessions', { method: 'GET' });
+    return validateSessionViewList(raw);
   }
 
-  startShare(req: ShareRequest): Promise<AppStateView> {
-    return this.requestJson<AppStateView>('/api/share', {
+  async startShare(req: ShareRequest): Promise<AppStateView> {
+    const raw = await this.requestJson<unknown>('/api/share', {
       method: 'POST',
       body: JSON.stringify(req),
     });
+    return validateAppStateView(raw);
   }
 
-  stopShare(): Promise<AppStateView> {
-    return this.requestJson<AppStateView>('/api/share/stop', {
+  async stopShare(): Promise<AppStateView> {
+    const raw = await this.requestJson<unknown>('/api/share/stop', {
       method: 'POST',
     });
+    return validateAppStateView(raw);
   }
 
-  startWatch(req: WatchRequest): Promise<AppStateView> {
-    return this.requestJson<AppStateView>('/api/watch', {
+  async startWatch(req: WatchRequest): Promise<AppStateView> {
+    const raw = await this.requestJson<unknown>('/api/watch', {
       method: 'POST',
       body: JSON.stringify(req),
     });
+    return validateAppStateView(raw);
   }
 
-  stopWatch(watchId: string, watchToken: string): Promise<AppStateView> {
-    return this.requestJson<AppStateView>(
+  async stopWatch(watchId: string, watchToken: string): Promise<AppStateView> {
+    const raw = await this.requestJson<unknown>(
       `/api/watch/${encodeURIComponent(watchId)}/stop`,
       {
         method: 'POST',
@@ -169,6 +268,66 @@ export class RealBackendClient {
         },
       }
     );
+    return validateAppStateView(raw);
+  }
+
+  getDiagnostics(): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('/api/diagnostics', {
+      method: 'GET',
+    });
+  }
+
+  getMediaTimings(): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>('/api/media/timings', {
+      method: 'GET',
+    });
+  }
+
+  /**
+   * Probes the real Rust `app-web` server via `/api/state` and (when an agent is present)
+   * `/api/social/profiles/{agent}`. Never calls fictional `/api/v1/*` endpoints and never
+   * falls back to simulated data.
+   */
+  async probeHealth(): Promise<BackendHealthProbe> {
+    const checkedAtMs = Date.now();
+    try {
+      const state = await this.getState();
+      let socialDnaAvailable = false;
+      if (state.agent) {
+        try {
+          await this.getProfile(state.agent);
+          socialDnaAvailable = true;
+        } catch {
+          socialDnaAvailable = false;
+        }
+      }
+      return {
+        mode: 'real_backend',
+        conductorConnected: state.state !== 'starting',
+        directoryDnaAvailable: Boolean(state.agent),
+        socialDnaAvailable,
+        moqGatewayReachable: true,
+        localAgentPubKey: state.agent,
+        provenance: 'measured',
+        detail: socialDnaAvailable
+          ? `Connected to app-web (${state.state}); moq_directory and moq_social ready.`
+          : `Connected to app-web (${state.state}); moq_directory ready, moq_social unavailable.`,
+        checkedAtMs,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        mode: 'real_backend',
+        conductorConnected: false,
+        directoryDnaAvailable: false,
+        socialDnaAvailable: false,
+        moqGatewayReachable: false,
+        localAgentPubKey: null,
+        provenance: 'unavailable',
+        detail: msg,
+        checkedAtMs,
+      };
+    }
   }
 
   videoWebSocketUrl(): string {

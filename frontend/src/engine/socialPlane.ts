@@ -61,6 +61,21 @@ export const AVATAR_PRESETS = [
   },
 ] as const;
 
+export interface ChannelSocialLink {
+  label: string;
+  url: string;
+}
+
+export interface UpcomingBroadcast {
+  id: string;
+  title: string;
+  category: Exclude<StreamCategory, 'All'>;
+  scheduledForIso: string;
+  accessPolicy: StreamAccessPolicy;
+  /** Clearly marked as Proposed Future Extension (not yet in durable Social DNA) */
+  proposedExtension: true;
+}
+
 export interface ChannelProfile {
   agentPubKey: string;
   handle: string;
@@ -69,13 +84,23 @@ export interface ChannelProfile {
   avatarUrl: string | null;
   avatarInitials: string;
   avatarAccent: string;
+  bannerAccent?: string;
+  bannerTagline?: string;
+  channelRules?: string[];
+  /** Proposed Future Extension — not part of baseline durable Social DNA */
+  socialLinks?: ChannelSocialLink[];
+  /** Proposed Future Extension — not part of baseline durable Social DNA */
+  upcomingSchedule?: UpcomingBroadcast[];
 }
+
+export type StreamQualityOption = 'video-720p' | 'video-360p' | 'video-180p';
 
 export interface StreamChannel {
   agentPubKey: string;
   profile: ChannelProfile;
   streamId: string;
   title: string;
+  description?: string;
   category: Exclude<StreamCategory, 'All'>;
   tags: string[];
   status: StreamLifecycleStatus;
@@ -91,6 +116,8 @@ export interface StreamChannel {
   capSecret: string;
   assignedAgents: string[];
   isLocalBroadcaster: boolean;
+  featured?: boolean;
+  availableQualities?: StreamQualityOption[];
 }
 
 export type ModerationActionKind =
@@ -159,16 +186,43 @@ function prependAudit(
   return [event, ...existing].slice(0, 24);
 }
 
+export interface ModeratorActivityEntry {
+  id: number;
+  timestampMs: number;
+  channelAgentKey: string;
+  actorHandle: string;
+  scope: 'durable_policy' | 'temporary_session';
+  action: string;
+  targetHandle?: string;
+  detail: string;
+}
+
+export interface LocalChatFilterPrefs {
+  hideDeleted: boolean;
+  blockedKeywords: string[];
+  showSystemEvents: boolean;
+}
+
+export interface FormValidationResult {
+  valid: boolean;
+  errors: Record<string, string>;
+}
+
 export interface SocialPlaneState {
   nowMs: number;
   localAgentKey: string;
   channels: StreamChannel[];
   followedChannelKeys: string[];
+  recentlyViewedChannelKeys: string[];
   unlockedChannelKeys: string[];
   moderatorsByChannel: Record<string, { agentPubKey: string; handle: string }[]>;
   bansByChannel: Record<string, ChannelModerationRecord[]>;
+  slowModeSecondsByChannel: Record<string, number>;
+  lastChatSentAtByChannelAgent: Record<string, number>;
   chatByChannel: Record<string, RemoteChatMessage[]>;
   droppedSignals: DroppedChatSignal[];
+  moderatorActivityLog: ModeratorActivityEntry[];
+  chatFilterPrefs: LocalChatFilterPrefs;
   auditLog: SocialAuditEvent[];
   holochainControlOps: number;
   remoteSignalsDelivered: number;
@@ -188,9 +242,40 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
         avatarUrl: '/src/assets/images/avatar_broadcaster_alice_1796250132554.jpg',
         avatarInitials: 'AC',
         avatarAccent: '#2563eb',
+        bannerAccent: '#1d4ed8',
+        bannerTagline: 'Dual-plane P2P streaming · Holochain 0.7 + IETF MoQ draft-14',
+        channelRules: [
+          'Keep discussion focused on P2P media, Holochain, and QUIC engineering.',
+          'Never post private keys, CapSecrets, or credentials in live chat.',
+          'Respect moderator actions — durable bans propagate on the Social DNA.',
+        ],
+        socialLinks: [
+          { label: 'GitHub Repo', url: 'https://github.com/ConorTttttt/holochain-moq' },
+          { label: 'Holochain Skills', url: 'https://github.com/Soushi888/holochain-agent-skills' },
+        ],
+        upcomingSchedule: [
+          {
+            id: 'sched-alice-1',
+            title: 'QUIC Congestion Control & ABR Ladder Stress Test',
+            category: 'Systems & Rust',
+            scheduledForIso: '2026-12-05T18:00:00Z',
+            accessPolicy: 'Public',
+            proposedExtension: true,
+          },
+          {
+            id: 'sched-alice-2',
+            title: 'Private Maintainer Review: Social DNA Moderation Schema',
+            category: 'Holochain & P2P',
+            scheduledForIso: '2026-12-07T20:00:00Z',
+            accessPolicy: 'Invite-Only',
+            proposedExtension: true,
+          },
+        ],
       },
       streamId: 'stream-alice-phase8-01',
       title: 'Building holochain-moq Phase 8: AV1 + Opus ABR & Remote Signal Chat',
+      description:
+        'Live engineering session testing real WebCodecs capture, 26-byte MediaObject framing, reverse keyframe recovery, and clean Holochain/MoQ plane boundaries.',
       category: 'Systems & Rust',
       tags: ['Rust', 'MoQ', 'AV1', 'Opus'],
       status: 'Active',
@@ -206,6 +291,8 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
       capSecret: VALID_CAP_SECRET,
       assignedAgents: [BOB_AGENT_KEY],
       isLocalBroadcaster: true,
+      featured: true,
+      availableQualities: ['video-720p', 'video-360p', 'video-180p'],
     },
     {
       agentPubKey: KAITO_AGENT_KEY,
@@ -217,9 +304,30 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
         avatarUrl: '/src/assets/images/avatar_broadcaster_dev_1796250132450.jpg',
         avatarInitials: 'KM',
         avatarAccent: '#0d9488',
+        bannerAccent: '#0f766e',
+        bannerTagline: '20ms Opus priority-0 live modular synthesis',
+        channelRules: [
+          'Audio feedback and DSP patch questions welcome.',
+          'No spam or unsolicited link drops.',
+        ],
+        socialLinks: [
+          { label: 'Patch Notes', url: 'https://github.com/ConorTttttt/holochain-moq' },
+        ],
+        upcomingSchedule: [
+          {
+            id: 'sched-kaito-1',
+            title: 'Opus FEC & Jitter Buffer Resilience Workshop',
+            category: 'Audio & DSP',
+            scheduledForIso: '2026-12-06T16:30:00Z',
+            accessPolicy: 'Public',
+            proposedExtension: true,
+          },
+        ],
       },
       streamId: 'stream-kaito-opus-09',
       title: 'Live 20ms Opus Modular Patch & QUIC Priority-0 Jitter Buffer Jam',
+      description:
+        'Testing uninterrupted Opus audio stream priority 0 while intentionally throttling video bandwidth across the MoQ ladder.',
       category: 'Audio & DSP',
       tags: ['Opus', 'Modular', 'DSP', 'Low-Latency'],
       status: 'Active',
@@ -236,6 +344,8 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
       capSecret: VALID_CAP_SECRET,
       assignedAgents: [ALICE_AGENT_KEY, BOB_AGENT_KEY],
       isLocalBroadcaster: false,
+      featured: true,
+      availableQualities: ['video-720p', 'video-360p', 'video-180p'],
     },
     {
       agentPubKey: MAYA_AGENT_KEY,
@@ -247,9 +357,28 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
         avatarUrl: null,
         avatarInitials: 'ML',
         avatarAccent: '#4f46e5',
+        bannerAccent: '#4338ca',
+        bannerTagline: 'Zero-trust CapGrant admission & opaque MoQ relay topology',
+        channelRules: [
+          'Invite-only session: do not redistribute temporary invite tokens.',
+          'All moderation rules are validated deterministically.',
+        ],
+        socialLinks: [],
+        upcomingSchedule: [
+          {
+            id: 'sched-maya-1',
+            title: 'Assigned CapGrant Revocation & Re-Keying Walkthrough',
+            category: 'Holochain & P2P',
+            scheduledForIso: '2026-12-08T19:00:00Z',
+            accessPolicy: 'Invite-Only',
+            proposedExtension: true,
+          },
+        ],
       },
       streamId: 'stream-maya-capgrant-04',
       title: 'Private Design Review: Holochain CapGrant Gating & E2E MoQ Relays',
+      description:
+        'Invite-only architecture walkthrough verifying opaque relay fan-out and Holochain capability-based stream admission.',
       category: 'Holochain & P2P',
       tags: ['Holochain', 'CapGrant', 'Invite-Only', 'Relay'],
       status: 'Active',
@@ -266,6 +395,8 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
       capSecret: VALID_CAP_SECRET,
       assignedAgents: [BOB_AGENT_KEY],
       isLocalBroadcaster: false,
+      featured: false,
+      availableQualities: ['video-720p', 'video-360p'],
     },
     {
       agentPubKey: DEVON_AGENT_KEY,
@@ -277,9 +408,18 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
         avatarUrl: null,
         avatarInitials: 'DA',
         avatarAccent: '#d97706',
+        bannerAccent: '#b45309',
+        bannerTagline: 'Procedural WebGPU shaders & AV1 keyframe tuning',
+        channelRules: [
+          'Keep shader critiques constructive.',
+        ],
+        socialLinks: [],
+        upcomingSchedule: [],
       },
       streamId: 'stream-devon-terrain-12',
       title: 'Procedural Alpine Terrain & Custom AV1 Keyframe Tuning in Rust',
+      description:
+        'Tuning low-latency AV1 encoder quantizers on high-motion procedural terrain geometry.',
       category: '3D & Graphics',
       tags: ['WebGPU', '3D', 'Shaders', 'AV1'],
       status: 'Active',
@@ -296,6 +436,8 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
       capSecret: VALID_CAP_SECRET,
       assignedAgents: [],
       isLocalBroadcaster: false,
+      featured: false,
+      availableQualities: ['video-360p', 'video-180p'],
     },
     {
       agentPubKey: NORA_AGENT_KEY,
@@ -307,9 +449,27 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
         avatarUrl: null,
         avatarInitials: 'NH',
         avatarAccent: '#0f766e',
+        bannerAccent: '#115e59',
+        bannerTagline: 'IETF MoQ draft-14 hardening & adversarial fuzzing',
+        channelRules: [
+          'Responsible disclosure only — do not attack live community relays.',
+        ],
+        socialLinks: [],
+        upcomingSchedule: [
+          {
+            id: 'sched-nora-1',
+            title: 'Fuzzing Reverse Keyframe Coalescing Under Packet Loss',
+            category: 'Security & QUIC',
+            scheduledForIso: '2026-12-09T17:00:00Z',
+            accessPolicy: 'Public',
+            proposedExtension: true,
+          },
+        ],
       },
       streamId: 'stream-nora-fuzz-07',
       title: 'IETF MoQ Draft-14 Relay Interop & 10-Byte Control Cap Fuzzing',
+      description:
+        'Testing adversarial 64 KB control payload rejection and per-session stream quota enforcement.',
       category: 'Security & QUIC',
       tags: ['QUIC', 'Fuzzing', 'Hardening'],
       status: 'Active',
@@ -327,6 +487,8 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
       capSecret: VALID_CAP_SECRET,
       assignedAgents: [],
       isLocalBroadcaster: false,
+      featured: false,
+      availableQualities: ['video-180p'],
     },
   ];
 
@@ -399,6 +561,7 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
     localAgentKey: ALICE_AGENT_KEY,
     channels,
     followedChannelKeys: [ALICE_AGENT_KEY, KAITO_AGENT_KEY, MAYA_AGENT_KEY],
+    recentlyViewedChannelKeys: [KAITO_AGENT_KEY, DEVON_AGENT_KEY],
     unlockedChannelKeys: [ALICE_AGENT_KEY],
     moderatorsByChannel: {
       [ALICE_AGENT_KEY]: [{ agentPubKey: BOB_AGENT_KEY, handle: 'bob_verifier' }],
@@ -414,6 +577,14 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
       [DEVON_AGENT_KEY]: [],
       [NORA_AGENT_KEY]: [],
     },
+    slowModeSecondsByChannel: {
+      [ALICE_AGENT_KEY]: 0,
+      [KAITO_AGENT_KEY]: 0,
+      [MAYA_AGENT_KEY]: 0,
+      [DEVON_AGENT_KEY]: 0,
+      [NORA_AGENT_KEY]: 0,
+    },
+    lastChatSentAtByChannelAgent: {},
     chatByChannel: {
       [ALICE_AGENT_KEY]: initialAliceChat,
       [KAITO_AGENT_KEY]: initialKaitoChat,
@@ -422,6 +593,23 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
       [NORA_AGENT_KEY]: [],
     },
     droppedSignals: [],
+    moderatorActivityLog: [
+      {
+        id: 1,
+        timestampMs: startMs - 120_000,
+        channelAgentKey: ALICE_AGENT_KEY,
+        actorHandle: 'alice_moq',
+        scope: 'durable_policy',
+        action: 'assign_moderator',
+        targetHandle: 'bob_verifier',
+        detail: 'Committed durable ModeratorGrant on Social DNA for @bob_verifier.',
+      },
+    ],
+    chatFilterPrefs: {
+      hideDeleted: false,
+      blockedKeywords: [],
+      showSystemEvents: true,
+    },
     auditLog: [
       {
         id: 1,
@@ -429,7 +617,7 @@ export function createInitialSocialPlaneState(startMs = 1764711600000): SocialPl
         plane: 'Holochain DHT',
         action: 'create_cap_grant (recv_remote_signal)',
         detail:
-          'Granted GrantConstraint::Unrestricted on recv_remote_signal so peers deliver ephemeral P2P chat off-DHT.',
+          'Simulated workbench chat transport active. Production authenticated live chat will be enforced by backend/Antigravity.',
       },
       {
         id: 2,
@@ -809,6 +997,24 @@ export function sendRemoteChatSignal(
       ? 'Moderator'
       : 'Viewer';
 
+  // Enforce optional temporary live-session slow mode for non-privileged viewers
+  const slowModeSeconds = state.slowModeSecondsByChannel[params.channelAgentKey] ?? 0;
+  const senderKey = `${params.channelAgentKey}:${params.senderAgentKey}`;
+  const prevSentAt = state.lastChatSentAtByChannelAgent[senderKey];
+  if (
+    slowModeSeconds > 0 &&
+    senderRole === 'Viewer' &&
+    prevSentAt !== undefined &&
+    nowMs - prevSentAt < slowModeSeconds * 1000
+  ) {
+    const remainingSec = Math.ceil((slowModeSeconds * 1000 - (nowMs - prevSentAt)) / 1000);
+    return {
+      state,
+      delivered: false,
+      dropReason: `Slow mode active (${slowModeSeconds}s). Wait ${remainingSec}s before sending another message.`,
+    };
+  }
+
   const msg: RemoteChatMessage = {
     id: `sig-${nextSeq}`,
     channelAgentKey: params.channelAgentKey,
@@ -831,6 +1037,10 @@ export function sendRemoteChatSignal(
       remoteSignalsDelivered: state.remoteSignalsDelivered + 1,
       // Explicitly preserved at 0 — ephemeral chat never writes to the DHT
       dhtChatWrites: state.dhtChatWrites,
+      lastChatSentAtByChannelAgent: {
+        ...state.lastChatSentAtByChannelAgent,
+        [senderKey]: nowMs,
+      },
       chatByChannel: {
         ...state.chatByChannel,
         [params.channelAgentKey]: [...existing, msg].slice(-80),
@@ -960,6 +1170,22 @@ export function applyModerationAction(
     auditDetail = `@${params.actorHandle} removed chat message ${params.messageId} via signed mod signal.`;
   }
 
+  const modScope: 'durable_policy' | 'temporary_session' =
+    params.action === 'delete_message' || params.action === 'timeout_user'
+      ? 'temporary_session'
+      : 'durable_policy';
+
+  const modEntry: ModeratorActivityEntry = {
+    id: nextSeq,
+    timestampMs: nowMs,
+    channelAgentKey: params.channelAgentKey,
+    actorHandle: params.actorHandle,
+    scope: modScope,
+    action: params.action,
+    targetHandle: params.targetHandle,
+    detail: auditDetail,
+  };
+
   return {
     validation,
     state: {
@@ -973,6 +1199,7 @@ export function applyModerationAction(
       moderatorsByChannel: nextModsByChannel,
       bansByChannel: nextBansByChannel,
       chatByChannel: nextChatByChannel,
+      moderatorActivityLog: [modEntry, ...state.moderatorActivityLog].slice(0, 30),
       auditLog: prependAudit(state.auditLog, {
         id: nextSeq,
         timestampMs: nowMs,
@@ -994,6 +1221,7 @@ export function updateBroadcasterStreamConfig(
   state: SocialPlaneState,
   patch: {
     title?: string;
+    description?: string;
     category?: Exclude<StreamCategory, 'All'>;
     tags?: string[];
     accessPolicy?: StreamAccessPolicy;
@@ -1011,6 +1239,7 @@ export function updateBroadcasterStreamConfig(
     return {
       ...ch,
       title: patch.title !== undefined ? patch.title : ch.title,
+      description: patch.description !== undefined ? patch.description : ch.description,
       category: patch.category ?? ch.category,
       tags: patch.tags ?? ch.tags,
       accessPolicy: nextPolicy,
@@ -1093,6 +1322,9 @@ export function updateLocalChannelProfile(
     handle: string;
     bio: string;
     avatarUrl: string | null;
+    bannerTagline?: string;
+    channelRules?: string[];
+    socialLinks?: ChannelSocialLink[];
   }
 ): SocialPlaneState {
   const cleanName = patch.displayName.trim();
@@ -1116,6 +1348,18 @@ export function updateLocalChannelProfile(
         handle: cleanHandle,
         bio: patch.bio.trim(),
         avatarUrl: patch.avatarUrl,
+        bannerTagline:
+          patch.bannerTagline !== undefined
+            ? patch.bannerTagline.trim()
+            : ch.profile.bannerTagline,
+        channelRules:
+          patch.channelRules !== undefined
+            ? patch.channelRules.map((r) => r.trim()).filter(Boolean)
+            : ch.profile.channelRules,
+        socialLinks:
+          patch.socialLinks !== undefined
+            ? patch.socialLinks
+            : ch.profile.socialLinks,
         avatarInitials: initials || ch.profile.avatarInitials,
       },
     };
@@ -1150,4 +1394,341 @@ export function formatUptime(elapsedMs: number): string {
     return `${hours}:${mm}:${ss}`;
   }
   return `${mm}:${ss}`;
+}
+
+/**
+ * Round 2 Advanced Directory Filter: supports category, search query, offline toggle,
+ * public vs invite-only access policy, and available stream quality.
+ */
+export function filterDirectoryChannelsAdvanced(
+  channels: StreamChannel[],
+  options: {
+    category: StreamCategory;
+    query: string;
+    includeOffline?: boolean;
+    accessFilter?: 'all' | StreamAccessPolicy;
+    qualityFilter?: 'all' | StreamQualityOption;
+  }
+): StreamChannel[] {
+  const base = filterDirectoryChannels(channels, {
+    category: options.category,
+    query: options.query,
+    includeOffline: options.includeOffline,
+  });
+
+  return base.filter((ch) => {
+    if (
+      options.accessFilter &&
+      options.accessFilter !== 'all' &&
+      ch.accessPolicy !== options.accessFilter
+    ) {
+      return false;
+    }
+    if (options.qualityFilter && options.qualityFilter !== 'all') {
+      const qualities = ch.availableQualities ?? ['video-720p', 'video-360p', 'video-180p'];
+      if (!qualities.includes(options.qualityFilter)) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+/**
+ * Browser-local recently viewed channel tracking (keeps unique list up to 6 entries).
+ */
+export function recordRecentlyViewedChannel(
+  state: SocialPlaneState,
+  channelAgentKey: string
+): SocialPlaneState {
+  const next = [
+    channelAgentKey,
+    ...state.recentlyViewedChannelKeys.filter((k) => k !== channelAgentKey),
+  ].slice(0, 6);
+  return {
+    ...state,
+    recentlyViewedChannelKeys: next,
+  };
+}
+
+/**
+ * Validates broadcaster stream metadata inputs explicitly instead of silently substituting bad values.
+ */
+export function validateStreamFormInput(input: {
+  title: string;
+  description?: string;
+  tagsRaw?: string;
+}): FormValidationResult {
+  const errors: Record<string, string> = {};
+  const title = input.title.trim();
+  if (title.length < 4) {
+    errors.title = 'Broadcast title must be at least 4 characters.';
+  } else if (title.length > 140) {
+    errors.title = 'Broadcast title must be 140 characters or fewer.';
+  }
+
+  const desc = (input.description ?? '').trim();
+  if (desc.length > 500) {
+    errors.description = 'Broadcast description must be 500 characters or fewer.';
+  }
+
+  const tags = (input.tagsRaw ?? '')
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tags.length > 6) {
+    errors.tags = 'Use at most 6 comma-separated tags.';
+  }
+  if (tags.some((t) => t.length > 24)) {
+    errors.tags = 'Each tag must be 24 characters or fewer.';
+  }
+
+  return {
+    valid: Object.keys(errors).length === 0,
+    errors,
+  };
+}
+
+/**
+ * Validates channel profile inputs (display name, handle format, bio, and optional HTTPS social links).
+ */
+export function validateProfileFormInput(input: {
+  displayName: string;
+  handle: string;
+  bio: string;
+  socialLinks?: ChannelSocialLink[];
+}): FormValidationResult {
+  const errors: Record<string, string> = {};
+  const cleanName = input.displayName.trim();
+  const cleanHandle = input.handle.trim().replace(/^@/, '');
+
+  if (cleanName.length < 2 || cleanName.length > 50) {
+    errors.displayName = 'Display name must be between 2 and 50 characters.';
+  }
+
+  if (!/^[a-zA-Z0-9_-]{3,32}$/.test(cleanHandle)) {
+    errors.handle =
+      'Handle must be 3–32 characters using only letters, numbers, underscores, or hyphens.';
+  }
+
+  if (input.bio.trim().length > 320) {
+    errors.bio = 'Channel bio must be 320 characters or fewer.';
+  }
+
+  if (input.socialLinks) {
+    for (const link of input.socialLinks) {
+      if (!link.label.trim()) {
+        errors.socialLinks = 'Every social link needs a label.';
+        break;
+      }
+      if (!/^https:\/\/[^\s]+$/i.test(link.url.trim())) {
+        errors.socialLinks = 'Social link URLs must start with https://';
+        break;
+      }
+    }
+  }
+
+  return {
+    valid: Object.keys(errors).length === 0,
+    errors,
+  };
+}
+
+/**
+ * Configures temporary live-session slow mode (0 = disabled, max 120s).
+ * Requires broadcaster or assigned moderator authorization.
+ */
+export function setChannelSlowMode(
+  state: SocialPlaneState,
+  params: {
+    channelAgentKey: string;
+    actorAgentKey: string;
+    actorHandle: string;
+    seconds: number;
+  }
+): { state: SocialPlaneState; validation: ModerationValidationResult } {
+  const mods = state.moderatorsByChannel[params.channelAgentKey] ?? [];
+  const validation = validateModerationCommit({
+    channelOwnerKey: params.channelAgentKey,
+    actorAgentKey: params.actorAgentKey,
+    moderators: mods,
+    action: 'timeout_user',
+  });
+
+  if (!validation.valid) {
+    return { state, validation };
+  }
+
+  const clamped = Math.max(0, Math.min(120, Math.round(params.seconds)));
+  const nowMs = state.nowMs + 100;
+  const nextSeq = state.nextEventSeq + 1;
+  const detail =
+    clamped === 0
+      ? `Disabled live-session slow mode.`
+      : `Enabled live-session slow mode (${clamped}s cooldown per viewer).`;
+
+  return {
+    validation,
+    state: {
+      ...state,
+      nowMs,
+      nextEventSeq: nextSeq,
+      slowModeSecondsByChannel: {
+        ...state.slowModeSecondsByChannel,
+        [params.channelAgentKey]: clamped,
+      },
+      moderatorActivityLog: [
+        {
+          id: nextSeq,
+          timestampMs: nowMs,
+          channelAgentKey: params.channelAgentKey,
+          actorHandle: params.actorHandle,
+          scope: 'temporary_session' as const,
+          action: 'set_slow_mode',
+          detail,
+        },
+        ...state.moderatorActivityLog,
+      ].slice(0, 30),
+      auditLog: prependAudit(state.auditLog, {
+        id: nextSeq,
+        timestampMs: nowMs,
+        plane: 'Remote Signal (Off-DHT)',
+        action: 'session_slow_mode_update',
+        detail,
+      }),
+    },
+  };
+}
+
+/**
+ * Updates durable channel rules (broadcaster-only durable policy).
+ */
+export function updateChannelRules(
+  state: SocialPlaneState,
+  params: {
+    channelAgentKey: string;
+    actorAgentKey: string;
+    actorHandle: string;
+    rules: string[];
+  }
+): { state: SocialPlaneState; validation: ModerationValidationResult } {
+  const mods = state.moderatorsByChannel[params.channelAgentKey] ?? [];
+  const validation = validateModerationCommit({
+    channelOwnerKey: params.channelAgentKey,
+    actorAgentKey: params.actorAgentKey,
+    moderators: mods,
+    action: 'assign_moderator', // Owner-only durable policy permission
+  });
+
+  if (!validation.valid) {
+    return { state, validation };
+  }
+
+  const cleanRules = params.rules
+    .map((r) => r.trim())
+    .filter(Boolean)
+    .slice(0, 8);
+  const nowMs = state.nowMs + 100;
+  const nextSeq = state.nextEventSeq + 1;
+
+  return {
+    validation,
+    state: {
+      ...state,
+      nowMs,
+      nextEventSeq: nextSeq,
+      holochainControlOps: state.holochainControlOps + 1,
+      channels: state.channels.map((ch) =>
+        ch.agentPubKey === params.channelAgentKey
+          ? {
+              ...ch,
+              profile: {
+                ...ch.profile,
+                channelRules: cleanRules,
+              },
+            }
+          : ch
+      ),
+      moderatorActivityLog: [
+        {
+          id: nextSeq,
+          timestampMs: nowMs,
+          channelAgentKey: params.channelAgentKey,
+          actorHandle: params.actorHandle,
+          scope: 'durable_policy' as const,
+          action: 'update_channel_rules',
+          detail: `Updated durable channel rules (${cleanRules.length} rules).`,
+        },
+        ...state.moderatorActivityLog,
+      ].slice(0, 30),
+      auditLog: prependAudit(state.auditLog, {
+        id: nextSeq,
+        timestampMs: nowMs,
+        plane: 'Holochain DHT',
+        action: 'update_entry (ChannelRules)',
+        detail: `Committed ${cleanRules.length} durable channel rules.`,
+      }),
+    },
+  };
+}
+
+/**
+ * Updates browser-local viewer chat display filter preferences.
+ * Clearly NOT authenticated moderation — only hides messages locally in the viewer's browser.
+ */
+export function updateLocalChatFilterPrefs(
+  state: SocialPlaneState,
+  patch: Partial<LocalChatFilterPrefs>
+): SocialPlaneState {
+  return {
+    ...state,
+    chatFilterPrefs: {
+      ...state.chatFilterPrefs,
+      ...patch,
+    },
+  };
+}
+
+/**
+ * Pure local display filter for viewer chat messages.
+ */
+export function filterChatMessagesLocally(
+  messages: RemoteChatMessage[],
+  prefs: LocalChatFilterPrefs
+): { visible: RemoteChatMessage[]; hiddenLocallyCount: number } {
+  const lowered = prefs.blockedKeywords
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+  let hiddenLocallyCount = 0;
+  const visible = messages.filter((msg) => {
+    if (prefs.hideDeleted && msg.deleted) {
+      hiddenLocallyCount += 1;
+      return false;
+    }
+    if (
+      !msg.deleted &&
+      lowered.length > 0 &&
+      lowered.some((kw) => msg.text.toLowerCase().includes(kw))
+    ) {
+      hiddenLocallyCount += 1;
+      return false;
+    }
+    return true;
+  });
+  return { visible, hiddenLocallyCount };
+}
+
+/**
+ * Generates shareable channel reference strings (Holochain MoQ URI + web path).
+ */
+export function buildChannelShareReference(agentPubKey: string): {
+  uri: string;
+  profilePath: string;
+  watchPath: string;
+} {
+  return {
+    uri: `holochain-moq://channel/${agentPubKey}`,
+    profilePath: `/profile/${encodeURIComponent(agentPubKey)}`,
+    watchPath: `/channel/${encodeURIComponent(agentPubKey)}`,
+  };
 }

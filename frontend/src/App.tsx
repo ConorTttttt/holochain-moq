@@ -16,6 +16,8 @@ import {
   StreamAccessPolicy,
 } from './engine/controlPlane';
 import {
+  ChannelSocialLink,
+  LocalChatFilterPrefs,
   ModerationActionKind,
   SocialPlaneState,
   StreamCategory,
@@ -23,12 +25,16 @@ import {
   attemptWatchChannelUnlock,
   createInitialSocialPlaneState,
   expireStaleStreamHeartbeats,
+  recordRecentlyViewedChannel,
   refreshDirectoryHeartbeats,
   sendRemoteChatSignal,
   setBroadcasterLiveStatus,
+  setChannelSlowMode,
   toggleFollowChannel,
   updateBroadcasterStreamConfig,
+  updateChannelRules,
   updateLocalChannelProfile,
+  updateLocalChatFilterPrefs,
 } from './engine/socialPlane';
 import { MEDIA_WIRE_VERSION, MediaObjectHeader } from './engine/wire';
 import {
@@ -37,6 +43,13 @@ import {
   WebCodecsRuntimeState,
   isWebCodecsAvailable,
 } from './engine/webcodecs';
+import {
+  BackendHealthProbe,
+  RuntimeBackendMode,
+} from './services/backendContracts';
+import { SimulationBackendAdapter } from './services/simulationAdapter';
+import { RealBackendClient } from './api/realBackendClient';
+import { AppStateView } from './api/types';
 import { ActiveTab, AppMode, AppView, TopBar } from './components/TopBar';
 import { LivePipelineView } from './components/LivePipelineView';
 import { DiscoveryTlsView } from './components/DiscoveryTlsView';
@@ -45,10 +58,11 @@ import { PhasesDnaView } from './components/PhasesDnaView';
 import { BrowseDirectoryView } from './components/BrowseDirectoryView';
 import { WatchChannelView } from './components/WatchChannelView';
 import { BroadcasterStudioView } from './components/BroadcasterStudioView';
+import { ChannelProfileView } from './components/ChannelProfileView';
+import { DiagnosticsDashboardView } from './components/DiagnosticsDashboardView';
+import { FutureLabsView } from './components/FutureLabsView';
 import { ChannelProfileModal } from './components/ChannelProfileModal';
 import { RealBackendPanel } from './components/RealBackendPanel';
-import { RealBackendClient } from './api/realBackendClient';
-import { BackendMode } from './api/types';
 
 function createInitialEngine(): LivePipelineEngine {
   const engine = new LivePipelineEngine({
@@ -66,7 +80,6 @@ function createInitialEngine(): LivePipelineEngine {
     abrEnabled: true,
     autoReconnect: true,
   });
-  // Only pre-warm with synthetic discrete ticks when WebCodecs is absent
   if (!isWebCodecsAvailable()) {
     for (let i = 0; i < 10; i++) {
       engine.step();
@@ -81,16 +94,30 @@ function getInitialRouteState(): {
   channelKey: string;
 } {
   if (typeof window !== 'undefined') {
-    const match = window.location.pathname.match(/^\/channel\/([^/]+)/);
-    if (match && match[1]) {
+    const channelMatch = window.location.pathname.match(/^\/channel\/([^/]+)/);
+    if (channelMatch && channelMatch[1]) {
       return {
         mode: 'app',
         appView: 'watch',
-        channelKey: decodeURIComponent(match[1]),
+        channelKey: decodeURIComponent(channelMatch[1]),
+      };
+    }
+    const profileMatch = window.location.pathname.match(/^\/profile\/([^/]+)/);
+    if (profileMatch && profileMatch[1]) {
+      return {
+        mode: 'app',
+        appView: 'profile',
+        channelKey: decodeURIComponent(profileMatch[1]),
       };
     }
     if (window.location.pathname === '/studio') {
       return { mode: 'app', appView: 'studio', channelKey: ALICE_AGENT_KEY };
+    }
+    if (window.location.pathname === '/diagnostics') {
+      return { mode: 'app', appView: 'diagnostics', channelKey: ALICE_AGENT_KEY };
+    }
+    if (window.location.pathname === '/labs') {
+      return { mode: 'app', appView: 'labs', channelKey: ALICE_AGENT_KEY };
     }
     if (window.location.pathname === '/workbench') {
       return {
@@ -115,23 +142,33 @@ export default function App() {
 
   const initialRoute = getInitialRouteState();
   const [mode, setMode] = useState<AppMode>(initialRoute.mode);
-  const [backendMode, setBackendMode] = useState<BackendMode>(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('backend') === 'real') return 'real';
-      if (params.get('backend') === 'simulation') return 'simulation';
-    }
-    return 'simulation';
-  });
-  const realClientRef = useRef<RealBackendClient | null>(null);
-  if (!realClientRef.current) {
-    realClientRef.current = new RealBackendClient();
-  }
   const [appView, setAppView] = useState<AppView>(initialRoute.appView);
   const [selectedChannelKey, setSelectedChannelKey] = useState<string>(
     initialRoute.channelKey
   );
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+
+  const [backendMode, setBackendMode] = useState<RuntimeBackendMode>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('backend') === 'real') return 'real_backend';
+      if (params.get('backend') === 'simulation') return 'simulation';
+    }
+    return 'simulation';
+  });
+  const [backendUrl, setBackendUrl] = useState<string>(() => {
+    try {
+      const meta = import.meta as unknown as {
+        env?: Record<string, string | undefined>;
+      };
+      return (meta.env?.VITE_BACKEND_URL ?? '').trim();
+    } catch {
+      return '';
+    }
+  });
+  const realClientRef = useRef<RealBackendClient>(new RealBackendClient(backendUrl));
+  const [realAppState, setRealAppState] = useState<AppStateView | null>(null);
+  const [probingHealth, setProbingHealth] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('pipeline');
   const [snapshot, setSnapshot] = useState<PipelineSnapshot>(() =>
@@ -154,6 +191,13 @@ export default function App() {
     sourceError: null,
     sourceNotice: null,
     switchingSource: false,
+    cameraEnabled: true,
+    micEnabled: false,
+    micMuted: false,
+    micLabel: null,
+    micLevel: 0,
+    micLevelProvenance: 'simulated',
+    micError: null,
   }));
   const [social, setSocial] = useState<SocialPlaneState>(() =>
     createInitialSocialPlaneState()
@@ -162,6 +206,54 @@ export default function App() {
   socialRef.current = social;
   const [wireSeedHeader, setWireSeedHeader] =
     useState<MediaObjectHeader | null>(null);
+
+  const [healthProbe, setHealthProbe] = useState<BackendHealthProbe>(() => ({
+    mode: 'simulation',
+    conductorConnected: true,
+    directoryDnaAvailable: true,
+    socialDnaAvailable: true,
+    moqGatewayReachable: true,
+    localAgentPubKey: ALICE_AGENT_KEY,
+    provenance: 'simulated',
+    detail:
+      'Simulation Mode active: Holochain conductor, DNA responses, and MoQ network transport are simulated locally in browser memory.',
+    checkedAtMs: Date.now(),
+  }));
+
+  const runHealthProbe = useCallback(
+    async (targetMode: RuntimeBackendMode, targetUrl: string) => {
+      setProbingHealth(true);
+      try {
+        if (targetMode === 'real_backend') {
+          const client = new RealBackendClient(targetUrl);
+          realClientRef.current = client;
+          const result = await client.probeHealth();
+          setHealthProbe(result);
+          if (result.conductorConnected) {
+            try {
+              setRealAppState(await client.getState());
+            } catch {
+              setRealAppState(null);
+            }
+          } else {
+            setRealAppState(null);
+          }
+        } else {
+          setRealAppState(null);
+          const adapter = new SimulationBackendAdapter(() => socialRef.current);
+          const result = await adapter.probeHealth();
+          setHealthProbe(result);
+        }
+      } finally {
+        setProbingHealth(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void runHealthProbe(backendMode, backendUrl);
+  }, [backendMode, backendUrl, runHealthProbe]);
 
   const syncSnapshot = useCallback(() => {
     if (engineRef.current) {
@@ -192,7 +284,7 @@ export default function App() {
     };
   }, []);
 
-  // Keep browser URL cleanly aligned with /channel/:agentPubKey, /studio, /workbench, or /
+  // Keep browser URL cleanly aligned with App Mode routes
   useEffect(() => {
     if (typeof window === 'undefined') return;
     let targetPath = '/';
@@ -200,8 +292,14 @@ export default function App() {
       targetPath = '/workbench';
     } else if (appView === 'watch') {
       targetPath = `/channel/${encodeURIComponent(selectedChannelKey)}`;
+    } else if (appView === 'profile') {
+      targetPath = `/profile/${encodeURIComponent(selectedChannelKey)}`;
     } else if (appView === 'studio') {
       targetPath = '/studio';
+    } else if (appView === 'diagnostics') {
+      targetPath = '/diagnostics';
+    } else if (appView === 'labs') {
+      targetPath = '/labs';
     }
     if (window.location.pathname !== targetPath) {
       try {
@@ -218,8 +316,15 @@ export default function App() {
 
   const handleOpenChannel = useCallback((agentPubKey: string) => {
     setSelectedChannelKey(agentPubKey);
+    setSocial((prev) => recordRecentlyViewedChannel(prev, agentPubKey));
     setMode('app');
     setAppView('watch');
+  }, []);
+
+  const handleOpenChannelProfile = useCallback((agentPubKey: string) => {
+    setSelectedChannelKey(agentPubKey);
+    setMode('app');
+    setAppView('profile');
   }, []);
 
   const handleSelectAppView = useCallback((view: AppView) => {
@@ -233,6 +338,18 @@ export default function App() {
     },
     []
   );
+
+  const handleToggleMicrophone = useCallback((enable: boolean) => {
+    void controllerRef.current?.toggleMicrophone(enable);
+  }, []);
+
+  const handleSetMicMuted = useCallback((muted: boolean) => {
+    controllerRef.current?.setMicMuted(muted);
+  }, []);
+
+  const handleSetCameraEnabled = useCallback((enabled: boolean) => {
+    controllerRef.current?.setCameraEnabled(enabled);
+  }, []);
 
   const handleDismissMediaMessage = useCallback(() => {
     controllerRef.current?.clearMessages();
@@ -306,10 +423,9 @@ export default function App() {
             for (let i = 0; i < 8; i++) eng.step();
           }
         } else {
-          // Stop all active MediaStreamTracks cleanly on End Stream
           controllerRef.current?.stopMediaTracks({
             keepSourceMode: false,
-            notice: 'Stream ended; all camera/screen capture tracks were stopped.',
+            notice: 'Stream ended; all camera, screen, and microphone tracks were stopped.',
           });
           eng.gracefulFinish();
         }
@@ -398,7 +514,7 @@ export default function App() {
     setActiveTab('wire');
   }, []);
 
-  // Phase 8 Social Plane handlers
+  // Social & Moderation Plane handlers
   const handleToggleFollow = useCallback((agentPubKey: string) => {
     setSocial((prev) => toggleFollowChannel(prev, agentPubKey));
   }, []);
@@ -426,17 +542,19 @@ export default function App() {
   );
 
   const handleSendChat = useCallback((channelAgentKey: string, text: string) => {
-    setSocial((prev) => {
-      const localProfile =
-        prev.channels.find((c) => c.isLocalBroadcaster)?.profile ??
-        prev.channels[0].profile;
-      return sendRemoteChatSignal(prev, {
-        channelAgentKey,
-        senderAgentKey: prev.localAgentKey,
-        senderHandle: localProfile.handle,
-        text,
-      }).state;
+    const current = socialRef.current;
+    const localProfile =
+      current.channels.find((c) => c.isLocalBroadcaster)?.profile ??
+      current.channels[0].profile;
+    const res = sendRemoteChatSignal(current, {
+      channelAgentKey,
+      senderAgentKey: current.localAgentKey,
+      senderHandle: localProfile.handle,
+      text,
     });
+    socialRef.current = res.state;
+    setSocial(res.state);
+    return { delivered: res.delivered, dropReason: res.dropReason };
   }, []);
 
   const handleSimulatePeerSignal = useCallback(
@@ -490,9 +608,51 @@ export default function App() {
     []
   );
 
+  const handleSetChannelSlowMode = useCallback(
+    (channelAgentKey: string, seconds: number) => {
+      setSocial((prev) => {
+        const localProfile =
+          prev.channels.find((c) => c.isLocalBroadcaster)?.profile ??
+          prev.channels[0].profile;
+        return setChannelSlowMode(prev, {
+          channelAgentKey,
+          actorAgentKey: prev.localAgentKey,
+          actorHandle: localProfile.handle,
+          seconds,
+        }).state;
+      });
+    },
+    []
+  );
+
+  const handleUpdateChannelRules = useCallback(
+    (channelAgentKey: string, rules: string[]) => {
+      setSocial((prev) => {
+        const localProfile =
+          prev.channels.find((c) => c.isLocalBroadcaster)?.profile ??
+          prev.channels[0].profile;
+        return updateChannelRules(prev, {
+          channelAgentKey,
+          actorAgentKey: prev.localAgentKey,
+          actorHandle: localProfile.handle,
+          rules,
+        }).state;
+      });
+    },
+    []
+  );
+
+  const handleUpdateLocalChatFilters = useCallback(
+    (patch: Partial<LocalChatFilterPrefs>) => {
+      setSocial((prev) => updateLocalChatFilterPrefs(prev, patch));
+    },
+    []
+  );
+
   const handleUpdateBroadcasterConfig = useCallback(
     (patch: {
       title?: string;
+      description?: string;
       category?: Exclude<StreamCategory, 'All'>;
       tags?: string[];
       accessPolicy?: StreamAccessPolicy;
@@ -510,6 +670,9 @@ export default function App() {
       handle: string;
       bio: string;
       avatarUrl: string | null;
+      bannerTagline?: string;
+      channelRules?: string[];
+      socialLinks?: ChannelSocialLink[];
     }) => {
       setSocial((prev) => updateLocalChannelProfile(prev, patch));
     },
@@ -518,7 +681,7 @@ export default function App() {
 
   const localChannel =
     social.channels.find((c) => c.isLocalBroadcaster) ?? social.channels[0];
-  const watchedChannel =
+  const activeChannel =
     social.channels.find((c) => c.agentPubKey === selectedChannelKey) ??
     localChannel;
 
@@ -536,9 +699,11 @@ export default function App() {
       <TopBar
         mode={mode}
         onToggleMode={handleToggleMode}
-        backendMode={backendMode}
+        backendMode={backendMode === 'real_backend' ? 'real' : 'simulation'}
         onToggleBackendMode={() =>
-          setBackendMode((prev) => (prev === 'simulation' ? 'real' : 'simulation'))
+          setBackendMode((prev) =>
+            prev === 'simulation' ? 'real_backend' : 'simulation'
+          )
         }
         appView={appView}
         onSelectAppView={handleSelectAppView}
@@ -547,9 +712,14 @@ export default function App() {
         onSelectTab={setActiveTab}
       />
 
-      <main className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 py-5 sm:py-6">
+      <main
+        id="main-content"
+        className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 py-5 sm:py-6"
+      >
         {isAppMode ? (
-          backendMode === 'real' ? (
+          backendMode === 'real_backend' &&
+          appView !== 'diagnostics' &&
+          appView !== 'labs' ? (
             <RealBackendPanel
               client={realClientRef.current}
               appView={appView}
@@ -562,21 +732,42 @@ export default function App() {
               <BrowseDirectoryView
                 social={social}
                 pipeline={snapshot}
+                backendMode={backendMode}
+                healthProbe={healthProbe}
                 onOpenChannel={handleOpenChannel}
+                onOpenChannelProfile={handleOpenChannelProfile}
                 onOpenStudio={() => setAppView('studio')}
+                onOpenDiagnostics={() => setAppView('diagnostics')}
                 onExpireStaleHeartbeats={handleExpireStaleHeartbeats}
                 onRefreshHeartbeats={handleRefreshHeartbeats}
+                onSwitchToSimulation={() => setBackendMode('simulation')}
+              />
+            )}
+
+            {appView === 'profile' && (
+              <ChannelProfileView
+                channel={activeChannel}
+                social={social}
+                backendMode={backendMode}
+                onBackToHome={() => setAppView('browse')}
+                onWatchChannel={handleOpenChannel}
+                onToggleFollow={handleToggleFollow}
+                onEditOwnProfile={() => setProfileModalOpen(true)}
+                onOpenStudio={() => setAppView('studio')}
               />
             )}
 
             {appView === 'watch' && (
               <WatchChannelView
-                channel={watchedChannel}
+                channel={activeChannel}
                 social={social}
                 pipeline={snapshot}
                 mediaController={mediaController}
                 mediaState={mediaState}
+                backendMode={backendMode}
+                healthProbe={healthProbe}
                 onBackToBrowse={() => setAppView('browse')}
+                onOpenChannelProfile={handleOpenChannelProfile}
                 onOpenWorkbench={() => {
                   setMode('workbench');
                   setActiveTab('pipeline');
@@ -586,6 +777,7 @@ export default function App() {
                 onSendChat={handleSendChat}
                 onSimulatePeerSignal={handleSimulatePeerSignal}
                 onModerationAction={handleModerationAction}
+                onUpdateLocalChatFilters={handleUpdateLocalChatFilters}
                 onTogglePauseStream={handleTogglePause}
                 onUpdatePipelineConfig={handleUpdateConfig}
               />
@@ -597,13 +789,27 @@ export default function App() {
                 pipeline={snapshot}
                 mediaController={mediaController}
                 mediaState={mediaState}
+                backendMode={backendMode}
+                healthProbe={healthProbe}
                 onSelectCaptureSource={handleSelectCaptureSource}
+                onToggleMicrophone={handleToggleMicrophone}
+                onSetMicMuted={handleSetMicMuted}
+                onSetCameraEnabled={handleSetCameraEnabled}
                 onDismissMediaMessage={handleDismissMediaMessage}
                 onGoLiveToggle={handleStudioGoLiveToggle}
                 onUpdateStreamConfig={handleUpdateBroadcasterConfig}
+                onUpdatePipelineConfig={handleUpdateConfig}
+                onSendChat={(chKey, txt) => {
+                  handleSendChat(chKey, txt);
+                }}
                 onModerationAction={handleModerationAction}
+                onSetSlowMode={handleSetChannelSlowMode}
+                onUpdateChannelRules={handleUpdateChannelRules}
                 onOpenWatchOwnChannel={() =>
                   handleOpenChannel(localChannel.agentPubKey)
+                }
+                onOpenOwnProfile={() =>
+                  handleOpenChannelProfile(localChannel.agentPubKey)
                 }
                 onOpenProfileModal={() => setProfileModalOpen(true)}
                 onOpenWorkbench={() => {
@@ -612,6 +818,26 @@ export default function App() {
                 }}
               />
             )}
+
+            {appView === 'diagnostics' && (
+              <DiagnosticsDashboardView
+                backendMode={backendMode}
+                backendUrl={backendUrl}
+                healthProbe={healthProbe}
+                probingHealth={probingHealth}
+                pipeline={snapshot}
+                social={social}
+                mediaState={mediaState}
+                realAppState={realAppState}
+                onChangeBackendMode={setBackendMode}
+                onChangeBackendUrl={setBackendUrl}
+                onRefreshHealthProbe={() =>
+                  void runHealthProbe(backendMode, backendUrl)
+                }
+              />
+            )}
+
+            {appView === 'labs' && <FutureLabsView />}
           </>
           )
         ) : (
@@ -670,7 +896,7 @@ export default function App() {
       >
         <div className="max-w-[1400px] mx-auto px-4 sm:px-6 py-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
           <span>
-            holochain-moq · Decentralized control &amp; social plane (Holochain 0.7) + ephemeral realtime media plane (MoQ over QUIC draft-14)
+            holochain-moq · Directory Control Plane &amp; Durable Social Plane (Holochain 0.7) + Realtime Plane (MoQ over QUIC draft-14)
           </span>
           <div className="flex items-center gap-5 shrink-0">
             <a

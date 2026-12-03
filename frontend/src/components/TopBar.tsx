@@ -3,7 +3,13 @@ import { Radio, Server, Tv, Wrench } from 'lucide-react';
 import { BackendMode } from '../api/types';
 
 export type AppMode = 'app' | 'workbench';
-export type AppView = 'browse' | 'watch' | 'studio';
+export type AppView =
+  | 'browse'
+  | 'watch'
+  | 'profile'
+  | 'studio'
+  | 'diagnostics'
+  | 'labs';
 export type ActiveTab = 'pipeline' | 'discovery' | 'wire' | 'phases';
 
 interface TopBarProps {
@@ -13,7 +19,7 @@ interface TopBarProps {
   onToggleBackendMode: () => void;
   appView: AppView;
   onSelectAppView: (view: AppView) => void;
-  onOpenProfile: () => void;
+  onOpenProfile?: () => void;
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
 }
@@ -25,11 +31,12 @@ const WORKBENCH_NAV_ITEMS: { id: ActiveTab; label: string; mobileLabel: string }
   { id: 'phases', label: 'Phases & DNA', mobileLabel: 'Phases' },
 ];
 
-const APP_NAV_ITEMS: { id: AppView | 'profile'; label: string }[] = [
-  { id: 'browse', label: 'Browse' },
-  { id: 'watch', label: 'Watch' },
-  { id: 'studio', label: 'Studio' },
-  { id: 'profile', label: 'Profile' },
+const APP_NAV_ITEMS: { id: Exclude<AppView, 'profile'>; label: string; mobileLabel: string }[] = [
+  { id: 'browse', label: 'Home', mobileLabel: 'Home' },
+  { id: 'watch', label: 'Watch', mobileLabel: 'Watch' },
+  { id: 'studio', label: 'Studio', mobileLabel: 'Studio' },
+  { id: 'diagnostics', label: 'Diagnostics', mobileLabel: 'Diag' },
+  { id: 'labs', label: 'Labs', mobileLabel: 'Labs' },
 ];
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -39,20 +46,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleBackendMode,
   appView,
   onSelectAppView,
-  onOpenProfile,
   activeTab,
   onSelectTab,
 }) => {
   const isAppMode = mode === 'app';
   const isRealBackend = backendMode === 'real';
-
-  const handleAppNav = (id: AppView | 'profile') => {
-    if (id === 'profile') {
-      onOpenProfile();
-      return;
-    }
-    onSelectAppView(id);
-  };
 
   return (
     <header
@@ -62,7 +60,15 @@ export const TopBar: React.FC<TopBarProps> = ({
           : 'bg-white/95 border-slate-200'
       }`}
     >
-      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+      {/* Accessible Skip Link */}
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-lg focus:bg-blue-600 focus:text-white focus:text-xs focus:font-medium"
+      >
+        Skip to main content
+      </a>
+
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
         {/* Zone 1: Single-line Brand Wordmark */}
         <a
           href="#top"
@@ -84,16 +90,18 @@ export const TopBar: React.FC<TopBarProps> = ({
         {/* Zone 2: Clean single-line text navigation links */}
         <nav
           aria-label="Primary navigation"
-          className="hidden md:flex items-center gap-7"
+          className="hidden md:flex items-center gap-6"
         >
           {isAppMode
             ? APP_NAV_ITEMS.map((item) => {
-                const active = item.id !== 'profile' && appView === item.id;
+                const active =
+                  appView === item.id ||
+                  (item.id === 'browse' && appView === 'profile');
                 return (
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => handleAppNav(item.id)}
+                    onClick={() => onSelectAppView(item.id)}
                     aria-current={active ? 'page' : undefined}
                     className={`relative py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded cursor-pointer ${
                       active
@@ -198,26 +206,31 @@ export const TopBar: React.FC<TopBarProps> = ({
       {/* Compact mobile navigation row */}
       <nav
         aria-label="Mobile navigation"
-        className={`grid grid-cols-4 md:hidden gap-1 px-3 pb-2 border-t ${
-          isAppMode ? 'border-white/10' : 'border-slate-100'
+        className={`grid md:hidden gap-1 px-3 pb-2 border-t ${
+          isAppMode
+            ? 'grid-cols-5 border-white/10'
+            : 'grid-cols-4 border-slate-100'
         }`}
       >
         {isAppMode
           ? APP_NAV_ITEMS.map((item) => {
-              const active = item.id !== 'profile' && appView === item.id;
+              const active =
+                appView === item.id ||
+                (item.id === 'browse' && appView === 'profile');
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => handleAppNav(item.id)}
+                  onClick={() => onSelectAppView(item.id)}
                   aria-current={active ? 'page' : undefined}
+                  aria-label={item.label}
                   className={`py-1.5 text-center text-xs font-medium whitespace-nowrap rounded-md transition-colors cursor-pointer ${
                     active
                       ? 'bg-white/12 text-white'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  {item.label}
+                  {item.mobileLabel}
                 </button>
               );
             })

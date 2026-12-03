@@ -42,6 +42,20 @@ export default defineConfig(() => {
           target: apiTarget,
           changeOrigin: true,
           ws: true,
+          configure: (proxy) => {
+            // Keep crates/app-web's strict Origin==Host guard intact while allowing
+            // local Vite dev server (127.0.0.1:3000) to proxy to 127.0.0.1:4480.
+            proxy.on('proxyReq', (proxyReq) => {
+              if (proxyReq.getHeader('origin')) {
+                proxyReq.setHeader('origin', apiTarget);
+              }
+            });
+            proxy.on('proxyReqWs', (proxyReq) => {
+              if (proxyReq.getHeader('origin')) {
+                proxyReq.setHeader('origin', apiTarget);
+              }
+            });
+          },
         },
       },
     },

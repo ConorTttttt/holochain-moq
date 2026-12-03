@@ -204,6 +204,13 @@ export interface WebCodecsRuntimeState {
   sourceError: string | null;
   sourceNotice: string | null;
   switchingSource: boolean;
+  cameraEnabled: boolean;
+  micEnabled: boolean;
+  micMuted: boolean;
+  micLabel: string | null;
+  micLevel: number;
+  micLevelProvenance: 'measured' | 'simulated' | 'unavailable';
+  micError: string | null;
 }
 
 export interface SubscriberDecoderTelemetry {
@@ -362,6 +369,18 @@ export class WebCodecsMediaController {
   private syntheticFrameCounter = 0;
   private previewTargets = new Set<HTMLCanvasElement>();
 
+  // Microphone input + Web Audio AnalyserNode level metering
+  private cameraEnabled = true;
+  private micStream: MediaStream | null = null;
+  private micMuted = false;
+  private micLabel: string | null = null;
+  private micError: string | null = null;
+  private micRequestSeq = 0;
+  private audioContext: AudioContext | null = null;
+  private audioAnalyser: AnalyserNode | null = null;
+  private audioSamples: Uint8Array<ArrayBuffer> | null = null;
+  private micLevel = 0;
+
   private encoder: VideoEncoder | null = null;
   private encoderReady = false;
   private encoderEpoch = 0;
@@ -428,6 +447,21 @@ export class WebCodecsMediaController {
   getState(): WebCodecsRuntimeState {
     const tracks = this.mediaStream?.getTracks() ?? [];
     const hasActiveTracks = tracks.some((t) => t.readyState === 'live');
+    const micTracks = this.micStream?.getAudioTracks() ?? [];
+    const micLive = micTracks.some((t) => t.readyState === 'live');
+
+    let micLevelProvenance: 'measured' | 'simulated' | 'unavailable' = 'unavailable';
+    let currentMicLevel = 0;
+    if (micLive) {
+      micLevelProvenance = 'measured';
+      currentMicLevel = this.micMuted ? 0 : this.micLevel;
+    } else if (this.engine.config.audioEnabled && this.engine.status === 'Running') {
+      micLevelProvenance = 'simulated';
+      currentMicLevel = this.micMuted
+        ? 0
+        : Math.round(28 + Math.abs(Math.sin(this.engine.nowMs / 320)) * 36);
+    }
+
     return {
       supported: this.supported,
       sourceMode: this.sourceMode,
@@ -442,12 +476,154 @@ export class WebCodecsMediaController {
       encodedRealChunks: this.encodedRealChunks,
       lastChunkBytes: this.lastChunkBytes,
       lastChunkType: this.lastChunkType,
-      hasActiveMediaTracks: hasActiveTracks,
+      hasActiveMediaTracks: hasActiveTracks || micLive,
       activeTrackLabel: hasActiveTracks ? this.activeTrackLabel : null,
       sourceError: this.sourceError,
       sourceNotice: this.sourceNotice,
       switchingSource: this.switchingSource,
+      cameraEnabled: this.cameraEnabled,
+      micEnabled: micLive,
+      micMuted: this.micMuted,
+      micLabel: micLive ? this.micLabel : null,
+      micLevel: currentMicLevel,
+      micLevelProvenance,
+      micError: this.micError,
     };
+  }
+
+  async toggleMicrophone(enable: boolean): Promise<void> {
+    if (this.disposed) return;
+    const reqSeq = ++this.micRequestSeq;
+    this.micError = null;
+    if (!enable) {
+      this.stopMicrophoneTracks();
+      this.onStateChange();
+      return;
+    }
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      this.micError = 'Microphone capture is unavailable in this browser context.';
+      this.onStateChange();
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true },
+        video: false,
+      });
+      if (this.disposed || reqSeq !== this.micRequestSeq) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.stopMicrophoneTracks();
+      // Preserve reqSeq after stopping prior tracks
+      this.micRequestSeq = reqSeq;
+      const audioTrack = stream.getAudioTracks()[0];
+      if (!audioTrack) {
+        stream.getTracks().forEach((t) => t.stop());
+        throw new Error('No microphone audio track returned.');
+      }
+      audioTrack.enabled = !this.micMuted;
+      this.micStream = stream;
+      this.micLabel = audioTrack.label || 'System Microphone';
+      audioTrack.onended = () => {
+        if (this.micStream === stream) {
+          this.stopMicrophoneTracks();
+          this.onStateChange();
+        }
+      };
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (typeof AudioCtx === 'function') {
+        const ctx = new AudioCtx();
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        this.audioContext = ctx;
+        this.audioAnalyser = analyser;
+        this.audioSamples = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      }
+      this.onStateChange();
+    } catch (err) {
+      const name =
+        err && typeof err === 'object' && 'name' in err
+          ? String((err as { name: unknown }).name)
+          : '';
+      this.micError =
+        name === 'NotAllowedError' || name === 'PermissionDeniedError'
+          ? 'Microphone permission was denied. Using simulated Opus audio meter.'
+          : 'Could not open microphone device. Using simulated Opus audio meter.';
+      this.stopMicrophoneTracks();
+      this.onStateChange();
+    }
+  }
+
+  setMicMuted(muted: boolean): void {
+    this.micMuted = muted;
+    if (this.micStream) {
+      for (const track of this.micStream.getAudioTracks()) {
+        track.enabled = !muted;
+      }
+    }
+    if (muted) {
+      this.micLevel = 0;
+    }
+    this.onStateChange();
+  }
+
+  setCameraEnabled(enabled: boolean): void {
+    this.cameraEnabled = enabled;
+    if (this.mediaStream) {
+      for (const track of this.mediaStream.getVideoTracks()) {
+        track.enabled = enabled;
+      }
+    }
+    this.onStateChange();
+  }
+
+  private stopMicrophoneTracks(): void {
+    this.micRequestSeq++;
+    if (this.micStream) {
+      for (const track of this.micStream.getTracks()) {
+        track.onended = null;
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      this.micStream = null;
+    }
+    if (this.audioContext) {
+      void this.audioContext.close().catch(() => {});
+      this.audioContext = null;
+    }
+    this.audioAnalyser = null;
+    this.audioSamples = null;
+    this.micLabel = null;
+    this.micLevel = 0;
+  }
+
+  private sampleMicrophoneLevel(): void {
+    if (!this.audioAnalyser || !this.audioSamples || this.micMuted) {
+      this.micLevel = 0;
+      return;
+    }
+    this.audioAnalyser.getByteTimeDomainData(this.audioSamples);
+    let sumSq = 0;
+    for (let i = 0; i < this.audioSamples.length; i++) {
+      const v = (this.audioSamples[i] - 128) / 128;
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / this.audioSamples.length);
+    this.micLevel = Math.min(100, Math.round(rms * 240));
   }
 
   getActiveMediaStream(): MediaStream | null {
@@ -652,6 +828,8 @@ export class WebCodecsMediaController {
     }
 
     this.activeTrackLabel = null;
+    this.stopMicrophoneTracks();
+    this.cameraEnabled = true;
     if (!options?.keepSourceMode) {
       this.sourceMode = 'synthetic';
       this.captureWidth = 320;
@@ -811,6 +989,7 @@ export class WebCodecsMediaController {
         return;
       }
 
+      this.sampleMicrophoneLevel();
       this.engine.advanceMediaClock(deltaMs);
 
       if (this.sourceMode === 'synthetic') {
