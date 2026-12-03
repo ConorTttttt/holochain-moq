@@ -32,8 +32,8 @@ The React app remains a loopback development and QA frontend. The static app-web
 
 ## Known release blockers and restrictions
 
-- Chromium and Firefox recovered the browser media socket in follow-up QA. An earlier 1280×720 synthetic run opened the replacement socket and missed the decode deadline while waiting for a keyframe. Some fresh DHT lookups still timed out. Run the deployment and physical capture gates before approving the replacement. [Round 4 results](INTEGRATION-PROGRESS.md)
-- The dedicated transport branch passed all 15 loopback repeats, including CPU-contention runs, with the original assertions. Impaired-network stress and upstream transport buffering remain open.
+- Chromium and Firefox recovered the browser media socket in follow-up QA. An earlier 1280×720 synthetic run opened the replacement socket and missed the decode deadline while waiting for a keyframe. Earlier cold-start DHT lookups timed out. The latest two complete suites passed after verifying real profile propagation before starting the broadcasts. Run the deployment and physical capture gates before approving the replacement. [Round 4 results](INTEGRATION-PROGRESS.md)
+- The dedicated transport branch passed all 15 loopback repeats, including CPU-contention runs, with the original assertions. The impaired-path test reproduced a late-subgroup cancellation in the pinned dependency. A local backport passed the impaired test and the normal fanout suite. Dependency adoption and upstream transport buffering remain open.
 - Bind HTTP control and conductor admin interfaces to loopback. App-web provides local control without deployment-grade user authentication. The Vite development proxy is a QA surface. Keep it off public networks and keep the conductor admin socket private.
 - A shared or remote deployment requires documented authentication and authorisation for the control API, secure delivery over HTTPS/WSS, strict ingress origin policy and a deployment-specific security review.
 - Keep the original static frontend available for rollback. Rollback must use the existing installation and preserve the directory DNA identity and persisted data.
