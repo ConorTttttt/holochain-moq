@@ -45,7 +45,8 @@ pub struct AppHandle<D: SessionDirectory + Send + Sync + 'static> {
     /// Optional durable social directory (`moq_social` DNA). `None` when running against a
     /// directory-only installation; social routes return 503 rather than simulated data.
     pub social: Option<Arc<dyn SocialDirectory>>,
-    pub media_port: u16,
+    pub media_bind: std::net::SocketAddr,
+    pub media_advertise: Option<std::net::SocketAddr>,
     pub synthetic_profile: crate::config::SyntheticProfile,
 }
 
@@ -57,7 +58,8 @@ impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
             lifecycle: self.lifecycle.clone(),
             watches: self.watches.clone(),
             social: self.social.clone(),
-            media_port: self.media_port,
+            media_bind: self.media_bind,
+            media_advertise: self.media_advertise,
             synthetic_profile: self.synthetic_profile,
         }
     }
@@ -72,7 +74,8 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             lifecycle,
             watches: Arc::default(),
             social: None,
-            media_port: 4443,
+            media_bind: crate::config::DEFAULT_MEDIA_BIND,
+            media_advertise: None,
             synthetic_profile: crate::config::SyntheticProfile::default(),
         }
     }

@@ -2979,6 +2979,7 @@ dependencies = [
  "holochain_types",
  "serde",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
  "uuid 1.26.1",

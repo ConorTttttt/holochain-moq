@@ -1,5 +1,14 @@
 # Holochain MoQ integration progress
 
+## Round 5 physical QA candidate
+
+- App-web has separate UDP bind and advertised media addresses. The HTTP listener and admin connection require loopback. A live regression exercised a wildcard UDP bind, the advertised endpoint, a pinned TLS connection and one AV1 keyframe through the browser WebSocket. The existing private-session checks covered authorised playback, refusal before media and renewed admission after reconnect.
+- The documented provisioning commands brought up two disposable Holochain 0.7.0 conductors on Ubuntu 26.04.1. Each attached both roles, reported Ready with a distinct agent key, and reported the original directory DNA hash and the expected social DNA hash. Sweettest packs its rebuilt directory fixture into a temporary directory so release and migration checks continue to read the committed bundle.
+- Vite typecheck, all 59 frontend tests including the HTTP/WebSocket origin guard, the production build and all 26 media/control boundary checks passed. Local Chromium and Firefox runs, native Windows qualification and the physical acceptance record use the criteria in the linked guides.
+- The QA candidate keeps the locked registry transport versions. The late-subgroup cancellation under loss and pacing remains a release gate pending review and qualification of a fix. The static frontend stays available for release and rollback. [Acceptance gates](INTEGRATION-ACCEPTANCE.md)
+
+[Physical acceptance and Linux setup](CROSS-PLATFORM-QA.md) · [Native Windows and WSL2 setup](WINDOWS-VIEWER-SETUP.md)
+
 ## Round 4 follow-up — 3 December 2026
 
 - A replacement React video WebSocket reuses the current in-memory watch grant and negotiates the same watch subprotocols. It resets the decoder and waits for a keyframe. Retries are bounded, cancel on teardown and stop on ended, unavailable and superseded watches. The recovery assertion compares the backend watch IDs and requires at least three new decoded frames. The HTML entry point also declares an empty favicon so browsers skip the failing default request.
