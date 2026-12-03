@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use holo_hash::{ActionHash, AgentPubKey, AnyLinkableHash, ExternalHash};
 use holochain::prelude::*;
@@ -876,6 +877,34 @@ async fn social_dna_persists_across_conductor_restart() {
     // Shutdown and restart conductor 0, then verify all durable social data is still readable.
     conductors[0].shutdown().await;
     conductors[0].startup().await;
+
+    // The conductor accepts calls before Iroh advertises the restarted agent.
+    // Exchange its fresh peer record before querying persisted links over the DHT.
+    let space = conductors[0]
+        .holochain_p2p()
+        .test_kitsune()
+        .space(cells[0].dna_hash().to_k2_space(), None)
+        .await
+        .expect("social DNA networking space after restart");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let agent = alice_key.to_k2_agent();
+        loop {
+            if let Some(url) = space.current_url() {
+                let info = space.peer_store().get(agent.clone()).await.unwrap();
+                if info.is_some_and(|info| info.url.as_ref() == Some(&url)) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("restarted social conductor did not publish its current relay URL");
+    conductors.exchange_peer_info().await;
+    conductors[0]
+        .require_initial_gossip_activity_for_cell(&cells[0], 1, Duration::from_secs(60))
+        .await
+        .expect("restarted social conductor did not reestablish gossip");
 
     let latest: Option<Record> = conductors[0]
         .call(
