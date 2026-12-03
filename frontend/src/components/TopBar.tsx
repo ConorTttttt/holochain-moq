@@ -5,9 +5,14 @@ import { BackendMode } from '../api/types';
 export type AppMode = 'app' | 'workbench';
 export type AppView =
   | 'browse'
+  | 'following'
+  | 'directory'
+  | 'categories'
+  | 'search'
   | 'watch'
   | 'profile'
   | 'studio'
+  | 'settings'
   | 'diagnostics'
   | 'labs';
 export type ActiveTab = 'pipeline' | 'discovery' | 'wire' | 'phases';
