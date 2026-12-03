@@ -381,12 +381,28 @@ async function main() {
     await page.addInitScript(() => {
       const OriginalWebSocket = window.WebSocket;
       window.qaVideoSockets = 0;
+      window.qaVideoSocketStats = [];
       window.WebSocket = class extends OriginalWebSocket {
         constructor(url, protocols) {
           super(url, protocols);
           if (new URL(url).pathname === '/api/watch/video') {
             window.qaVideoSockets++;
-            window.qaInterruptVideo = () => this.close(4000, 'QA interruption');
+            const counters = { opened: false, media: 0, keyframes: 0, closeCode: null };
+            window.qaVideoSocketStats.push(counters);
+            this.addEventListener('open', () => { counters.opened = true; });
+            this.addEventListener('message', ({ data }) => {
+              if (!(data instanceof ArrayBuffer) || data.byteLength <= 14) return;
+              const bytes = new Uint8Array(data);
+              if (bytes[0] !== 1) return;
+              counters.media++;
+              if (bytes[1] & 1) counters.keyframes++;
+            });
+            this.addEventListener('close', ({ code }) => { counters.closeCode = code; });
+            window.qaInterruptVideo = () => {
+              const previous = window.qaVideoPaints;
+              this.close(4000, 'QA interruption');
+              return previous;
+            };
           }
         }
       };
@@ -416,16 +432,26 @@ async function main() {
     if (playback) {
       phase = 'interruption';
       await check('browser WebSocket interruption and automatic playback recovery', async () => {
-        const previous = await paints();
-        const opened = await page.evaluate(() => {
-          if (!window.qaInterruptVideo) return 0;
-          window.qaInterruptVideo();
-          return window.qaVideoSockets;
-        });
-        assert.ok(opened, 'no live browser media socket to interrupt');
-        await until('replacement video socket', async () =>
-          (await page.evaluate(() => window.qaVideoSockets)) > opened, 12_000);
-        await until('new decoded frames after interruption', async () => (await paints()) > previous + 2, 15_000);
+        const before = await expectStatus(viewer, '/state', 200);
+        assert.ok(before.watch?.watch_id, 'no backend watch to recover');
+        const interruption = await page.evaluate(() => window.qaInterruptVideo && ({
+          paints: window.qaInterruptVideo(),
+          connections: window.qaVideoSockets,
+        }));
+        assert.ok(interruption, 'no live browser media socket to interrupt');
+        try {
+          await until('replacement video socket', async () =>
+            (await page.evaluate(() => window.qaVideoSockets)) > interruption.connections, 12_000);
+          await until('new decoded frames on the replacement socket', async () =>
+            (await paints()) >= interruption.paints + 3, 15_000);
+          const after = await expectStatus(viewer, '/state', 200);
+          assert.equal(after.watch?.watch_id, before.watch.watch_id, 'recovery must reuse the original watch');
+        } finally {
+          writeEvidence('browser-video-recovery.json', JSON.stringify(await page.evaluate(() => ({
+            connections: window.qaVideoSocketStats,
+            paints: window.qaVideoPaints,
+          })), null, 2));
+        }
       });
       phase = 'refresh';
       await check('active browser refresh preserves real mode and permits fresh decoding', async () => {
