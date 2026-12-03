@@ -32,8 +32,8 @@ The React app remains a loopback development and QA frontend. The static app-web
 
 ## Known release blockers and restrictions
 
-- Chromium and Firefox decoded synthetic AV1, but neither restored its browser media socket automatically after interruption. The native QUIC reconnect assertion passed separately. Chromium logged a favicon 404. Some fresh DHT lookups also timed out. [Round 4 results](INTEGRATION-PROGRESS.md)
-- Sustained slow-subscriber staleness has previously exceeded the baseline test bound. Verify the dedicated transport work and the original assertion under load before closing that failure.
+- Chromium and Firefox recovered the browser media socket in follow-up QA. An earlier 1280×720 synthetic run opened the replacement socket and missed the decode deadline while waiting for a keyframe. Some fresh DHT lookups still timed out. Run the deployment and physical capture gates before approving the replacement. [Round 4 results](INTEGRATION-PROGRESS.md)
+- The dedicated transport branch passed all 15 loopback repeats, including CPU-contention runs, with the original assertions. Impaired-network stress and upstream transport buffering remain open.
 - Bind HTTP control and conductor admin interfaces to loopback. App-web provides local control without deployment-grade user authentication. The Vite development proxy is a QA surface. Keep it off public networks and keep the conductor admin socket private.
 - A shared or remote deployment requires documented authentication and authorisation for the control API, secure delivery over HTTPS/WSS, strict ingress origin policy and a deployment-specific security review.
 - Keep the original static frontend available for rollback. Rollback must use the existing installation and preserve the directory DNA identity and persisted data.
