@@ -676,8 +676,8 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                 }`}
           </span>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          {appState?.watch && appView !== 'watch' && (
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          {watchTokenRef.current && appState?.watch && appView !== 'watch' && (
             <button type="button" onClick={() => onSelectAppView('watch')} className="min-h-[44px] px-3 rounded-lg bg-blue-600 text-white">
               Resume Watching
             </button>
@@ -882,8 +882,8 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
             <EmptyState
               tone="warning"
               icon={<Tag className="w-6 h-6" />}
-              title="Durable Social DNA Unavailable"
-              description="Connect the moq_social role to query or update channel categories."
+              title={socialNotice ? 'Durable Social DNA Unavailable' : 'Loading categories…'}
+              description={socialNotice ? 'Connect the moq_social role to query or update channel categories.' : 'Checking the durable social service.'}
             />
           ) : (
             <div className="rounded-2xl bg-[#13161F] border border-white/[0.08] p-6 space-y-4">
