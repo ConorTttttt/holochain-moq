@@ -30,8 +30,8 @@ members = [
     "examples/generated-stream",
 ]
 
-# The DNA (wasm32 zomes) is its own Cargo workspace; see dna/.
-exclude = ["dna"]
+# The DNAs (wasm32 zomes) are their own Cargo workspaces; see dna/ and dnas/moq_social/.
+exclude = ["dna", "dnas/moq_social"]
 
 [workspace.package]
 edition = "2021"
