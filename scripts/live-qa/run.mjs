@@ -279,9 +279,12 @@ async function main() {
     expectStatus(publisher, '/social/profile', 200, {
       method: 'POST', body: { display_name: 'Alice Live QA', bio: 'Synthetic two-conductor QA', avatar_url: null },
     }));
-  async function verifySocial() {
-    await until('profile discovery', async () =>
-      (await api(viewer, `/social/profiles/${alice}`)).json?.display_name === 'Alice Live QA', 75_000);
+  // Wait for a real cross-conductor read before starting the media scenarios.
+  // A failure stays visible and the remaining checks still run independently.
+  await check('cross-conductor profile discovery before media tests', () =>
+    until('profile discovery', async () =>
+      (await api(viewer, `/social/profiles/${alice}`)).json?.display_name === 'Alice Live QA', 75_000));
+  async function verifyFollow() {
     await expectStatus(viewer, `/social/follow/${alice}`, 204, { method: 'POST' });
     await until('verified follower', async () =>
       (await api(publisher, `/social/follows/${alice}`)).json?.followers?.includes(bob), 75_000);
@@ -294,10 +297,30 @@ async function main() {
     assert.ok(grant.share?.session_id, 'share must have a session ID');
     return grant.share.session_id;
   }
-  const discover = (base, id, present = true) => until(present ? 'session discovery' : 'session removal', async () => {
-    const result = await api(base, '/sessions');
-    return Array.isArray(result.json) && result.json.some(s => s.session_id === id) === present;
-  }, 75_000);
+  async function discover(base, id, present = true) {
+    const description = present ? 'session discovery' : 'session removal';
+    const samples = { withSession: 0, withoutSession: 0, requestTimeouts: 0, otherResponses: {} };
+    try {
+      return await until(description, async () => {
+        let result;
+        try {
+          result = await api(base, '/sessions');
+        } catch (error) {
+          if (error.name === 'TimeoutError') samples.requestTimeouts++;
+          throw error;
+        }
+        if (result.status !== 200 || !Array.isArray(result.json)) {
+          samples.otherResponses[result.status] = (samples.otherResponses[result.status] ?? 0) + 1;
+          return false;
+        }
+        const visible = result.json.some(s => s.session_id === id);
+        samples[visible ? 'withSession' : 'withoutSession']++;
+        return visible === present;
+      }, 75_000);
+    } catch (error) {
+      throw new Error(`${description}: ${error.message}; read outcomes ${JSON.stringify(samples)}`, { cause: error });
+    }
+  }
   async function watch(base, session_id) {
     const result = await expectStatus(base, '/watch', 200, { method: 'POST', body: { session_id } });
     assert.ok(result.watch?.watch_id && /^[0-9a-f]{64}$/.test(result.watch_token), 'watch grant missing');
@@ -529,7 +552,7 @@ async function main() {
       await check('remove admitted invite-only broadcast', () => stopShare(id));
     }
   });
-  await check('cross-conductor profile and verified follow', verifySocial);
+  await check('cross-conductor verified follow', verifyFollow);
 }
 
 console.log(`Live QA evidence: ${artifacts}`);
