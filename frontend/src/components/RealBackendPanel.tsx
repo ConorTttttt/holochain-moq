@@ -31,6 +31,7 @@ import {
   SocialFollowLists,
   SocialModerationLists,
 } from '../api/types';
+import type { RealIdentityState } from '../services/activeIdentity';
 import { AppView } from './TopBar';
 import { ChannelAvatar } from './ChannelAvatar';
 import { EmptyState } from './ui/EmptyState';
@@ -46,6 +47,7 @@ import { VideoPlayerStage } from './ui/VideoPlayerStage';
 
 interface RealBackendPanelProps {
   client: RealBackendClient;
+  onIdentityChange?: (identity: RealIdentityState) => void;
   appView: AppView;
   searchQuery?: string;
   onSearchQueryChange?: (q: string) => void;
@@ -68,6 +70,7 @@ function formatElapsedSeconds(createdAtSec: number | null, nowMs: number): strin
 
 export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   client,
+  onIdentityChange,
   appView,
   searchQuery = '',
   onSearchQueryChange,
@@ -85,9 +88,20 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   // Durable social state (strictly from /api/social/*; never simulated)
-  const [socialAvailable, setSocialAvailable] = useState<boolean>(true);
+  const [socialAvailable, setSocialAvailable] = useState<boolean>(false);
   const [socialNotice, setSocialNotice] = useState<string | null>(null);
-  const [localProfile, setLocalProfile] = useState<DurableChannelProfile | null>(null);
+  const [profileResult, setLocalProfile] = useState<DurableChannelProfile | null>(null);
+  const localProfile = profileResult?.agent === appState?.agent ? profileResult : null;
+  const socialAgentRef = useRef<string | null>(null);
+  const initializedProfileAgent = useRef<string | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    onIdentityChange?.({ appState, profile: socialAvailable ? localProfile : null });
+  }, [appState, localProfile, socialAvailable, onIdentityChange]);
   const [profilesByAgent, setProfilesByAgent] = useState<
     Record<string, DurableChannelProfile | null>
   >({});
@@ -135,12 +149,14 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
           client.getFollowLists(agent),
           client.getModerationLists(agent),
         ]);
+        if (!mounted.current || socialAgentRef.current !== agent) return;
         setSocialAvailable(true);
         setSocialNotice(null);
         setLocalProfile(prof);
         setFollowLists(follows);
         setModerationLists(mods);
-        if (prof && !profileDisplayName) {
+        if (prof && initializedProfileAgent.current !== agent) {
+          initializedProfileAgent.current = agent;
           setProfileDisplayName(prof.display_name);
           setProfileBio(prof.bio);
           setProfileAvatarUrl(prof.avatar_url ?? '');
@@ -165,13 +181,16 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
           }));
         }
       } catch (err) {
-        if (err instanceof RealBackendError && err.category === 'service_unavailable') {
-          setSocialAvailable(false);
-          setSocialNotice(err.message);
-        }
+        if (!mounted.current || socialAgentRef.current !== agent) return;
+        setSocialAvailable(false);
+        setLocalProfile(null);
+        setProfilesByAgent({});
+        setFollowLists({ following: [], followers: [] });
+        setModerationLists({ moderators: [], banned: [] });
+        setSocialNotice(err instanceof Error ? err.message : String(err));
       }
     },
-    [client, profileDisplayName]
+    [client]
   );
 
   const refresh = useCallback(async () => {
@@ -180,6 +199,19 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
         client.getState(watchTokenRef.current),
         client.listSessions(),
       ]);
+      if (!mounted.current) return;
+      if (socialAgentRef.current !== st.agent) {
+        setLocalProfile(null);
+        setSocialAvailable(false);
+        setProfilesByAgent({});
+        setFollowLists({ following: [], followers: [] });
+        setModerationLists({ moderators: [], banned: [] });
+        setProfileDisplayName('');
+        setProfileBio('');
+        setProfileAvatarUrl('');
+        initializedProfileAgent.current = null;
+      }
+      socialAgentRef.current = st.agent;
       setAppState(st);
       setSessions(sess);
       setBackendError(null);
@@ -197,7 +229,12 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
           )
         );
       }
+      socialAgentRef.current = null;
       setAppState(null);
+      setLocalProfile(null);
+      setSocialAvailable(false);
+      setFollowLists({ following: [], followers: [] });
+      setModerationLists({ moderators: [], banned: [] });
       setSessions([]);
     } finally {
       setLoading(false);
@@ -640,6 +677,11 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
           </span>
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          {appState?.watch && appView !== 'watch' && (
+            <button type="button" onClick={() => onSelectAppView('watch')} className="min-h-[44px] px-3 rounded-lg bg-blue-600 text-white">
+              Resume Watching
+            </button>
+          )}
           <ProvenanceBadge provenance="measured" />
           <button
             type="button"
@@ -1305,9 +1347,9 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                 <p className="text-xs text-slate-300 flex items-center gap-3">
                   <span className="inline-flex items-center gap-1">
                     <Users className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-                    {followLists.followers.length} followers
+                    {socialAvailable ? `${followLists.followers.length} followers` : 'Followers unavailable'}
                   </span>
-                  <span>{followLists.following.length} following</span>
+                  <span>{socialAvailable ? `${followLists.following.length} following` : 'Following unavailable'}</span>
                 </p>
               </div>
             </div>

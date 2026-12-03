@@ -462,8 +462,8 @@ export interface SanitizedDiagnosticExport {
   redactionPolicy: string;
   backendMode: RuntimeBackendMode;
   architectureInvariants: {
-    dhtMediaFrameCalls: number;
-    dhtChatWrites: number;
+    dhtMediaFrameCalls: number | null;
+    dhtChatWrites: number | null;
   };
   metrics: DiagnosticMetric[];
   warnings: string[];
@@ -476,8 +476,8 @@ export interface SanitizedDiagnosticExport {
  */
 export function buildSanitizedDiagnosticReport(params: {
   snapshot: DiagnosticSnapshot;
-  dhtMediaFrameCalls: number;
-  dhtChatWrites: number;
+  dhtMediaFrameCalls: number | null;
+  dhtChatWrites: number | null;
   extraContext?: Record<string, unknown>;
 }): SanitizedDiagnosticExport {
   let allowlistedContext: Record<string, unknown> | undefined;

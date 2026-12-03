@@ -80,9 +80,9 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
     () =>
       buildSanitizedDiagnosticReport({
         snapshot: diagnosticSnapshot,
-        dhtMediaFrameCalls: pipeline.holochainFrameCalls,
-        dhtChatWrites: social.dhtChatWrites,
-        extraContext: {
+        dhtMediaFrameCalls: backendMode === 'simulation' ? pipeline.holochainFrameCalls : null,
+        dhtChatWrites: backendMode === 'simulation' ? social.dhtChatWrites : null,
+        extraContext: backendMode === 'real_backend' ? { appState: realAppState?.state ?? 'unavailable' } : {
           activeCaptureSource: mediaState.sourceMode,
           webCodecsSupported: mediaState.supported,
           activeCodec: mediaState.activeCodec ?? 'none',

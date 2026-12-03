@@ -1,3 +1,4 @@
+import { useModalFocus } from './ui/useModalFocus';
 import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import {
@@ -45,9 +46,12 @@ export const ChannelProfileModal: React.FC<ChannelProfileModalProps> = ({
   const firstInputRef = useRef<HTMLInputElement | null>(null);
   const errorSummaryRef = useRef<HTMLDivElement | null>(null);
 
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocus(dialogRef, true);
+
   // Focus first input on open and close cleanly on Escape
   useEffect(() => {
-    firstInputRef.current?.focus();
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
@@ -96,6 +100,8 @@ export const ChannelProfileModal: React.FC<ChannelProfileModalProps> = ({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-labelledby="channel-profile-modal-title"

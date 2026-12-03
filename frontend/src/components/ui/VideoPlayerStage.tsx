@@ -215,6 +215,7 @@ export const VideoPlayerStage: React.FC<VideoPlayerStageProps> = ({
               type="button"
               onClick={() => setDiagnosticsOpen((prev) => !prev)}
               aria-expanded={diagnosticsOpen}
+              aria-label="Stream statistics"
               aria-controls="player-diagnostics-panel"
               className="min-h-[44px] px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-medium text-slate-200 hover:bg-white/[0.08] transition-colors cursor-pointer"
             >

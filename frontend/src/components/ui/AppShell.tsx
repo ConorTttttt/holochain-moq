@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import { useModalFocus } from './useModalFocus';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Compass,
@@ -80,6 +81,8 @@ export const AppShell: React.FC<AppShellProps> = ({
   children,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  useModalFocus(drawerRef, drawerOpen);
   const isRealBackend = backendMode === 'real';
 
   useEffect(() => {
@@ -110,7 +113,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     <div className="space-y-1">
       <p
         className={`px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider ${
-          isAdvanced ? 'text-slate-500' : 'text-slate-400'
+          isAdvanced ? 'text-slate-400' : 'text-slate-400'
         }`}
       >
         {title}
@@ -219,7 +222,8 @@ export const AppShell: React.FC<AppShellProps> = ({
                 <Radio className="w-4 h-4 text-white" />
               </span>
               <span className="font-display text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap">
-                Holochain MoQ
+                <span className="hidden min-[390px]:inline">Holochain MoQ</span>
+                <span className="min-[390px]:hidden">MoQ</span>
               </span>
             </a>
           </div>
@@ -334,6 +338,8 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Mobile & Tablet Slide-Over Navigation Drawer */}
       {drawerOpen && (
         <div
+          ref={drawerRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
           aria-label="Navigation menu"
