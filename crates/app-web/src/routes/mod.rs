@@ -45,6 +45,7 @@ pub struct AppHandle<D: SessionDirectory + Send + Sync + 'static> {
     /// Optional durable social directory (`moq_social` DNA). `None` when running against a
     /// directory-only installation; social routes return 503 rather than simulated data.
     pub social: Option<Arc<dyn SocialDirectory>>,
+    pub media_port: u16,
 }
 
 impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
@@ -55,6 +56,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
             lifecycle: self.lifecycle.clone(),
             watches: self.watches.clone(),
             social: self.social.clone(),
+            media_port: self.media_port,
         }
     }
 }
@@ -68,6 +70,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             lifecycle,
             watches: Arc::default(),
             social: None,
+            media_port: 4443,
         }
     }
 
