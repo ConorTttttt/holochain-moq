@@ -135,7 +135,9 @@ async function api(base, route, { method = 'GET', body, token } = {}) {
       ...(body && { 'Content-Type': 'application/json' }),
     },
     body: body && JSON.stringify(body),
-    signal: AbortSignal.any([abort.signal, AbortSignal.timeout(12_000)]),
+    // A detached Share operation can wait for Holochain's network deadline.
+    // Keep read probes short while allowing that operation to report its result.
+    signal: AbortSignal.any([abort.signal, AbortSignal.timeout(method === 'GET' ? 12_000 : 75_000)]),
   });
   const json = await response.json().catch(() => null);
   return { status: response.status, json };
@@ -465,10 +467,12 @@ async function main() {
     try {
       await discover(viewer, id);
       const grant = await watch(viewer, id);
+      const video = openVideo(viewer, grant.token);
       await until('admission attempt finishes', async () =>
         (await expectStatus(viewer, '/state', 200, { token: grant.token })).watch?.finished);
       const result = await stop(viewer, grant);
       assert.equal(result.last_error_kind, 'unauthorized');
+      assert.equal(video.frames, 0, 'unauthorised viewer received media');
     } finally {
       await check('remove denied invite-only broadcast', () => stopShare(id));
     }
