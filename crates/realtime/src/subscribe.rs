@@ -629,6 +629,11 @@ impl MoqSubscription {
         }
     }
 
+    /// Bytes currently retained by the application queue for this subscription.
+    pub fn queue_bytes(&self) -> usize {
+        self.queue.state.lock().unwrap().bytes
+    }
+
     /// How many objects this subscription has discarded because the
     /// application read them too slowly (see [`SUBSCRIPTION_QUEUE_CAPACITY`]).
     pub fn overflow_dropped(&self) -> u64 {

@@ -514,6 +514,13 @@ async fn dropping_subscriptions_is_harmless_in_any_state_and_any_order() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_queue_stale() {
+    if std::env::var_os("MOQ_FANOUT_TRACE").is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter("moq_transport::session::subscribed=trace,moq_transport::session::subscriber=trace")
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+    }
     // ~2000 frames at 2 ms against ~40 reads: the slow subscriber's
     // 256-object queue overflows many times over.
     let mut src = Source::start("sustained-slow", 2, None).await;
@@ -537,8 +544,25 @@ async fn a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_q
     let mut slow_seqs = vec![];
     let end = tokio::time::Instant::now() + Duration::from_secs(4);
     while tokio::time::Instant::now() < end {
-        let seq = slow.next_seq().await;
+        let frame = slow.frame().await.unwrap().expect("track ended");
+        let seq = frame.sequence;
         let generated_now = src.generated.load(Ordering::SeqCst);
+        let age_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            .saturating_sub(u128::from(frame.timestamp_ms));
+        let slow_stats = slow.sub.stats();
+        let publication = src.stats.snapshot();
+        eprintln!(
+            "slow seq={seq} generated={generated_now} published={} age_ms={age_ms} queue_depth={} queue_bytes={} received={} received_bytes={} dropped={}",
+            publication.objects_published,
+            slow_stats.queue_depth,
+            slow.sub.queue_bytes(),
+            slow_stats.objects_received,
+            slow_stats.bytes_received,
+            slow_stats.objects_dropped_overflow,
+        );
         assert!(
             generated_now - seq <= SUBSCRIPTION_QUEUE_CAPACITY as u64 + 100,
             "slow subscriber received seq {seq} when {generated_now} had been generated: \
