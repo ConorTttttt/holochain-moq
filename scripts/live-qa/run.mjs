@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { request } from 'node:http';
+import { createSocket } from 'node:dgram';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import os from 'node:os';
@@ -156,12 +157,26 @@ async function check(name, run) {
     results.push({ check: name, result: 'FAIL', detail: sanitize(error.message) });
     console.error(`FAIL ${name} — ${sanitize(error.message)}`);
     return false;
+  } finally {
+    writeEvidence('results.json', JSON.stringify(results, null, 2));
+    writeEvidence('browser-console.json', JSON.stringify(consoles, null, 2));
+    for (const write of writes) write();
   }
+}
+
+async function mediaPort() {
+  const socket = createSocket('udp4');
+  const selected = await new Promise((resolve, reject) => {
+    socket.once('error', reject);
+    socket.bind(0, '127.0.0.1', () => resolve(socket.address().port));
+  });
+  await new Promise(resolve => socket.close(resolve));
+  return selected;
 }
 
 async function startApp(name, admin, extra = []) {
   const { service } = start(name, process.env.QA_APP_WEB ?? path.join(repo, 'target/debug/holochain-moq-app-web'),
-    ['--admin', `127.0.0.1:${admin}`, '--app-id', appId, '--port', '0', '--media-port', '0', ...extra],
+    ['--admin', `127.0.0.1:${admin}`, '--app-id', appId, '--port', '0', ...extra],
     { env: { ...process.env, RUST_LOG: 'info,quinn=warn', NO_COLOR: '1' } });
   return until(`${name} to bind`, () => {
     assert.ok(!service.done, `${name} exited before listening`);
@@ -238,7 +253,9 @@ async function main() {
     const matches = [...conductors.log.matchAll(/Conductor launched #!([01]) \{"admin_port":(\d+)/g)];
     if (matches.length === 2) return matches.sort((a, b) => a[1].localeCompare(b[1])).map(m => Number(m[2]));
   });
-  const publisher = await startApp('publisher', admins[0]);
+  // Keep one isolated publisher endpoint across broadcasts. The directory may
+  // return an earlier advertisement for the same publisher while gossip settles.
+  const publisher = await startApp('publisher', admins[0], ['--media-port', String(await mediaPort())]);
   const viewer = await startApp('viewer', admins[1]);
   const second = await startApp('second-viewer', admins[1], ['--social-role', 'qa_missing_role']);
   const alice = (await expectStatus(publisher, '/state', 200)).agent;
@@ -250,16 +267,17 @@ async function main() {
     assert.equal((await expectStatus(second, '/state', 200)).state, 'ready');
     assert.ok(Array.isArray(await expectStatus(second, '/sessions', 200)));
   });
-  await check('cross-conductor profile and verified follow', async () => {
-    await expectStatus(publisher, '/social/profile', 200, {
+  await check('publisher local profile write', () =>
+    expectStatus(publisher, '/social/profile', 200, {
       method: 'POST', body: { display_name: 'Alice Live QA', bio: 'Synthetic two-conductor QA', avatar_url: null },
-    });
+    }));
+  async function verifySocial() {
     await until('profile discovery', async () =>
       (await api(viewer, `/social/profiles/${alice}`)).json?.display_name === 'Alice Live QA', 75_000);
     await expectStatus(viewer, `/social/follow/${alice}`, 204, { method: 'POST' });
     await until('verified follower', async () =>
       (await api(publisher, `/social/follows/${alice}`)).json?.followers?.includes(bob), 75_000);
-  });
+  }
 
   async function share(access, title, allowed_agents = []) {
     const grant = await expectStatus(publisher, '/share', 200, {
@@ -291,8 +309,9 @@ async function main() {
   await check('cross-conductor session discovery', () => discover(viewer, publicId));
   await check('public admission and independent simultaneous subscribers', async () => {
     const firstGrant = await watch(viewer, publicId);
-    const secondGrant = await watch(second, publicId);
+    let secondGrant;
     try {
+      secondGrant = await watch(second, publicId);
       const firstVideo = openVideo(viewer, firstGrant.token);
       const secondVideo = openVideo(second, secondGrant.token);
       await until('both subscribers receive AV1 keyframes and media', () =>
@@ -310,7 +329,7 @@ async function main() {
       });
     } finally {
       await stop(viewer, firstGrant);
-      await stop(second, secondGrant);
+      if (secondGrant) await stop(second, secondGrant);
     }
   });
 
@@ -340,7 +359,7 @@ async function main() {
     const exceptions = [];
     let phase = 'browse';
     page.on('console', message => {
-      if (message.type() === 'error') consoles.push({ phase, type: 'console', text: sanitize(message.text()) });
+      if (message.type() === 'error') consoles.push({ phase, type: 'console', text: sanitize(message.text()), url: sanitize(message.location().url) });
     });
     page.on('pageerror', error => {
       exceptions.push(error);
@@ -378,7 +397,7 @@ async function main() {
     };
     const paints = () => page.evaluate(() => window.qaVideoPaints);
     const decode = () => until('decoded AV1 frames painted to the canvas', async () => (await paints()) >= 3, 20_000);
-    let playback = await check('browser real Browse and AV1 canvas playback', async () => {
+    const playback = await check('browser real Browse and AV1 canvas playback', async () => {
       await page.goto(ui + '/?backend=real');
       const support = await page.evaluate(async () => ({
         video: typeof VideoDecoder === 'function',
@@ -393,18 +412,6 @@ async function main() {
       await decode();
     });
     if (playback) {
-      phase = 'refresh';
-      playback = await check('active browser refresh preserves real mode and permits fresh decoding', async () => {
-        await page.reload();
-        assert.equal(new URL(page.url()).searchParams.get('backend'), 'real');
-        await browse();
-        await until('abandoned watch to return to Ready', async () =>
-          (await api(viewer, '/state')).json?.state === 'ready', 60_000);
-        await clickWatch();
-        await decode();
-      });
-    }
-    if (playback) {
       phase = 'interruption';
       await check('browser WebSocket interruption and automatic playback recovery', async () => {
         const previous = await paints();
@@ -417,6 +424,19 @@ async function main() {
         await until('replacement video socket', async () =>
           (await page.evaluate(() => window.qaVideoSockets)) > opened, 12_000);
         await until('new decoded frames after interruption', async () => (await paints()) > previous + 2, 15_000);
+      });
+      phase = 'refresh';
+      await check('active browser refresh preserves real mode and permits fresh decoding', async () => {
+        await page.reload();
+        assert.equal(new URL(page.url()).searchParams.get('backend'), 'real');
+        // A channel deep link can reopen the Watch view. Re-enter Browse via
+        // the app navigation and acquire a fresh in-memory watch grant.
+        await page.getByRole('button', { name: /^(home|(back to )?browse( live (sessions|broadcasts))?)$/i }).last().click({ timeout: 20_000 });
+        await browse();
+        await until('abandoned watch to return to Ready', async () =>
+          (await api(viewer, '/state')).json?.state === 'ready', 60_000);
+        await clickWatch();
+        await decode();
       });
     }
     await check('browser console and uncaught errors', () => {
@@ -468,6 +488,7 @@ async function main() {
       await stopShare(id);
     }
   });
+  await check('cross-conductor profile and verified follow', verifySocial);
 }
 
 console.log(`Live QA evidence: ${artifacts}`);
