@@ -1,54 +1,37 @@
-# Browser Audio Integration Plan (Opus over Authenticated WebSocket)
+# Browser audio implementation plan
 
-## 1. Current State Audit
+Implement on a dedicated future branch. The current React and static browser interfaces carry AV1 video. Native Opus is already implemented in `audio`, `codec-opus`, `audio-transport`, `av-subscribe`, and `av-reconnect`. Browser microphone metering is local to the browser.
 
-- **Native Rust Audio Plane (Complete & Tested):**
-  - `crates/audio`: Codec-independent `AudioFrame` / `AudioFrameSource` with authoritative sample clock (`start_sample`, `timestamp_us = floor(start_sample * 1e6 / sample_rate)`).
-  - `crates/codec-opus`: Pure-Rust Opus encoder/decoder + bounded PLC (`unsafe-libopus`).
-  - `crates/audio-transport`: Publishes on MoQ track `AUDIO_TRACK = "audio"`, 1 packet per MoQ group, `random_access = true`, 21-byte payload header (`version:u8 = 1`, `start_sample:u64 BE`, `timestamp_us:u64 BE`, `samples_per_channel:u32 BE`) + raw Opus bytes.
-  - `crates/av-subscribe` & `crates/av-reconnect`: Independent video + audio subscriptions; `crates/media-timeline` computes signed A/V skew from media clocks without wall-clock arrival time.
-- **Browser WebSocket Bridge (`crates/app-web/src/video_ws.rs` + `wire.rs`):**
-  - Currently carries **AV1 video only** (`OP_MEDIA = 0x01`, `OP_EPOCH_STARTED = 0x02`) over `/api/watch/video`, authenticated via `Sec-WebSocket-Protocol: moq-watch.v1, moq-watch-token.<token>`.
-  - `crates/screenshare` / `crates/app` currently start video-only browser watches (`start_watch_encoded`); no encoded audio queue is exposed to `app-web` yet.
-  - Browser mic metering in `frontend/src/engine/webcodecs.ts` is strictly browser-local `AnalyserNode` input metering and does NOT transmit or play Opus audio.
+## Preserve the native protocol
 
-## 2. Preserving Existing Wire Contracts
+`audio-transport` publishes `AUDIO_TRACK = "audio"` in the session namespace, with one independently deliverable Opus packet per MoQ group. The `MediaObject` sequence is the group ID, `random_access` is true and the outer timestamp is in milliseconds. The payload is the original 21-byte big-endian header (version 1, `start_sample:u64`, `timestamp_us:u64`, `samples_per_channel:u32`) followed by the raw Opus packet. Sample rate and channels come from out-of-band `OpusConfig`. The native receiver validates the sample-derived microsecond timestamp and uses bounded PLC in its native decoder.
 
-1. **Zero changes to MoQ/QUIC media wire format:** `crates/audio-transport`'s 21-byte header + Opus payload on track `"audio"` remains untouched.
-2. **Additive browser WebSocket framing (Option A — separate authenticated audio socket, preferred):**
-   - Keep `/api/watch/video` (`0x01`, `0x02`) 100% unchanged so existing `crates/app-web/src/static/video.js` and all 98 static JS tests remain unaffected.
-   - Add an authenticated sibling endpoint `GET /api/watch/audio` reusing the exact same `guard.rs` Host/Origin check and `ownership.rs` watch-token subprotocol (`Sec-WebSocket-Protocol: moq-watch.v1, moq-watch-token.<token>`).
-   - Binary frame opcodes on `/api/watch/audio`:
-     - `0x02` `EpochStarted`: `[0x02, epoch:u32 BE]` — signals reconnect/decoder reset.
-     - `0x03` `AudioConfig`: `[0x03, sample_rate:u32 BE, channels:u8, frame_samples:u16 BE]` — sent once per epoch before audio frames so WebCodecs `AudioDecoder` configures cleanly.
-     - `0x04` `AudioMedia`: `[0x04, epoch:u32 BE, start_sample:u64 BE, timestamp_us:u64 BE, samples_per_channel:u32 BE, opus_payload...]` — carries the exact `audio-transport` sample clock without ms truncation!
+Forward the existing payload bytes unchanged after browser-side framing. Preserve the track name, grouping, media object flags, outer timestamp and native decoder. Obtain configuration and clock alignment from the session's actual publisher configuration through additive, authenticated browser-session metadata. Define that handoff before implementing the bridge. Never assume a packet encodes its own sample rate, channel count or video clock origin. Native peers that lack browser metadata remain native-compatible. Surface those sessions as video-only in the browser.
 
-## 3. Rust Application & `app-web` Integration Steps
+## Authentication and lifecycle
 
-1. **`crates/app`:** Add optional `EncodedAudioQueue` (bounded drop-oldest, e.g. 64 packets ≈ 1.28 s at 20 ms/packet, ~256 KiB cap) alongside `EncodedVideoQueue` when a session advertises an audio track (`App::encoded_audio_queue()`).
-2. **`crates/app-web/src/audio_ws.rs`:**
-   - Mirror `video_ws.rs`: verify `watch_token` BEFORE WebSocket upgrade, register a single active audio socket generation per watch (superseding stale tabs), drain `EncodedAudioQueue` every 10 ms with `SEND_STALL_LIMIT = 10s`.
-   - Close with `4004` if the watched session has no audio track (explicitly surfaced as "Video-only session" in the UI, never an error).
-3. **No Holochain calls on audio path:** Audio subscription uses the same already-verified pinned QUIC/MoQ session (`crates/holochain-e2e/tests/boundaries.rs` invariant preserved).
+- Add a separate `/api/watch/audio` WebSocket. Apply the same Host/Origin guard as video and admit only the active watch's `moq-watch.v1` and `moq-watch-token.<token>` offer. Negotiate only `moq-watch.v1`. Check grant, session and current generation before attaching and again when dispatching. Credentials stay in memory and are excluded from URLs, storage, logs and diagnostics.
+- Let video and audio have independent single-consumer socket generations under one watch grant. Supersede an old audio socket only after a new audio owner passes admission. Its teardown can release only its own generation. Audio contact alone must not extend an abandoned watch after its owning page or video leaves.
+- Start audio from the already admitted and transport-pinned watch after the viewer unmutes. Use the native A/V subscription lifecycle for transport reconnects. Each viewer has independent decoder, queue, subscriptions, timing and cancellation. A mute, corrupt audio packet or slow audio consumer affects only that viewer's audio.
+- Bind audio and video to a common watch transport generation. On start or reattach, send a browser audio epoch marker and configuration before media. Include transport generation, audio sample rate, channel count, supported packet duration and an explicit alignment pair of audio sample position and video PTS for one publisher instant. Keep the current video WebSocket framing. Tag each audio frame with generation and carry the unchanged native payload. Distinguish no audio track, missing metadata, invalid credentials and temporary unavailability in the client state.
+- Cancel the subscriber, timers and writer on mute or audio socket replacement. Stop all audio work on watch stop, abandonment, publisher end and shutdown. On the browser side close the socket and decoder, close every `AudioData`, cancel pending callbacks, flush and disconnect the worklet, release message ports and close the audio context when its owning watch ends.
 
-## 4. Browser Playback & Buffering Architecture
+## Playback, buffering and clock
 
-1. **Decode path:**
-   - Primary: WebCodecs `AudioDecoder` configured with `{ codec: 'opus', sampleRate, numberOfChannels }` fed `EncodedAudioChunk({ type: 'key', timestamp: timestamp_us, data: opus_payload })`.
-   - Capability detection: `AudioDecoder.isConfigSupported({ codec: 'opus', ... })`; if unsupported (or `AudioContext` autoplay-blocked), surface explicit "Audio unavailable / Click to unmute" UI state — never silent failure.
-2. **Jitter buffer & `AudioWorklet` playback:**
-   - Dedicated `AudioWorkletProcessor` backed by a bounded ring buffer (target prebuffer 40–60 ms, max 160 ms, drop-oldest on overflow, silence-fill + short crossfade on underrun).
-   - Reset ring buffer cleanly on `OP_EPOCH_STARTED` (`0x02`) and on `stop()` / tab unmount.
-3. **A/V Synchronization (`MediaTimeline` alignment):**
-   - Audio sample clock (`start_sample / sample_rate`, adjusted by `AudioContext.outputLatency` + ring-buffer fill) is the master playback clock.
-   - Video renderer compares decoded `VideoFrame.timestamp` (`timestamp_ms * 1000`) against the established audio timeline offset:
-     - Within `±30 ms`: present normally.
-     - Video early (`> +30 ms`): hold in `LatestFrameSlot` until audio clock catches up (up to 150 ms cap).
-     - Video late (`< -45 ms`): present latest frame immediately (drop superseded frames).
-   - Never derive sync from WebSocket packet arrival time or `Date.now()`.
+Probe `AudioDecoder.isConfigSupported({ codec: 'opus', sampleRate, numberOfChannels })` in a secure context. For the raw Opus packets, omit `description` and use `EncodedAudioChunk` type `key`. Probe `AudioWorklet` too. Show a video-only explanation when a capability or codec is unavailable. Use an enabled Unmute button and call `AudioContext.resume()` in that user's gesture. Show a retryable muted state while the context is suspended and keep video running. [W3C Opus registration](https://www.w3.org/TR/webcodecs-opus-codec-registration/) · [WebCodecs specification](https://www.w3.org/TR/webcodecs/) · [Web Audio specification](https://www.w3.org/TR/webaudio/)
 
-## 5. Verification Plan
+- Start with 40–60 ms PCM prebuffer and 160 ms maximum PCM. Cap the encoded server queue at 160 ms, 16 packets and 64 KiB, whichever is reached first. Drop oldest pending packets and enforce an age bound before each send. Use a 250 ms socket write deadline as a starting point. Fence a stuck generation and close its socket so it cannot keep draining stale audio.
+- Bound browser decoder submissions and in-flight worklet messages by duration and bytes. Use worklet credits or a single bounded shared ring where the deployment permits it. A bounded ring alone leaves the message port and WebCodecs submit queue unbounded. Timestamp every block. Use silence for short packet gaps and underflows, discard overlapping or stale blocks, and rebuffer near live after a large gap or prolonged underrun. Test the actual end-to-end age as well as individual queue limits.
+- Compute source media time from `start_sample`, using integer arithmetic for `floor(start_sample * 1e6 / sample_rate)`. Validate the duplicate timestamp and packet duration. Convert video PTS to microseconds and map both onto the same source timeline with the explicit publisher alignment pair, as in `MediaTimeline::aligned`. Packet arrival and wall-clock time may measure jitter and latency. Playback alignment uses the publisher timestamps and audio output clock.
+- Resample decoded PCM to the actual output context rate when needed. Anchor source sample position to the context-frame index at the worklet's actual presentation boundary. Estimate output presentation time using `AudioContext.getOutputTimestamp()` where supported. Avoid double-counting output latency or buffer fill when the mapping already includes them. Bound the fallback estimate and mark measurement unavailable if there is no usable output timing. [Web Audio output timestamp algorithm](https://www.w3.org/TR/webaudio/#dom-audiocontext-getoutputtimestamp)
+- Use audio as playback master while its clock is valid. Begin with a ±30 ms alignment target. Hold early video in one frame slot for at most 150 ms, and drop video over 45 ms late in favour of current frames. Apply small bounded resampling corrections for sustained device-clock drift. Start with a ±0.25% correction limit and rebuffer if error grows beyond the correction range. Re-anchor both timelines on discontinuities. Return to bounded video-only presentation while audio is suspended or unavailable.
+- On reconnect, decoder error, socket replacement or configuration change, invalidate callbacks from the old generation, close the decoder, clear compressed and PCM queues, and wait for a complete new configuration. Recreate the decoder and rebuffer from fresh packets. Use bounded retry and leave video usable if audio cannot return.
 
-- Rust unit tests for `audio_ws` framing, token auth (401/403), bounded queue drop-oldest, and epoch reset.
-- Browser JS unit tests for binary `0x02`/`0x03`/`0x04` parsing, ring-buffer overflow/underrun, autoplay unlock, and A/V skew decision logic.
-- Two-conductor E2E test with synthetic AV1 + synthetic Opus confirming decoded audio samples + bounded A/V skew in Chrome and Firefox.
+## Implementation checklist and tests
+
+- [ ] Add a typed browser clock/config handoff plus encoded audio subscription. Run native wire golden-byte tests and a cross-version publisher/subscriber round trip with the bridge enabled and disabled.
+- [ ] Add authenticated audio framing, parser and queue. Test guard rejection before upgrade, missing/wrong/stale tokens, cross-watch and cross-viewer attempts, repeated stops, socket replacement races and no-track sessions.
+- [ ] Add bounded decoder and worklet with backpressure. Test malformed packets, bad timestamps, decoder callbacks after close, queue overflow, undersized or underfilled blocks, prolonged backpressure, memory and frame-age bounds.
+- [ ] Add a deterministic simulated-clock test for different source/output rates, output latency, jitter, drift and reconnects. Assert bounded skew, counted drops and eventual re-alignment after each recoverable discontinuity.
+- [ ] Run live two-conductor AV1 + Opus with a synthetic audio signal and known corresponding video markers. Assert audible PCM reaches the worklet, verify skew against the markers, block autoplay and recover through user gesture, exercise unsupported codecs, and repeat with two viewers while one stalls or disconnects. Record exact Chromium and Firefox builds and test a physical device separately.
+- [ ] Run native A/V, reconnect and wire regression suites, the static browser tests and loopback proxy guard tests before opening the future audio PR.
