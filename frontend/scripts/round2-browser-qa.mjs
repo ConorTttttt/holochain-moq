@@ -8,7 +8,7 @@ const UI_REPO = path.resolve(import.meta.dirname, '../..');
 const QA_DIR = fs.mkdtempSync('/tmp/moq-ui-round2-');
 const SANDBOX = path.join(QA_DIR, 'conductors');
 const CHROME_BIN = process.env.QA_BROWSER_BIN || '/home/sf/.cache/ms-playwright/chromium-1254/chrome-linux64/chrome';
-const ARTIFACT_DIR = path.join(UI_REPO, 'docs/round2');
+const ARTIFACT_DIR = path.resolve(process.env.QA_ARTIFACT_DIR ?? path.join(UI_REPO, 'docs/round2'));
 fs.mkdirSync(path.join(ARTIFACT_DIR, 'screenshots'), { recursive: true });
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || '/home/sf/.npm/_npx/e41f203b7505f1fb/node_modules/playwright/index.mjs');
 const axePath = process.env.AXE_PATH || '/tmp/moq-ui-qa-tools/node_modules/axe-core/axe.min.js';
@@ -150,7 +150,7 @@ roles:
     return track(
       spawn(
         appBin,
-        ['--admin', `127.0.0.1:${adminPort}`, '--app-id', port === 4780 ? 'holochain_moq' : 'moq_ui_viewer', '--port', String(port), '--media-port', '0', ...extraArgs],
+        ['--admin', `127.0.0.1:${adminPort}`, '--app-id', port === 4780 ? 'holochain_moq' : 'moq_ui_viewer', '--port', String(port), '--media-port', '0', ...(process.env.QA_SYNTHETIC_PROFILE ? ['--synthetic-profile', process.env.QA_SYNTHETIC_PROFILE] : []), ...extraArgs],
         { detached: true, stdio: ['ignore', log, log] }
       )
     );
@@ -199,6 +199,26 @@ roles:
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce' });
     const page = await context.newPage();
     page.setDefaultTimeout(12000);
+    await page.addInitScript(() => {
+      const draw = CanvasRenderingContext2D.prototype.drawImage;
+      const Socket = window.WebSocket;
+      window.qaWatch = { paints: 0, sockets: 0 };
+      CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
+        draw.call(this, source, ...args);
+        if (typeof VideoFrame !== 'undefined' && source instanceof VideoFrame && this.canvas.isConnected) {
+          window.qaWatch.paints++;
+        }
+      };
+      window.WebSocket = class extends Socket {
+        constructor(url, protocols) {
+          super(url, protocols);
+          if (new URL(url).pathname === '/api/watch/video') {
+            window.qaWatch.sockets++;
+            window.qaWatch.interrupt = () => this.close(4000, 'QA interruption');
+          }
+        }
+      };
+    });
     globalThis.qaPage = page;
     page.on('pageerror', e => report.errors.push(e.message));
     let ownerAuth = null;
@@ -220,6 +240,29 @@ roles:
       });
       report.axe.push({ name, ...result });
     };
+    const verifyBackendErrors = async () => {
+      await goto('/', 4282);
+      await page.getByText(/Durable Social DNA unavailable:/).waitFor();
+      assert.ok(!(await page.locator('body').innerText()).includes('SIMULATION ONLY ALICE'));
+      pass('Missing social DNA is shown as unavailable without simulated relationships');
+      // Stop only the viewer app-web process created above, then verify disconnection UI.
+      const viewer = children.find(c => c.spawnargs?.includes('4781'));
+      process.kill(-viewer.pid, 'SIGTERM');
+      await goto('/');
+      await page.getByTestId('real-backend-unavailable').waitFor({ timeout: 15000 });
+      await capture('real-backend-disconnected');
+      assert.ok(!(await page.locator('body').innerText()).includes('REAL VIEWER BOB'));
+      pass('Backend disconnection clears real identity and shows actionable error state');
+    };
+    if (process.env.QA_BACKEND_ERRORS_ONLY === '1') {
+      await api(viewBase, '/api/social/profile', post({
+        display_name: 'REAL VIEWER BOB', bio: 'Disposable disconnection fixture', avatar_url: null,
+      }));
+      await goto('/');
+      await page.getByRole('button', { name: 'Open REAL VIEWER BOB channel profile', exact: true }).waitFor();
+      await verifyBackendErrors();
+      return;
+    }
     if (process.env.QA_AUDIT_ONLY === '1') {
       await api(viewBase, '/api/social/profile', post({ display_name: 'REAL VIEWER BOB', bio: 'Disposable profile for the accessibility audit', avatar_url: null }));
       await api(viewBase, '/api/social/categories/rust-dev', { method: 'POST' });
@@ -289,6 +332,21 @@ roles:
     const pixels = await page.locator('canvas').evaluate(c => ({ width: c.width, height: c.height, nonzero: c.getContext('2d').getImageData(0, 0, c.width, c.height).data.some(v => v !== 0) }));
     assert.ok(pixels.width > 0 && pixels.height > 0 && pixels.nonzero);
     pass('Real WebSocket AV1 WebCodecs canvas playback with nonzero pixels');
+    if (process.env.QA_VERIFY_RECOVERY === '1' || process.env.QA_RECOVERY_ONLY === '1') {
+      const beforeWatch = (await api(viewBase, '/api/state')).watch?.watch_id;
+      assert.ok(beforeWatch);
+      const beforeVideo = await page.evaluate(() => {
+        const { paints, sockets, interrupt } = window.qaWatch;
+        interrupt();
+        return { paints, sockets };
+      });
+      await eventually(() => page.evaluate(({ paints, sockets }) =>
+        window.qaWatch.sockets > sockets && window.qaWatch.paints > paints + 2, beforeVideo),
+      'Replacement socket must paint new decoded frames', 20000);
+      assert.equal((await api(viewBase, '/api/state')).watch?.watch_id, beforeWatch);
+      pass('Forced video socket close recovers with fresh frames on the same watch');
+      if (process.env.QA_RECOVERY_ONLY === '1') return;
+    }
     assert.ok(await page.getByRole('button', { name: 'Audio playback is not yet wired into the browser interface', exact: true }).isDisabled());
     assert.ok((await page.locator('body').innerText()).includes('Realtime live chat and viewer presence are deferred'));
     pass('Audio control disabled; realtime chat and presence explicitly unavailable');
@@ -398,18 +456,8 @@ roles:
       await api(pubBase, '/api/share/stop', { method: 'POST' });
     }
     pass('Invite-only backend admission rejects unlisted agent and accepts allowed real agent');
-    await goto('/', 4282);
-    await page.getByText(/Durable Social DNA unavailable:/).waitFor();
-    assert.ok(!(await page.locator('body').innerText()).includes('SIMULATION ONLY ALICE'));
-    pass('Missing social DNA is shown as unavailable without simulated relationships');
-    // Stop only the viewer app-web process created above, then verify disconnection UI.
-    const viewer = children.find(c => c.spawnargs?.includes('4781'));
-    process.kill(-viewer.pid, 'SIGTERM');
-    await goto('/');
-    await page.getByTestId('real-backend-unavailable').waitFor({ timeout: 15000 });
-    await capture('real-backend-disconnected');
-    assert.ok(!(await page.locator('body').innerText()).includes('REAL VIEWER BOB'));
-    pass('Backend disconnection clears real identity and shows actionable error state');
+    await verifyBackendErrors();
+
   } catch (error) {
     if (globalThis.qaPage) {
       await globalThis.qaPage.screenshot({ path: path.join(ARTIFACT_DIR, 'failure.png'), fullPage: true }).catch(() => {});

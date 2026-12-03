@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || '/home/sf/.npm/_npx/e41f203b7505f1fb/node_modules/playwright/index.mjs');
 const root = path.resolve(import.meta.dirname, '../..');
+const artifactDir = path.resolve(process.env.QA_ARTIFACT_DIR ?? path.join(root, 'docs/round2'));
+fs.mkdirSync(path.join(artifactDir, 'screenshots'), { recursive: true });
 const temp = fs.mkdtempSync('/tmp/moq-ui-zoom-');
 const extension = path.join(temp, 'extension');
 fs.mkdirSync(extension);
@@ -38,8 +40,8 @@ try {
   assert.equal(zoom, 2);
   assert.ok(after.width < before.width && after.ratio > before.ratio);
   assert.equal(after.overflow, false);
-  await page.screenshot({ path: path.join(root, 'docs/round2/screenshots/settings-browser-zoom-200.png'), fullPage: true });
-  fs.writeFileSync(path.join(root, 'docs/round2/zoom-results.json'), JSON.stringify({ zoom, before, after }, null, 2));
+  await page.screenshot({ path: path.join(artifactDir, 'screenshots/settings-browser-zoom-200.png'), fullPage: true });
+  fs.writeFileSync(path.join(artifactDir, 'zoom-results.json'), JSON.stringify({ zoom, before, after }, null, 2));
   console.log('PASS: native Chromium tab zoom at 200%, responsive reflow without overflow', { before, after });
 } finally {
   await context?.close();

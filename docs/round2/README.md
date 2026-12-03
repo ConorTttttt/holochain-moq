@@ -1,5 +1,7 @@
 # Round 2 reconciliation and browser evidence
 
+The [browser recovery follow-up](recovery/README.md) records verification after integrating authenticated socket recovery. The results below reflect the original Round 2 checkpoint.
+
 The UI branch merged integration commit `8f70135f2534af34295e01cd7ab604fb2bbe4188` in `cb85eb42f6d3964f494bd084c590248527938886`. Git reported one conflict, in `frontend/package.json`. The merged test command includes the engine, API, presentation and proxy suites. `App.tsx` and `RealBackendPanel.tsx` merged automatically and were reviewed for the retained history query string and `moq-watch.v1` / `moq-watch-token` subprotocol. The proxy guard, HTTP and WebSocket regression tests, and token redaction came from the parent.
 
 A second merge, `a10d5a2158cfcac2da9d1d4f75f2a130adda274a`, brought in parent `506c642509cd46363735c0ce2438ee2a377d0c3c`. That revision includes the parent's disposable runner and its optional media port. The UI changes are in `121ae771ad2900fefce38483f632b4f4836ba5cb` `8068c11bcc8811dc5b51ced28a9860f74d19e401` and `6aa191884bcdd26269e28f6e5c4cb57a18b42e91`.
