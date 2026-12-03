@@ -413,7 +413,7 @@ const SENSITIVE_KEY_PATTERN =
   /(secret|private|privkey|password|passwd|credential|token|authorization|cookie|cap_?sec|apikey|api_key|watch_?token|auth)/i;
 const SENSITIVE_VALUE_PATTERNS: RegExp[] = [
   /cap_sec_[a-zA-Z0-9_-]+/g,
-  /holochain-moq-watch\.[a-zA-Z0-9._~+/-]+/gi,
+  /(?:holochain-moq-watch|moq-watch-token)\.[a-zA-Z0-9._~+/-]+/gi,
   /([?&](?:token|watch_token|secret|auth|key|access_token)=)[^&#\s"']+/gi,
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
   /-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----/g,

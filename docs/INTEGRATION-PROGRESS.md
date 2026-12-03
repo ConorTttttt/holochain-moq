@@ -14,6 +14,9 @@
   - `42cfab1` — Round 2 Task 1: committed `Cargo.lock` dependency update and opened draft PR #2
   - `9dd0e0b` — Round 2 Task 3: existing `moq_directory` installation upgrade compatibility test & migration procedure
   - `ac71f80` — Round 2 Tasks 4–6: selective AI Studio v3 UI integration + independent review fixes (strict runtime validation, honest provenance, safe-field allowlist export, mic async race guard, Vite dev proxy Origin alignment)
+  - `ff6b3e6` — Round 2 progress report
+  - `cfa25e5` — Round 3 Task 2 (P0 Security): enforced strict loopback `Host` + same-origin `Origin == Host` validation in `frontend/devProxyGuard.ts` + `frontend/vite.config.ts` BEFORE proxy forwarding (HTTP & WebSocket), with live Vite proxy regression tests (`frontend/devProxyGuard.test.ts`) and `docs/DEV-PROXY-SECURITY.md`
+  - *(next commit)* — Round 3 Tasks 3–6: fixed WebSocket subprotocol in `RealBackendPanel.tsx` (`moq-watch.v1`, `moq-watch-token.<token>`), fixed `?backend=real` preservation across browser refresh in `App.tsx`, completed live two-conductor + Chromium AV1 playback QA, and added `docs/BROWSER-AUDIO-PLAN.md`, `docs/SLOW-SUBSCRIBER-ANALYSIS.md`, and `docs/PHASE7-REALTIME-SOCIAL-SPEC.md`
 
 ### Development Toolchain Versions
 
@@ -64,7 +67,8 @@ Verified on a real disposable conductor in `social_dna::existing_directory_insta
 
 | Suite | Command | Result |
 |---|---|---|
-| Frontend TypeScript + unit/integration tests + build | `cd frontend && npm run typecheck && npm test && npm run build` | **0 TS errors, 44/44 passed, Vite build succeeded (326ms)** |
+| Frontend TypeScript + unit/integration/proxy-security tests + build | `cd frontend && npm run typecheck && npm test && npm run build` | **0 TS errors, 47/47 passed (incl. live Vite HTTP+WS origin guard tests), Vite build succeeded** |
+| Live 2-conductor + 3 `app-web` + Vite proxy + Headless Chromium QA | `run_live_qa.mjs` (disposable `hc sandbox` conductors + Chromium 1254) | **Passed:** social 503 unavailability, cross-conductor profile discovery, cross-conductor follow & verification, real session discovery, real-backend React UI Browse, **real AV1 WebCodecs live `<canvas>` decode in Chromium** (screenshots captured) |
 | Existing browser static JS tests | `node --test crates/app-web/src/static/*.test.js` | **98/98 passed** |
 | Core Rust crates (`protocol`, `node`, `hdk-bridge`) | `cargo test -p holochain-moq-protocol -p holochain-moq-node -p holochain-moq-hdk-bridge` | **All passed** |
 | `app-web` social API routes | `cargo test -p holochain-moq-app-web routes::social::tests` | **2/2 passed** |

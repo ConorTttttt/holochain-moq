@@ -229,7 +229,8 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
 
     resetDecoder();
     const ws = new WebSocket(client.videoWebSocketUrl(), [
-      `holochain-moq-watch.${watchTokenRef.current}`,
+      'moq-watch.v1',
+      `moq-watch-token.${watchTokenRef.current}`,
     ]);
     ws.binaryType = 'arraybuffer';
     setVideoStatus('Connecting video socket...');
