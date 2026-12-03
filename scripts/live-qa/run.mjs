@@ -470,7 +470,7 @@ async function main() {
       const result = await stop(viewer, grant);
       assert.equal(result.last_error_kind, 'unauthorized');
     } finally {
-      await stopShare(id);
+      await check('remove denied invite-only broadcast', () => stopShare(id));
     }
   });
   await check('invite-only admits explicitly authorised remote agent', async () => {
@@ -485,7 +485,7 @@ async function main() {
         await stop(viewer, grant);
       }
     } finally {
-      await stopShare(id);
+      await check('remove admitted invite-only broadcast', () => stopShare(id));
     }
   });
   await check('cross-conductor profile and verified follow', verifySocial);
