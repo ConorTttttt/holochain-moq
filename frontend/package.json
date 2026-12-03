@@ -10,7 +10,7 @@
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/engine/*.test.ts src/api/*.test.ts"
+    "test": "tsx --test src/engine/*.test.ts src/api/*.test.ts src/components/*.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
