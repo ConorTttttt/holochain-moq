@@ -1,15 +1,19 @@
-# Holochain MoQ — AI Studio Integration Progress Report
+# Holochain MoQ — AI Studio Integration Progress Report (Rounds 1 & 2)
 
 ## 1. Repository & Toolchain Baseline
 
-- **Repository:** `https://github.com/ConorTttttt/holochain-moq` (`origin`: `https://github.com/tannerconor55/holochain-moq.git`)
+- **Repository:** `https://github.com/ConorTttttt/holochain-moq`
+- **Draft PR:** https://github.com/ConorTttttt/holochain-moq/pull/2
 - **Integration Branch:** `feat/ai-studio-integration`
 - **Worktree:** `/mnt/holochain/moq-ai-studio-integration`
 - **Starting / `origin/main` Commit:** `fba4ccf0e11b9840d1f0fa6636d5450fe56fb1e5`
 - **Milestone Commits:**
   - `a3286e5` — Phase 3: isolated React frontend import (`frontend/`) with typed real-backend adapter & explicit Simulation/Real Backend mode switcher
   - `e2f8c1a` — Phase 4: standalone `moq_social` DNA (`dnas/moq_social/`), locked `Cargo.lock`, build script, `docs/SOCIAL-DNA.md`, and real-conductor Sweettest + adversarial validation suite
-  - *(next commit)* — Phases 5 & 6: dual-role HDK bridge (`HolochainSocialDirectory`), `app-web` `/api/social/*` routes, combined hApp manifest (`happ-combined.yaml`), real-backend frontend social + streaming UI, and dual-role real-conductor Sweettest
+  - `5b09198` — Phases 5 & 6: dual-role HDK bridge (`HolochainSocialDirectory`), `app-web` `/api/social/*` routes, combined hApp manifest (`happ-combined.yaml`), real-backend frontend social + streaming UI, and dual-role real-conductor Sweettest
+  - `42cfab1` — Round 2 Task 1: committed `Cargo.lock` dependency update and opened draft PR #2
+  - `9dd0e0b` — Round 2 Task 3: existing `moq_directory` installation upgrade compatibility test & migration procedure
+  - `ac71f80` — Round 2 Tasks 4–6: selective AI Studio v3 UI integration + independent review fixes (strict runtime validation, honest provenance, safe-field allowlist export, mic async race guard, Vite dev proxy Origin alignment)
 
 ### Development Toolchain Versions
 
@@ -32,55 +36,67 @@
 | `dna/workdir/moq_directory.happ` (baseline) | *(bundles `moq_directory.dna`)* | `b0def8ef1f143d437d482fce97b14bd57148565a46bd9b900fb6bb229ba99197` | **Preserved unchanged** |
 | `dnas/moq_social/workdir/moq_social.dna` (new) | `uhC0kvGzdqQD0-sn5KkbXuUa38ZQ7FxnHEgvLzts9xM98AlW9V4YQ` | `7231164e2d7ba64e2284ae6a91b9fc7601bb6fcfd25c5efa409ade216cad728d` | **Built & verified** |
 
-> **Toolchain note:** Running `dna_sweettest` invokes `common::dna_bundle()`, which rebuilds `dna/` using `rustc 1.99.0` (producing a different WASM hash `uhC0kOoNXTK82qFZ0skS58em-FKqx9YMizOZeNYutijwtknMVgXmS` compared to the committed `rustc 1.98.1` artifact). The committed baseline `dna/workdir/moq_directory.dna` was restored untouched and is verified by equality in `social_dna.rs`.
+## 3. Round 2 Integration Audit (Task 2)
 
-## 3. Phase 2 — Google AI Studio Workbench Audit
+- **Production `moq_social` bundle hygiene:** Verified by `directory_dna_hash_is_preserved_and_production_social_bundle_is_clean` (`moq_social_integrity` + `moq_social_coordinator` only; `adversarial_coordinator` excluded). Zero occurrences of `recv_remote_signal`, `send_remote_signal`, `create_cap_grant`, or `Unrestricted` in `dnas/moq_social/coordinator/`.
+- **Social API route security (`crates/app-web/src/routes/social.rs`):** Protected by `guard.rs` (`Host` loopback check + `Origin == Host` check across `GET`, `POST`, `DELETE`, WS). Write routes never trust caller-supplied agent identities; all writes execute as the conductor's authenticated local agent. Returns HTTP `503` when `moq_social` is not connected.
+- **Per-cell signing credentials (`crates/hdk-bridge/src/social.rs`):** `HolochainPeerDirectory` and `HolochainSocialDirectory` each call `authorize_signing_credentials` explicitly for their own `CellId`.
+- **Real-backend frontend isolation:** `frontend/src/components/RealBackendPanel.tsx` and `frontend/src/api/*` have zero imports from `frontend/src/engine/` (simulation). Watch ownership tokens (`watch_token`) are kept in memory only, sent as `Authorization: Bearer` on `GET /api/state` and `POST /api/watch/{watch_id}/stop` and as WebSocket subprotocol `holochain-moq-watch.<token>`, and excluded from diagnostic exports.
+- **Native media vs. React UI distinction:** Native Rust crates support AV1 video + Opus audio over MoQ/QUIC, V4L2 camera, ALSA mic, and Linux screen capture. The browser WebSocket bridge (`/api/watch/video`) currently carries AV1 video frames decoded via browser WebCodecs `VideoDecoder`; browser Opus audio playback and browser-to-Rust publish ingestion are not yet wired (browser mic metering in Simulation Mode is explicitly browser-local `AnalyserNode` input metering, not Opus delivery).
 
-Extracted from `holochain-moq-workbench(2).zip` into an isolated scratch directory and audited before import:
+## 4. Existing Installation Migration Compatibility (Task 3)
 
-| Component / Module | Original Status | Integration Action |
-|---|---|---|
-| `BrowseDirectoryView.tsx` | Simulated (`socialPlane.ts` hardcoded channels/heartbeats) | Preserved for Simulation Mode; Real Backend Mode reads real `/api/sessions` + `/api/social/*` |
-| `WatchChannelView.tsx` | Simulated playback + simulated remote-signal chat & CapSecret | Preserved for Simulation Mode; Real Backend Mode joins via `POST /api/watch`, decodes real AV1 over `/api/watch/video` WS |
-| `BroadcasterStudioView.tsx` | Simulated go-live + local WebCodecs preview + simulated moderation | Preserved for Simulation Mode; Real Backend Mode uses `POST /api/share`, `POST /api/share/stop`, and `/api/social/*` |
-| `ChannelProfileModal.tsx` | Simulated local state mutation | Preserved for Simulation Mode; Real Backend Mode publishes append-only `ChannelProfile` to `/api/social/profile` |
-| `src/engine/socialPlane.ts` | Simulated Holochain 0.7 social + remote-signal chat engine | Retained exclusively for Simulation Mode |
-| `src/engine/controlPlane.ts` | Simulated discovery, CapGrants, TLS pin verifier | Retained exclusively for Simulation Mode |
-| `src/engine/simulation.ts` | Pure TypeScript MoQ pipeline simulator | Retained exclusively for Simulation Mode |
-| `src/engine/webcodecs.ts` | Real browser WebCodecs API (`VideoEncoder`/`VideoDecoder`) | Retained for Simulation Mode; Real Backend Mode decodes `app-web`'s real AV1 WebSocket wire protocol |
-| Unused AI Studio deps/files | `@google/genai`, `express`, `dotenv`, `@types/express`, `autoprefixer`, conflicting `esbuild@^0.25.0`, `.aistudio/`, `metadata.json`, `.env.example` | Excluded from `frontend/` and Git; reduced `node_modules` from 188 to 58 packages with 0 peer conflicts and 0 vulnerabilities |
+Verified on a real disposable conductor in `social_dna::existing_directory_install_adds_social_app_preserving_identity_and_data`:
+1. Installed `moq_directory.dna` alone (`uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`) and published a `PeerEndpoint` to its source chain.
+2. Installed `moq_social.dna` side-by-side as app `moq_social` reusing the exact same `AgentPubKey`.
+3. Verified original `AgentPubKey`, original `moq_directory` `CellId`, and existing endpoint data remained intact.
+4. Published social profile and category to `moq_social`, restarted the conductor (`shutdown()` + `startup()`), and verified both cells, identity, and data persisted.
 
-## 4. Test Execution Summary
+## 5. Slow-Subscriber Baseline Failure Investigation (Task 8)
 
-### Passed
+- **Test:** `crates/realtime/tests/live_fanout.rs::a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_queue_stale`
+- **Observed failure (unchanged baseline `fba4ccf`):**
+  - Parallel run: `seq 43` when `427` generated (staleness `384` vs bound `256 + 100 = 356`).
+  - Single-threaded run: `seq 593` when `951` generated (staleness `358` vs bound `356`, off by 2 frames).
+- **Root-cause finding:** `ObjectQueue` in `crates/realtime/src/subscribe.rs` strictly enforces `SUBSCRIPTION_QUEUE_CAPACITY = 256` and `SUBSCRIPTION_QUEUE_MAX_BYTES = 32 MiB` (non-blocking `push`, drop-oldest), and subscriber isolation held (`fast` subscriber and `src` were unaffected; `slow` stayed monotonic with 0 duplicates). The excess staleness (`2–28` objects over `256 + 100`) comes from in-flight QUIC unidirectional stream and `moq-transport` `SubgroupsReader` buffering at 500 subgroups/sec (`2 ms` interval -> `100` objects is only `200 ms` of loopback QUIC + Tokio scheduling lag). Per Task 8 instructions, test assertions and timeouts were **not** weakened.
+
+## 6. Test Execution Summary (Task 9 Regression)
 
 | Suite | Command | Result |
 |---|---|---|
-| Existing browser JS tests | `node --test crates/app-web/src/static/*.test.js` | **98 passed, 0 failed** |
-| Existing `dna/` WASM check | `cd dna && cargo check --locked --target wasm32-unknown-unknown` | **Passed** |
-| Core Rust crates (`protocol`, `node`, `hdk-bridge`) | `cargo test -p holochain-moq-protocol -p holochain-moq-node -p holochain-moq-hdk-bridge` | **All passed** (23 protocol, 19+31 node, 23 hdk-bridge) |
-| Native `app` & `app-web` baseline | `cargo test -p holochain-moq-app -p holochain-moq-app-web` | **110 passed, 0 failed** in `app-web` |
-| New `app-web` social API routes | `cargo test -p holochain-moq-app-web routes::social::tests` | **2 passed, 0 failed** (503 when disconnected + full roundtrip when connected) |
-| Dual-plane boundary tests | `cargo test -p holochain-moq-e2e --test boundaries` | **26 passed, 0 failed** |
-| Existing `moq_directory` Sweettest | `cargo test -p holochain-moq-e2e --test dna_sweettest -- --test-threads=1` | **11 passed, 0 failed** |
-| New `moq_social` Sweettest (all 5 tests) | `cargo test -p holochain-moq-e2e --test social_dna -- --test-threads=1` | **5 passed, 0 failed** (hash preservation + bundle hygiene, honest path, 22 adversarial rejections, conductor restart persistence, dual-role HDK bridge) |
-| Frontend TypeScript + unit tests + build | `cd frontend && npm run typecheck && npm test && npm run build` | **0 TS errors, 28/28 tests passed, Vite build succeeded** |
+| Frontend TypeScript + unit/integration tests + build | `cd frontend && npm run typecheck && npm test && npm run build` | **0 TS errors, 44/44 passed, Vite build succeeded (326ms)** |
+| Existing browser static JS tests | `node --test crates/app-web/src/static/*.test.js` | **98/98 passed** |
+| Core Rust crates (`protocol`, `node`, `hdk-bridge`) | `cargo test -p holochain-moq-protocol -p holochain-moq-node -p holochain-moq-hdk-bridge` | **All passed** |
+| `app-web` social API routes | `cargo test -p holochain-moq-app-web routes::social::tests` | **2/2 passed** |
+| `app` & `app-web` full native suite (baseline) | `cargo test -p holochain-moq-app -p holochain-moq-app-web` | **110/110 passed** in `app-web` |
+| Dual-plane boundary tests | `cargo test -p holochain-moq-e2e --test boundaries` | **26/26 passed** |
+| `moq_social` Sweettest (all 6 tests) | `cargo test -p holochain-moq-e2e --test social_dna -- --test-threads=1` | **6/6 passed** (baseline hash + bundle hygiene, honest path, 22 adversarial rejections, conductor restart persistence, dual-role HDK bridge, existing-install migration) |
+| `moq_directory` Sweettest (baseline) | `cargo test -p holochain-moq-e2e --test dna_sweettest -- --test-threads=1` | **11/11 passed** |
 
-### Pre-Existing Baseline Failures (Not Regressions)
+### Not Executed (Requires Live Browser / Hardware)
 
-- `crates/realtime/tests/live_fanout.rs`: `a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_queue_stale` failed at baseline (`slow subscriber received seq 593 when 951 had been generated: staleness exceeds the queue bound`, 12/13 passed single-threaded).
+- Automated Chrome screenshots could not be captured because no Chrome instance with remote debugging (`DevToolsActivePort`) was running in this environment.
+- Manual Chrome & Firefox live AV1 playback QA across two conductors / two `app-web` instances.
+- Phase 7 authenticated realtime live chat, viewer presence, timeouts, and live ban enforcement (explicitly excluded from Round 2).
 
-### Not Executed (Deferred / Requires Live Browser + Hardware)
+## 7. Local Launch & Manual QA Procedure
 
-- Interactive Chrome & Firefox live AV1 visual playback QA against two live conductors + two `app-web` instances.
-- Physical camera / microphone hardware capture tests (`#[ignore]` without attached hardware).
-- Phase 7 authenticated realtime live chat, viewer presence, timeouts, and live ban enforcement (explicitly deferred until durable social DNA & frontend integration are validated).
+```bash
+# 1. Build standalone social DNA (uses committed dnas/moq_social/Cargo.lock)
+./scripts/build-social-dna.sh
 
-## 5. Architectural Decisions & Known Limitations
+# 2. Start a disposable Holochain conductor with combined hApp (dnas/moq_social/workdir/happ-combined.yaml)
+#    or existing moq_directory + side-by-side moq_social on admin port 4444.
 
-1. **Three-plane separation preserved:** `moq_directory` (control), `moq_social` (durable social), and `crates/realtime` (MoQ/QUIC media) remain strictly separated; `boundaries.rs` (26/26) confirms zero leakage.
-2. **Holochain 0.7.0 crate series pin:** `dnas/moq_social/Cargo.lock` pins `holochain_integrity_types = 0.7.0`, `holochain_zome_types = 0.7.0`, and `hdk_derive = 0.7.0` to match `holochain 0.7.0` host serialization (`CapGrant.access`), preventing a `0.7.0` vs `0.7.1` deserialization mismatch caught during adversarial Sweettest execution.
-3. **Production bundle isolation:** `moq_social_adversarial_coordinator` is never referenced by `dnas/moq_social/workdir/dna.yaml` or `scripts/build-social-dna.sh`; Sweettest packs it strictly in a temporary directory.
-4. **No silent simulation fallback:** Real Backend Mode in `frontend/` surfaces explicit `service_unavailable` / `unauthorized` / `expired` / `ended` / `transport_failed` errors and never substitutes simulated identities, sessions, or social records.
-5. **Existing production UI retained:** `crates/app-web/src/static/` remains untouched and fully passing (98/98 JS tests) until the React frontend completes live multi-browser QA and receives approval for cutover.
-6. **Scalability & eventual consistency:** `get_followers` verifies each reverse candidate via a network `get_links` call (`O(N)` per read), and DHT moderation state is eventually consistent (see `docs/SOCIAL-DNA.md`).
+# 3. Start Rust app-web (fresh combined install):
+cargo run -p holochain-moq-app-web -- --admin 127.0.0.1:4444 --app-id holochain_moq --port 4480
+#    Or existing moq_directory + side-by-side moq_social:
+cargo run -p holochain-moq-app-web -- --admin 127.0.0.1:4444 --app-id moq_directory --social-app-id moq_social --port 4480
+
+# 4. Start React frontend dev server (proxies /api + WS to 127.0.0.1:4480):
+cd frontend && npm run dev
+
+# 5. Open in Chrome or Firefox:
+#    Real Backend Mode: http://127.0.0.1:3000/?backend=real
+#    Simulation Mode:   http://127.0.0.1:3000/?backend=simulation
+```
