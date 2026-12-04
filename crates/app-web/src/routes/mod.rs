@@ -48,6 +48,21 @@ pub struct AppHandle<D: SessionDirectory + Send + Sync + 'static> {
     pub media_bind: std::net::SocketAddr,
     pub media_advertise: Option<std::net::SocketAddr>,
     pub synthetic_profile: crate::config::SyntheticProfile,
+    pub(crate) screen_setup: Arc<std::sync::Mutex<ScreenSetup>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ScreenSetup {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    shutting_down: bool,
+}
+
+impl ScreenSetup {
+    fn cancel(&mut self) -> bool {
+        self.cancel
+            .take()
+            .is_some_and(|cancel| cancel.send(()).is_ok())
+    }
 }
 
 impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
@@ -61,6 +76,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
             media_bind: self.media_bind,
             media_advertise: self.media_advertise,
             synthetic_profile: self.synthetic_profile,
+            screen_setup: self.screen_setup.clone(),
         }
     }
 }
@@ -77,6 +93,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             media_bind: crate::config::DEFAULT_MEDIA_BIND,
             media_advertise: None,
             synthetic_profile: crate::config::SyntheticProfile::default(),
+            screen_setup: Arc::default(),
         }
     }
 
@@ -238,6 +255,11 @@ pub async fn shutdown_app<D: SessionDirectory + Send + Sync + 'static>(
     handle: &AppHandle<D>,
     limit: std::time::Duration,
 ) -> bool {
+    {
+        let mut setup = handle.screen_setup.lock().unwrap();
+        setup.shutting_down = true;
+        setup.cancel();
+    }
     tokio::time::timeout(limit, async {
         let mut app = handle.app.lock().await;
         if app.request_stop() {

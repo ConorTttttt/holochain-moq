@@ -139,14 +139,7 @@ cd "$HOME/.local/state/moq-physical-qa"
 hc sandbox -f 4444 run --all
 ```
 
-On A, use a graphical Xorg session as the logged-in desktop user. The screen source launches GStreamer's `ximagesrc` with the current `DISPLAY`, scales to 1280×720 at 15 fps, and sends I420 to the Rust encoder. The web flow uses the current X display. On Wayland, Xwayland may show only X11 windows or a blank screen. Log into Xorg for the full desktop test.
-
-```bash
-sudo apt-get install -y gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-x x11-utils tcpdump
-gst-inspect-1.0 ximagesrc
-printf '%s\n' "$XDG_SESSION_TYPE" "$DISPLAY"
-xdpyinfo >/dev/null
-```
+On A, launch app-web as the logged-in desktop user. On Wayland, select a monitor or window in the ScreenCast portal picker. Use the additional Wayland acceptance matrix and start the broadcaster with SVT-AV1. On Xorg, use the GStreamer X11 plugin and verify `gst-inspect-1.0 ximagesrc` and `xdpyinfo` from the same desktop session. [Wayland capture setup and physical QA](WAYLAND-SCREEN-CAPTURE.md)
 
 On A, in a second terminal at the checkout root, start app-web. For the standard phase, stop the active share and restart only app-web with `--synthetic-profile standard`. Screen capture uses the same settings under either synthetic profile.
 
@@ -179,7 +172,7 @@ Mark each item **Pass**, **Fail**, or **Not run** and attach evidence. All physi
 | 4 | Start a public compact synthetic share on A. Use a unique title. | A reports `live`, increasing `objects_published`, and the A LAN address listens on UDP 4443. |
 | 5 | Refresh Browse on B, select the session by title and Watch. | B sees the session ID authored by A and paints advancing video at 320×180. Record discovery time, first frame and frame count over 10 s. |
 | 6 | Stop compact, leave the old watch, restart A's app-web with the standard profile and repeat. | B discovers the new session and paints advancing 1280×720 video. Record the same measurements. |
-| 7 | Stop synthetic and launch source `screen`. On A display a non-sensitive, visibly changing stopwatch and move a test window. | Linux app reports source `screen`, publication continues and the X11 capture process remains running. |
+| 7 | Stop synthetic and launch source `screen`. On A display a non-sensitive, visibly changing stopwatch and move a test window. | Linux app reports source `screen`, publication continues and the capture process remains running. |
 | 8 | Watch from B and compare both displays. | Windows shows the moving window and changing stopwatch at 1280×720. Use a camera showing both displays in the same shot to measure glass-to-glass delay. Record several samples and the median and range. |
 | 9 | Watch the physical stream in Chromium and Firefox separately. Leave each watch before changing browsers. | Each browser decodes moving frames. Record actual browser builds and frame counts. Capture codec or console errors. |
 | 10 | Refresh during an active watch and rejoin. Then briefly interrupt B's LAN connection, restore it, and observe recovery with the tab open. Repeat in both browsers. | At least three new painted frames after refresh/rejoin and automatic playback recovery after the network interruption. Record time to new media and whether the watch ID or epoch changed. Record any manual rejoin separately. |

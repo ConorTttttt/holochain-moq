@@ -52,7 +52,7 @@ pub fn share_config(title: Option<String>, bind: SocketAddr) -> ShareConfig {
 /// `"screen"` / `"synthetic"` -> the matching existing `VideoFrameSource`, exactly as
 /// `crates/app/src/main.rs`'s own `run_share` already constructs them. Any other string
 /// is a client error, not a state to invent.
-pub fn build_video_source(
+pub async fn build_video_source(
     source: &str,
     synthetic_profile: SyntheticProfile,
 ) -> Result<(ShareSource, Box<dyn VideoFrameSource>), ApiError> {
@@ -74,6 +74,7 @@ pub fn build_video_source(
                 fps: FPS,
                 display: None,
             })
+            .await
             .map_err(|e| ApiError::bad_request(format!("opening the screen source: {e:#}")))?;
             Ok((ShareSource::Screen, Box::new(capture)))
         }

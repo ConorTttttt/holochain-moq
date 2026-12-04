@@ -176,26 +176,9 @@ async fn run_share(app: &mut App<HolochainPeerDirectory>) -> Result<Flow> {
     else {
         return Ok(Flow::Quit);
     };
-    let (source, video): (ShareSource, Box<dyn VideoFrameSource>) = match source_choice.as_str() {
-        "2" => (
-            ShareSource::Synthetic,
-            Box::new(
-                SyntheticVideoFrameSource::new(WIDTH as usize, HEIGHT as usize, FPS, u64::MAX)
-                    .paced(),
-            ),
-        ),
-        "1" => (
-            ShareSource::Screen,
-            Box::new(
-                ScreenSource::open(ScreenConfig {
-                    width: WIDTH,
-                    height: HEIGHT,
-                    fps: FPS,
-                    display: None,
-                })
-                .context("opening the screen source")?,
-            ),
-        ),
+    let source = match source_choice.as_str() {
+        "1" => ShareSource::Screen,
+        "2" => ShareSource::Synthetic,
         other => {
             println!("unrecognized source {other:?}; returning to the menu");
             app.return_to_menu().await?;
@@ -230,6 +213,28 @@ async fn run_share(app: &mut App<HolochainPeerDirectory>) -> Result<Flow> {
         AccessConfig::Allowed(allowed)
     } else {
         AccessConfig::Public
+    };
+
+    let video: Box<dyn VideoFrameSource> = match source {
+        ShareSource::Synthetic => Box::new(
+            SyntheticVideoFrameSource::new(WIDTH as usize, HEIGHT as usize, FPS, u64::MAX).paced(),
+        ),
+        ShareSource::Screen => {
+            let capture = ScreenSource::open(ScreenConfig {
+                width: WIDTH,
+                height: HEIGHT,
+                fps: FPS,
+                display: None,
+            });
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => {
+                    app.return_to_menu().await?;
+                    return Ok(Flow::Quit);
+                }
+                result = capture => Box::new(result.context("opening the screen source")?),
+            }
+        }
     };
 
     if let Err(e) = app

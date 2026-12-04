@@ -110,7 +110,40 @@ async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
         ));
     }
 
-    let (source, video) = match build_video_source(&req.source, handle.synthetic_profile) {
+    let capture = build_video_source(&req.source, handle.synthetic_profile);
+    let result = if req.source == "screen" {
+        // Keep the app's share reservation while awaiting OS permission. Stop and
+        // shutdown can cancel the picker without waiting to acquire the app lock.
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let registered = {
+            let mut setup = handle.screen_setup.lock().unwrap();
+            if setup.shutting_down {
+                false
+            } else {
+                setup.cancel = Some(cancel);
+                true
+            }
+        };
+        if registered {
+            let stopped = || ApiError::bad_request("screen capture setup stopped");
+            let result = tokio::select! {
+                biased;
+                _ = &mut cancelled => Err(stopped()),
+                result = capture => result,
+            };
+            if handle.screen_setup.lock().unwrap().cancel.take().is_some() {
+                result
+            } else {
+                Err(stopped())
+            }
+        } else {
+            Err(ApiError::conflict("the app is shutting down"))
+        }
+    } else {
+        capture.await
+    };
+
+    let (source, video) = match result {
         Ok(v) => v,
         Err(e) => {
             ensure_ready(&mut app).await;
@@ -144,7 +177,11 @@ pub async fn post_share_stop<D: SessionDirectory + Send + Sync + 'static>(
 async fn share_stop_inner<D: SessionDirectory + Send + Sync + 'static>(
     handle: AppHandle<D>,
 ) -> Result<Json<AppStateView>, ApiError> {
+    let cancelled_setup = handle.screen_setup.lock().unwrap().cancel();
     let mut app = handle.app.lock().await;
+    if cancelled_setup {
+        return Ok(Json(AppStateView::from_app(&app)));
+    }
     let op = app.share_op();
     let started = std::time::Instant::now();
     if let Some(op) = &op {

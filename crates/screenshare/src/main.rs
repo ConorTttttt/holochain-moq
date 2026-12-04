@@ -141,17 +141,20 @@ async fn main() -> Result<()> {
             // fails HERE, before a session is created or anything is published.
             let (video, fps, kind, what): (Box<dyn VideoFrameSource>, u32, StreamKind, String) =
                 match source {
-                    Source::Screen => (
-                        Box::new(ScreenSource::open(ScreenConfig {
+                    Source::Screen => {
+                        let capture = ScreenSource::open(ScreenConfig {
                             width,
                             height,
                             fps,
                             display,
-                        })?),
-                        fps,
-                        StreamKind::Screen,
-                        "screen".into(),
-                    ),
+                        });
+                        let screen = tokio::select! {
+                            biased;
+                            _ = ctrl_c() => return Ok(()),
+                            result = capture => result?,
+                        };
+                        (Box::new(screen), fps, StreamKind::Screen, "screen".into())
+                    }
                     Source::Synthetic => (
                         Box::new(
                             SyntheticVideoFrameSource::new(
