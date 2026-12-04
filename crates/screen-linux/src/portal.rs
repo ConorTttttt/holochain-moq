@@ -190,15 +190,37 @@ async fn capture(
         // Any change after activation means the original portal instance is gone.
         tokio::select! { _ = closed.next() => {}, _ = owner.next() => {} }
     });
+    let mut authorization = std::pin::pin!(tokio::time::timeout(
+        SETUP_LIMIT,
+        authorize(
+            conn,
+            &screencast,
+            &path,
+            session_token,
+            source_types,
+            pending
+        )
+    ));
     let result = tokio::select! {
         biased;
         _ = &mut *stop => return,
-        _ = &mut revoked => Err(disconnected()),
-        result = tokio::time::timeout(
-            SETUP_LIMIT, authorize(conn, &screencast, &path, session_token, source_types, pending)
-        ) => result.unwrap_or_else(|_| Err(VideoSourceError::PermissionDenied(
-            "timed out waiting for Wayland screen-sharing permission".into(),
-        ))),
+        _ = &mut revoked => {
+            // A portal can close the session while reporting picker cancellation.
+            // Let the pending response supply a denial, and discard any grant.
+            tokio::select! {
+                biased;
+                _ = &mut *stop => return,
+                result = tokio::time::timeout(CLOSE_LIMIT, &mut authorization) => match result {
+                    Ok(Ok(Err(error @ VideoSourceError::PermissionDenied(_)))) => Err(error),
+                    _ => Err(disconnected()),
+                }
+            }
+        }
+        result = &mut authorization => result.unwrap_or_else(|_| Err(
+            VideoSourceError::PermissionDenied(
+                "timed out waiting for Wayland screen-sharing permission".into(),
+            )
+        )),
     };
     let authorised = result.is_ok();
     if ready.send(result).is_ok() && authorised {
@@ -342,6 +364,7 @@ mod tests {
         Grant,
         Revoke,
         Cancel,
+        CancelAndClose,
         Deny,
         Fail,
         Wait,
@@ -466,7 +489,7 @@ mod tests {
                         Start::Grant | Start::Revoke => {
                             results.insert("streams", Value::from(vec![(42_u32, Options::new())]));
                         }
-                        Start::Cancel => code = 1,
+                        Start::Cancel | Start::CancelAndClose => code = 1,
                         Start::Fail => code = 2,
                         Start::Deny => {
                             conn.reply_error(
@@ -488,6 +511,17 @@ mod tests {
             let client = sender.as_str()[1..].replace('.', "_");
             let request =
                 OwnedObjectPath::try_from(format!("{ROOT}/request/{client}/{token}")).unwrap();
+            if method == "Start" && matches!(outcome, Start::CancelAndClose) {
+                conn.emit_signal(
+                    Some(sender.as_str()),
+                    session.as_ref().unwrap(),
+                    SESSION,
+                    "Closed",
+                    &(Results::new(),),
+                )
+                .await
+                .unwrap();
+            }
             if method == "Start" && matches!(outcome, Start::Wait) {
                 conn.reply(&header, &request).await.unwrap();
                 events.send("picker".into()).unwrap();
@@ -512,6 +546,7 @@ mod tests {
         for outcome in [
             Start::Grant,
             Start::Cancel,
+            Start::CancelAndClose,
             Start::Deny,
             Start::Fail,
             Start::Wait,
@@ -554,7 +589,7 @@ mod tests {
                         }
                         drop(portal);
                     }
-                    Start::Cancel | Start::Deny => assert!(matches!(
+                    Start::Cancel | Start::CancelAndClose | Start::Deny => assert!(matches!(
                         portal.remote().await,
                         Err(VideoSourceError::PermissionDenied(_))
                     )),
