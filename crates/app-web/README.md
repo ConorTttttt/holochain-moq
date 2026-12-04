@@ -46,8 +46,11 @@ in a browser.
 |---|---|---|
 | `--admin` | `127.0.0.1:4444` | the conductor's admin websocket (same as `holochain-moq-app`) |
 | `--app-id` | `moq_directory` | the installed app id (same as `holochain-moq-app`) |
-| `--bind` | `127.0.0.1` | address the local HTTP control surface listens on |
+| `--bind` | `127.0.0.1` | loopback address for the HTTP control surface |
 | `--port` | `4480` | port for the local HTTP control surface |
+| `--media-bind` | `127.0.0.1:4443` | UDP socket for the MoQ publisher |
+| `--media-advertise` | bound media address | concrete IP and UDP port recorded in Holochain for viewers |
+| `--media-port` | `4443` | loopback media port shorthand, mutually exclusive with `--media-bind` |
 
 `4480` was chosen to avoid the ports this workspace already uses by convention (`4443`,
 the default MoQ/QUIC share bind; `4444`, the default Holochain admin port).
@@ -63,13 +66,11 @@ The frontend is served from the **same origin** as the API (one HTTP server, one
 so there is no cross-origin request to make and **no CORS configuration exists** - not
 "CORS configured permissively," genuinely absent, since it is never needed.
 
-**Binding `--bind` beyond `127.0.0.1` exposes an unauthenticated control interface.**
-Anyone who can reach that address can start or stop sharing your screen and choose who is
-allowed to watch a private session. The binary logs a warning at startup if `--bind` is
-not loopback, but does not refuse to start - the decision is the operator's, made
-explicitly (by typing a non-loopback address), never a default. Do not bind beyond
-loopback without adding your own authentication/reverse-proxy layer in front of it; none
-is provided here, and adding one is out of scope for this milestone.
+The binary requires loopback for both `--bind` and `--admin`. Use the media
+options for a LAN broadcast. A wildcard media bind requires an explicit
+advertised address. For an ephemeral publisher port, use `--media-port 0`
+and let the publisher advertise the actual bound address. See the
+[cross-computer QA guide](../../docs/CROSS-PLATFORM-QA.md) for the firewall and test procedure.
 
 ## API
 

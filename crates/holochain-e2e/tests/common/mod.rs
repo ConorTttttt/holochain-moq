@@ -23,12 +23,13 @@ use holochain_moq_realtime::{
     transport::{Publication, PublishTransport},
     MoqPublishNode,
 };
+use holochain_types::prelude::DnaFile;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::Duration,
 };
@@ -40,35 +41,38 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Compile the zomes to wasm and pack `dna/workdir/moq_directory.dna`, once
-/// per test process. Needs the `wasm32-unknown-unknown` target and the `hc`
-/// CLI on PATH (see README.md).
-pub fn dna_bundle() -> PathBuf {
-    static BUILT: Mutex<Option<PathBuf>> = Mutex::new(None);
-    let mut built = BUILT.lock().unwrap();
-    if let Some(p) = &*built {
-        return p.clone();
-    }
-    let dna_dir = repo_root().join("dna");
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
-        .current_dir(&dna_dir)
-        .env_remove("RUSTFLAGS")
-        .status()
-        .expect("run cargo to build the zomes");
-    assert!(status.success(), "building the zomes to wasm failed");
-    let status = std::process::Command::new("hc")
-        .args(["dna", "pack", "workdir"])
-        .current_dir(&dna_dir)
-        .status()
-        .expect("run `hc dna pack` (is the holochain CLI installed?)");
-    assert!(status.success(), "`hc dna pack` failed");
-    let path = dna_dir
-        .join("workdir/moq_directory.dna")
-        .canonicalize()
-        .unwrap();
-    *built = Some(path.clone());
-    path
+/// Build a disposable directory DNA once per test process. The committed
+/// bundle is also used by installation and migration tests.
+async fn build_test_dna() -> &'static DnaFile {
+    static BUILT: tokio::sync::OnceCell<DnaFile> = tokio::sync::OnceCell::const_new();
+    BUILT
+        .get_or_init(|| async {
+            let dna_dir = repo_root().join("dna");
+            let scratch = tempfile::tempdir().expect("create the test bundle directory");
+            let bundle = scratch.path().join("moq_directory.dna");
+            let status = std::process::Command::new(env!("CARGO"))
+                .args([
+                    "build",
+                    "--locked",
+                    "--release",
+                    "--target",
+                    "wasm32-unknown-unknown",
+                ])
+                .current_dir(&dna_dir)
+                .env_remove("RUSTFLAGS")
+                .status()
+                .expect("run cargo to build the zomes");
+            assert!(status.success(), "building the zomes to wasm failed");
+            let status = std::process::Command::new("hc")
+                .args(["dna", "pack", "workdir", "--output"])
+                .arg(&bundle)
+                .current_dir(&dna_dir)
+                .status()
+                .expect("run `hc dna pack` (is the holochain CLI installed?)");
+            assert!(status.success(), "`hc dna pack` failed");
+            SweetDnaFile::from_bundle(&bundle).await.unwrap()
+        })
+        .await
 }
 
 pub struct Network {
@@ -117,7 +121,7 @@ pub async fn network(n: usize) -> Network {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
         )
         .try_init();
-    let dna = SweetDnaFile::from_bundle(&dna_bundle()).await.unwrap();
+    let dna = build_test_dna().await.clone();
     let mut conductors = SweetConductorBatch::standard(n).await;
     let apps = conductors.setup_app(APP_ID, &[dna]).await.unwrap();
     let cells: Vec<SweetCell> = apps

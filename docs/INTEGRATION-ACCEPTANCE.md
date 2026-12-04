@@ -26,14 +26,14 @@ The React app remains a loopback development and QA frontend. The static app-web
 ## Browser and manual requirements
 
 - [ ] Record exact browser versions, operating systems and codec capability for Chromium and Firefox separately. Check real-mode navigation, initial and late join, active refresh and rejoin, deliberate disconnect, recovery, stop, unsupported browser behaviour and console errors.
-- [ ] With a physical capture target, verify Linux screen capture start, permission denial where applicable, display selection, correct dimensions, remote playback and stop. Validate native camera and mic for distributions advertising them. Synthetic video verifies the media path without exercising capture hardware.
+- [ ] Complete the [Linux-to-Windows physical QA checklist](CROSS-PLATFORM-QA.md). It covers separate conductors and agent identities, compact and standard synthetic AV1, moving Linux Xorg capture, both Windows browsers, admission, remote session removal and restart persistence. Record whether Windows ran natively or through WSL2.
 - [ ] Verify social unavailability in the UI and recovery after restoring normal backend access. Confirm absence of simulated sessions and profiles in real mode.
 - [ ] If browser audio is a release requirement, deliver it and run its dedicated tests. The current React viewer is video-only. [Browser audio plan](BROWSER-AUDIO-PLAN.md)
 
 ## Known release blockers and restrictions
 
 - Chromium and Firefox recovered the browser media socket in follow-up QA. An earlier 1280×720 synthetic run opened the replacement socket and missed the decode deadline while waiting for a keyframe. Earlier cold-start DHT lookups timed out. The latest two complete suites passed after verifying real profile propagation before starting the broadcasts. Run the deployment and physical capture gates before approving the replacement. [Round 4 results](INTEGRATION-PROGRESS.md)
-- The dedicated transport branch passed all 15 loopback repeats, including CPU-contention runs, with the original assertions. The impaired-path test reproduced a late-subgroup cancellation in the pinned dependency. A local backport passed the impaired test and the normal fanout suite. Dependency adoption and upstream transport buffering remain open.
+- The physical QA candidate uses registry `moq-transport 0.16.2`, `moq-native-ietf 0.10.0` and `web-transport 0.10.9` with exact pins and a locked build. The dedicated transport branch passed 15 loopback repeats and reproduced a late-subgroup cancellation on the impaired path with the pinned dependency. The local backport passed the impaired and ordinary fanout regressions. Review and qualify the backport or an upstream fix before release.
 - Bind HTTP control and conductor admin interfaces to loopback. App-web provides local control without deployment-grade user authentication. The Vite development proxy is a QA surface. Keep it off public networks and keep the conductor admin socket private.
 - A shared or remote deployment requires documented authentication and authorisation for the control API, secure delivery over HTTPS/WSS, strict ingress origin policy and a deployment-specific security review.
 - Keep the original static frontend available for rollback. Rollback must use the existing installation and preserve the directory DNA identity and persisted data.

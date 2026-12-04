@@ -11,6 +11,7 @@ use holochain_moq_screen_linux::{ScreenConfig, ScreenSource};
 use holochain_moq_screenshare::{Progress, ProgressSink};
 use holochain_moq_screenshare::{ShareConfig, DEFAULT_SESSION_TTL};
 use holochain_moq_video::{SyntheticVideoFrameSource, VideoFrameSource};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
@@ -28,10 +29,16 @@ pub enum SyntheticProfile {
     Compact,
 }
 
-/// Same bind/cert-dir defaults `crates/app`'s CLI and `screenshare`'s own CLI use.
-pub fn share_config(title: Option<String>) -> ShareConfig {
+pub const DEFAULT_MEDIA_PORT: u16 = 4443;
+pub const DEFAULT_MEDIA_BIND: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+    DEFAULT_MEDIA_PORT,
+);
+
+/// Same cert-dir default as the CLI. The media socket is independent of the HTTP listener.
+pub fn share_config(title: Option<String>, bind: SocketAddr) -> ShareConfig {
     ShareConfig {
-        bind: "127.0.0.1:4443".parse().unwrap(),
+        bind,
         cert_dir: PathBuf::from("dev/certs"),
         av1: holochain_moq_codec_av1::Av1Config {
             fps: FPS,
@@ -45,7 +52,7 @@ pub fn share_config(title: Option<String>) -> ShareConfig {
 /// `"screen"` / `"synthetic"` -> the matching existing `VideoFrameSource`, exactly as
 /// `crates/app/src/main.rs`'s own `run_share` already constructs them. Any other string
 /// is a client error, not a state to invent.
-pub fn build_video_source(
+pub async fn build_video_source(
     source: &str,
     synthetic_profile: SyntheticProfile,
 ) -> Result<(ShareSource, Box<dyn VideoFrameSource>), ApiError> {
@@ -67,6 +74,7 @@ pub fn build_video_source(
                 fps: FPS,
                 display: None,
             })
+            .await
             .map_err(|e| ApiError::bad_request(format!("opening the screen source: {e:#}")))?;
             Ok((ShareSource::Screen, Box::new(capture)))
         }

@@ -47,9 +47,10 @@ expired), **and** its publisher has a live endpoint advertisement (Stage 13). Bo
 
 ## Run it (three conductors on one machine)
 
-Needs `holochain`, `hc`, `lair-keystore`, `gst-launch-1.0` (with `ximagesrc`,
-`rawvideoparse`, `autovideosink`) and internet (the default Holochain bootstrap/relay
-are used so the conductors find each other).
+Needs `holochain`, `hc`, `lair-keystore`, GStreamer and Internet access for the default
+Holochain bootstrap and relay. Use `pipewiresrc` and the ScreenCast portal on Wayland
+or `ximagesrc` on X11. Local display uses `rawvideoparse` and `autovideosink`.
+[Wayland setup and physical QA](../../docs/WAYLAND-SCREEN-CAPTURE.md)
 
 ```bash
 # 1. Three conductors with the DNA installed. Stage 14D CHANGES the DNA (the Session
@@ -102,7 +103,7 @@ cargo run --release -p holochain-moq-screenshare -- --admin 127.0.0.1:<PORT_B> w
 ```
 
 * **Format.** MP4/H.264 is the verified target. Decoding is GStreamer's `decodebin`, driven as a
-  child process by `gst-launch-1.0` exactly as the screen backend drives `ximagesrc` (no new crate,
+  child process by `gst-launch-1.0` exactly as the screen backend drives `pipewiresrc` or `ximagesrc` (no new crate,
   nothing to link), so whatever containers/codecs the installed plugins decode also play. A file
   with no video stream, an empty or truncated file, a non-video file, or a codec with no decoder
   **fails at the command line with a clear message, before any session is created**
@@ -185,8 +186,8 @@ threads, change almost nothing. `media-bench --threads N --tiles M` reproduces a
 
 ## Limits
 
-* Capture is X11 / XWayland (`ximagesrc`). Under a Wayland session only XWayland
-  windows and the pointer show up; log in with "Ubuntu on Xorg" for a full screen.
+* Wayland capture requires a graphical session with a ScreenCast portal backend
+  and a PipeWire plugin. The system picker grants one monitor or window per share.
 * The display is grayscale (the playback picture carries the luma plane only).
 * Video only, one sharer, one viewer.
 

@@ -18,7 +18,7 @@ mod video_ws;
 mod view;
 mod wire;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use holochain_moq_app::App;
 use holochain_moq_hdk_bridge::{
@@ -69,21 +69,54 @@ struct Args {
     /// Role name of the `moq_social` DNA cell.
     #[arg(long, default_value = DEFAULT_SOCIAL_ROLE_NAME)]
     social_role: String,
-    /// Address the local HTTP control surface listens on. Loopback by default; binding
-    /// anywhere else exposes an *unauthenticated* control interface (it can start/stop
-    /// sharing and choose who may watch a private session) - see the README before
-    /// changing this.
+    /// Loopback address for the local HTTP control surface.
     #[arg(long, default_value = "127.0.0.1")]
     bind: IpAddr,
     /// Port for the local HTTP control surface.
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
-    /// Loopback UDP port for outgoing shares. Use 0 for an isolated ephemeral port.
-    #[arg(long, default_value_t = 4443)]
-    media_port: u16,
+    /// Loopback UDP port for outgoing shares (default 4443). Use 0 for an ephemeral port.
+    #[arg(long, conflicts_with = "media_bind")]
+    media_port: Option<u16>,
+    /// Publisher UDP bind address (default 127.0.0.1:4443).
+    #[arg(long)]
+    media_bind: Option<SocketAddr>,
+    /// Publisher address advertised to viewers. Required for wildcard media binds.
+    #[arg(long)]
+    media_advertise: Option<SocketAddr>,
     /// Synthetic capture resolution. Standard uses 1280x720, compact uses 320x180.
     #[arg(long, value_enum, default_value = "standard")]
     synthetic_profile: config::SyntheticProfile,
+}
+
+impl Args {
+    fn media_bind(&self) -> Result<SocketAddr> {
+        let mut bind = self.media_bind.unwrap_or(config::DEFAULT_MEDIA_BIND);
+        if let Some(port) = self.media_port {
+            bind.set_port(port);
+        }
+        ensure!(
+            !bind.ip().is_unspecified() || self.media_advertise.is_some(),
+            "a wildcard --media-bind requires a concrete --media-advertise address"
+        );
+        if let Some(advertise) = self.media_advertise {
+            ensure!(
+                !advertise.ip().is_unspecified()
+                    && !advertise.ip().is_multicast()
+                    && advertise.port() != 0,
+                "--media-advertise requires a concrete unicast address and a nonzero port"
+            );
+            ensure!(
+                bind.port() != 0,
+                "--media-advertise requires a fixed media bind port"
+            );
+            ensure!(
+                !bind.ip().is_loopback() || advertise.ip().is_loopback(),
+                "a loopback media socket cannot advertise a remote address"
+            );
+        }
+        Ok(bind)
+    }
 }
 
 #[tokio::main]
@@ -95,6 +128,12 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
+    ensure!(args.bind.is_loopback(), "--bind must be a loopback address");
+    ensure!(
+        args.admin.ip().is_loopback(),
+        "--admin must be a loopback address"
+    );
+    let media_bind = args.media_bind()?;
 
     // Startup: identical to `crates/app`'s own CLI - connect to the already-running
     // conductor, construct the existing Holochain-backed directory, load identity, reach
@@ -102,8 +141,8 @@ async fn main() -> Result<()> {
     // this binary, exactly as they do for `holochain-moq-app`.
     let directory =
         HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id.clone()))
-        .await
-        .context("connecting to the Holochain conductor")?;
+            .await
+            .context("connecting to the Holochain conductor")?;
     // Stage 15.2: how a browser Watch proves *this process's own* Holochain identity to a
     // private session (Stage 14F). The proof is signed through this app's own conductor
     // connection (`HolochainPeerDirectory::sign_admission_proof` - a zome call, since the
@@ -127,7 +166,8 @@ async fn main() -> Result<()> {
     tracing::info!(agent = %app.agent().await?, "connected and ready");
 
     let mut handle = routes::AppHandle::new(app);
-    handle.media_port = args.media_port;
+    handle.media_bind = media_bind;
+    handle.media_advertise = args.media_advertise;
     handle.synthetic_profile = args.synthetic_profile;
     let mut social_cfg = ConductorConfig::new(
         args.admin,
@@ -160,13 +200,6 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding the local HTTP control surface on {addr}"))?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
-    if !addr.ip().is_loopback() {
-        tracing::warn!(
-            "bound beyond loopback ({addr}): this control interface is NOT authenticated - \
-             anyone who can reach it can start/stop sharing and choose who may watch a \
-             private session. See crates/app-web/README.md before deploying this way."
-        );
-    }
     tokio::select! {
         served = axum::serve(listener, router) => {
             served.context("running the HTTP server")?;

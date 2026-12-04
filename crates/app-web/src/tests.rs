@@ -7,11 +7,8 @@
 //! stop behavior, or mutual exclusion), it gets there by calling `App::start_share`/
 //! `start_watch` directly with an ephemeral-port `ShareConfig` - bypassing `POST
 //! /api/share`/`/api/watch` for *setup only* - so most of this suite never binds the
-//! fixed port `crate::config::share_config()` uses. Exactly one test
-//! (`post_share_via_http_reaches_live_and_stop_drains_it`) exercises `POST /api/share`
-//! itself end-to-end and so does bind that fixed address, matching what a real deployment
-//! actually does (`crates/app`'s own `main.rs` does the same, and is tested the same way
-//! there - see its `share_config()`).
+//! default media port. Tests that exercise it through `POST /api/share` serialize
+//! access to that port.
 
 use crate::routes::{router, AppHandle};
 use crate::view::{AppStateView, SessionView};
@@ -507,12 +504,6 @@ async fn static_routes_serve_the_frontend() {
 
 // ---- end-to-end through the real POST /api/share endpoint ----
 
-/// The only test in this suite that exercises `POST /api/share` itself (not just
-/// `App::start_share` directly), and so the only one that binds
-/// `crate::config::share_config()`'s real fixed address - exactly what a real deployment
-/// does (see `crates/app`'s own `main.rs`, which is not independently tested against its
-/// own fixed port either, for the same reason: `crates/app`'s test suite calls
-/// `App::start_share` with its own ephemeral-port test config instead).
 #[tokio::test]
 async fn post_share_via_http_reaches_live_and_stop_drains_it() {
     let _port = SHARE_PORT.lock().await;
@@ -541,6 +532,53 @@ async fn post_share_via_http_reaches_live_and_stop_drains_it() {
     // uses, resolved against this test binary's own working directory (the crate root) -
     // clean up what this test caused to be generated there, best-effort, rather than
     // leaving it in the source tree for the next run to silently reuse.
+    let _ = std::fs::remove_dir_all("dev");
+}
+
+#[tokio::test]
+async fn post_share_advertises_the_configured_address_with_the_publisher_identity() {
+    let _port = SHARE_PORT.lock().await;
+    let publisher = ready_app().await;
+    let directory = publisher.node().directory().as_agent("bob");
+    let handle = AppHandle {
+        media_bind: "0.0.0.0:4443".parse().unwrap(),
+        media_advertise: Some(crate::config::DEFAULT_MEDIA_BIND),
+        synthetic_profile: crate::config::SyntheticProfile::Compact,
+        ..AppHandle::new(publisher)
+    };
+    let publisher = router(handle.clone());
+    let res = post(&publisher, "/api/share", json!({ "source": "synthetic" })).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let session = handle.app.lock().await.share_session().unwrap().session_id;
+
+    let mut viewer = App::starting(RealtimeNode::new(directory));
+    viewer.connect().await.unwrap();
+    let endpoint = viewer
+        .node()
+        .discover_endpoint(&"alice".into())
+        .await
+        .unwrap();
+    assert_eq!(endpoint.address, "127.0.0.1:4443");
+    let viewer_handle = AppHandle::new(viewer);
+    let viewer = router(viewer_handle.clone());
+    let watch = post(
+        &viewer,
+        "/api/watch",
+        json!({ "session_id": session.to_string() }),
+    )
+    .await;
+    assert_eq!(watch.status(), StatusCode::OK);
+    let (addr, server) = private_sessions::serve(&viewer).await;
+    let mut ws = private_sessions::ws_connect_as(&viewer_handle, addr).await;
+    private_sessions::first_keyframe(&mut ws).await;
+    assert_eq!(
+        stop_as_owner(&viewer_handle, &viewer).await.status(),
+        StatusCode::OK
+    );
+    server.abort();
+
+    let stop = post(&publisher, "/api/share/stop", json!({})).await;
+    assert_eq!(stop.status(), StatusCode::OK);
     let _ = std::fs::remove_dir_all("dev");
 }
 

@@ -99,12 +99,15 @@ async fn main() -> Result<()> {
                 }
             }
             Source::Screen => (
-                Box::new(ScreenSource::open(ScreenConfig {
-                    width: args.width,
-                    height: args.height,
-                    fps: args.fps,
-                    display: None,
-                })?),
+                Box::new(
+                    ScreenSource::open(ScreenConfig {
+                        width: args.width,
+                        height: args.height,
+                        fps: args.fps,
+                        display: None,
+                    })
+                    .await?,
+                ),
                 "screen".into(),
                 args.fps,
                 QueuePolicy::DropOldest,
