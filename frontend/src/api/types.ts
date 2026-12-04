@@ -73,6 +73,7 @@ export interface AppStateView {
   last_notice: WatchNoticeKind | null;
   diag: DiagView | null;
   watch_token?: string | null;
+  watch_owned?: boolean;
 }
 
 export interface SessionView {

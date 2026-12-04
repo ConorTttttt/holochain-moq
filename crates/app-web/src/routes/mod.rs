@@ -112,15 +112,14 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
 /// Stage 15.3: web-layer bookkeeping about the *browser*, never about the session (session
 /// lifecycle stays entirely `App`'s). Two facts, both presentation-side:
 ///
-/// * whether a page is still attending - it polls `/api/state`/`/api/sessions`, or holds the
-///   video WebSocket open - so a Watch whose page was closed or crashed can be left instead
-///   of running forever (see [`spawn_abandoned_watch_watchdog`]);
+/// * when any page last polled; the watch registry separately tracks authenticated attendance;
 /// * which video WebSocket is *the* consumer: a newer connection (a refreshed page)
 ///   supersedes an older one, so the encoded queue never has two readers splitting frames.
 pub struct Liveness {
     last_seen_ms: std::sync::atomic::AtomicI64,
     ws_open: std::sync::atomic::AtomicUsize,
     ws_generation: std::sync::atomic::AtomicU64,
+    ws_cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Liveness {
@@ -129,6 +128,7 @@ impl Liveness {
             last_seen_ms: Default::default(),
             ws_open: Default::default(),
             ws_generation: Default::default(),
+            ws_cancel: Default::default(),
         };
         l.touch();
         l
@@ -156,17 +156,33 @@ impl Liveness {
         self.ws_open.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Register a new video consumer: returns its generation and a guard that keeps it
-    /// counted as open. Any older consumer sees its generation is no longer current.
-    ///
-    /// Only an AUTHENTICATED socket (valid token for the active watch) may ever reach this;
-    /// registering is what supersedes the previous consumer, so it is the admission boundary
-    /// (`video_ws::get_watch_video` + the re-check in `forward`).
-    pub(crate) fn register_video_socket(self: &Arc<Self>) -> (u64, VideoSocketGuard) {
+    /// Replace the video consumer under the caller's active-watch registry lock.
+    pub(crate) fn register_video_socket(
+        self: &Arc<Self>,
+        queue: Arc<holochain_moq_app::EncodedVideoQueue>,
+    ) -> VideoSocketRegistration {
         use std::sync::atomic::Ordering::SeqCst;
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let generation = self.ws_generation.fetch_add(1, SeqCst) + 1;
+        let epoch = queue.attach_browser(generation);
+        let superseded = self
+            .ws_cancel
+            .lock()
+            .unwrap()
+            .replace(cancel)
+            .is_some_and(|previous| previous.send(()).is_ok());
         self.ws_open.fetch_add(1, SeqCst);
-        (generation, VideoSocketGuard(self.clone()))
+        VideoSocketRegistration {
+            generation,
+            epoch,
+            cancelled,
+            superseded,
+            guard: VideoSocketGuard {
+                liveness: self.clone(),
+                queue,
+                generation,
+            },
+        }
     }
 
     pub(crate) fn is_current_video_socket(&self, generation: u64) -> bool {
@@ -174,24 +190,31 @@ impl Liveness {
     }
 }
 
-pub(crate) struct VideoSocketGuard(Arc<Liveness>);
+pub(crate) struct VideoSocketRegistration {
+    pub generation: u64,
+    pub epoch: u32,
+    pub cancelled: tokio::sync::oneshot::Receiver<()>,
+    pub superseded: bool,
+    pub guard: VideoSocketGuard,
+}
+
+pub(crate) struct VideoSocketGuard {
+    liveness: Arc<Liveness>,
+    queue: Arc<holochain_moq_app::EncodedVideoQueue>,
+    generation: u64,
+}
 
 impl Drop for VideoSocketGuard {
     fn drop(&mut self) {
-        self.0
+        self.queue.detach_browser(self.generation);
+        self.liveness
             .ws_open
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        self.0.touch();
     }
 }
 
-/// Leave a Watch that nobody is attending: no page has polled for `idle` **and** no video
-/// WebSocket is open. Checked every `tick`. This only ever ends the *local viewer* (the same
-/// `request_stop_watch`/`finish_watch` a Leave uses - never the publisher's session), and
-/// never touches a Share: a page refresh or close must not end someone's screen share.
-/// Without it, closing the tab left the Rust watch task, its QUIC connection and its queue
-/// alive indefinitely, since the page's own polling is what normally notices a finished watch.
-/// A hidden tab is safe: browsers may throttle its timers, but its open WebSocket still counts.
+/// Leave a local watch after `idle` without authenticated owner contact or an open
+/// video socket. The open socket counts while a hidden tab's polls are throttled.
 pub fn spawn_abandoned_watch_watchdog<D: SessionDirectory + Send + Sync + 'static>(
     handle: AppHandle<D>,
     idle: std::time::Duration,
@@ -215,28 +238,33 @@ pub fn spawn_abandoned_watch_watchdog<D: SessionDirectory + Send + Sync + 'stati
             }
             let mut app = handle.app.lock().await;
             if app.watch_session_id().is_some() {
-                // Diagnosable: WHY this watch was judged abandoned, from the same facts the
-                // decision used (Stage 15.4). The policy itself (`idle`) is unchanged.
+                // A poll, socket upgrade or a new watch can arrive while the watchdog
+                // waits for the app lock. Recheck and request stop under the registry lock.
+                {
+                    let registry = handle.registry();
+                    let owner_idle = registry.owner_idle_for();
+                    let age = owner_idle.unwrap_or_else(|| handle.liveness.since_seen());
+                    if handle.liveness.video_sockets_open() > 0 || age < idle {
+                        continue;
+                    }
+                    if let Some(op) = app.watch_op() {
+                        let detail = format!(
+                            "no owner contact for {}ms (limit {}ms), video sockets open: 0, watch state: {:?}",
+                            age.as_millis(), idle.as_millis(), app.watch_connection_state(),
+                        );
+                        handle.lifecycle.terminal(
+                            &op,
+                            "watch.abandoned",
+                            Some("abandoned"),
+                            Some(detail),
+                        );
+                    }
+                    app.request_stop_watch();
+                }
                 if let Some(op) = app.watch_op() {
-                    let detail = format!(
-                        "no owner contact for {}ms (limit {}ms), video sockets open: {}, watch state: {:?}",
-                        owner_idle
-                            .unwrap_or_else(|| handle.liveness.since_seen())
-                            .as_millis(),
-                        idle.as_millis(),
-                        handle.liveness.video_sockets_open(),
-                        app.watch_connection_state(),
-                    );
-                    handle.lifecycle.terminal(
-                        &op,
-                        "watch.abandoned",
-                        Some("abandoned"),
-                        Some(detail),
-                    );
                     crate::diag::log_failure_snapshot(&handle, &app, &op, "abandoned");
                 }
-                tracing::warn!("no page is attending this watch; leaving it");
-                app.request_stop_watch();
+                tracing::warn!("no owner is attending this watch; leaving it");
                 let end = app.finish_watch().await;
                 // The owner's token stays valid for repeats: a later stop replays this result.
                 watch::end_current_watch(&handle, &app, end);

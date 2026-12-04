@@ -1,7 +1,4 @@
-// Stage 15.3: presentation logic for the web UI - how sessions, errors and video-area notes
-// are *worded*. Pure functions, no DOM, no state: everything here turns a fact the server
-// already decided (the typed `last_error_kind`, the session record, the connection state)
-// into words. Nothing here decides or infers authorization, joinability or lifecycle.
+// Browser UI wording and tab-local storage for the server-issued watch grant.
 // Tested with plain Node: `node --test crates/app-web/src/static/ui.test.js`.
 (function (root, factory) {
   if (typeof module !== "undefined" && module.exports) {
@@ -345,7 +342,33 @@
     }
   }
 
+  const WATCH_CREDENTIAL_KEY = "holochain-moq.watch";
+
+  function readWatchCredential() {
+    try {
+      const raw = JSON.parse(window.sessionStorage.getItem(WATCH_CREDENTIAL_KEY));
+      if (raw && typeof raw.id === "string" && /^[a-f0-9-]{36}$/.test(raw.id) &&
+          typeof raw.token === "string" && /^[a-f0-9]{64}$/.test(raw.token)) {
+        return { id: raw.id, token: raw.token };
+      }
+    } catch {
+      // Storage can be blocked by browser policy. A fresh watch still works in memory.
+    }
+    return null;
+  }
+
+  function storeWatchCredential(credential) {
+    try {
+      if (credential) window.sessionStorage.setItem(WATCH_CREDENTIAL_KEY, JSON.stringify(credential));
+      else window.sessionStorage.removeItem(WATCH_CREDENTIAL_KEY);
+    } catch {
+      // The in-memory credential still works for this page.
+    }
+  }
+
   return {
+    readWatchCredential,
+    storeWatchCredential,
     CONNECTING_HINT_MS,
     describeShareState,
     describeWatchState,

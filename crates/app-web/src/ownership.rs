@@ -10,7 +10,7 @@
 //!
 //! * a unique `watch_id` (identity; not secret, shown in `GET /api/state`);
 //! * a 256-bit random bearer token (authority; returned **once**, in the `POST /api/watch`
-//!   response, and held only by the page that started the watch).
+//!   response, and stored in the owning tab for refresh).
 //!
 //! `session_id` is deliberately *not* authority: it is public (anyone can list sessions).
 //! Only the token proves "I started this watch". Only a SHA-256 of it is stored, it has a
@@ -153,18 +153,6 @@ impl WatchRegistry {
             .is_some_and(|g| same(&g.token_hash, &hash(token)))
     }
 
-    /// The owner showed itself (valid token): refresh the attendance clock. `false` and no
-    /// effect for any other caller - a stale or foreign page cannot keep a watch alive.
-    pub fn owner_contact(&mut self, token: &str) -> bool {
-        match self.current.as_mut() {
-            Some(g) if same(&g.token_hash, &hash(token)) => {
-                g.last_owner_contact = Instant::now();
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Time since the owner last made contact; `None` when no grant is active (a watch that
     /// was not started through `POST /api/watch`, e.g. in-process tests).
     pub fn owner_idle_for(&self) -> Option<Duration> {
@@ -173,7 +161,7 @@ impl WatchRegistry {
             .map(|g| g.last_owner_contact.elapsed())
     }
 
-    /// Video-socket admission: does `token` belong to the ACTIVE watch? On success returns that
+    /// Authenticate a poll or video handshake against the active watch. On success return the
     /// watch's id (the identity the socket is bound to for its whole life) and counts as owner
     /// contact. Fails closed: no active grant, a different watch's token, or any other string
     /// all yield `None`. Comparison is on SHA-256 hashes, constant time.
@@ -184,6 +172,14 @@ impl WatchRegistry {
         }
         g.last_owner_contact = Instant::now();
         Some(g.watch_id.clone())
+    }
+
+    /// The authenticated video consumer just disconnected. Give a returning owner
+    /// the regular idle interval even if the browser had throttled its state polls.
+    pub fn socket_disconnected(&mut self, watch_id: &str) {
+        if let Some(grant) = self.current.as_mut().filter(|g| g.watch_id == watch_id) {
+            grant.last_owner_contact = Instant::now();
+        }
     }
 
     /// Is `watch_id` still the active watch? A socket admitted for it must stop receiving
@@ -315,9 +311,9 @@ mod tests {
         let mut r = WatchRegistry::default();
         let (_id, t) = r.issue("s1");
         std::thread::sleep(Duration::from_millis(30));
-        assert!(!r.owner_contact("not-the-token"));
+        assert!(r.admit("not-the-token").is_none());
         assert!(r.owner_idle_for().unwrap() >= Duration::from_millis(30));
-        assert!(r.owner_contact(t.as_str()));
+        assert!(r.admit(t.as_str()).is_some());
         assert!(r.owner_idle_for().unwrap() < Duration::from_millis(30));
     }
 

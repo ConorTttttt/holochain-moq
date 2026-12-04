@@ -10,17 +10,13 @@ use holochain_moq_node::SessionDirectory;
 pub async fn get_state<D: SessionDirectory + Send + Sync + 'static>(
     State(handle): State<AppHandle<D>>,
     headers: HeaderMap,
-) -> Json<AppStateView> {
+) -> impl axum::response::IntoResponse {
     handle.liveness.touch();
-    // A poll that presents the active watch's token is the OWNER attending it; anyone else's
-    // poll is allowed (read-only) but does not keep the watch alive (see `ownership`).
-    if let Some(token) = crate::ownership::bearer(
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-    ) {
-        handle.registry().owner_contact(token);
-    }
+    let authorization = headers.get(header::AUTHORIZATION);
+    // Count authenticated attendance on arrival, even while the app lock is busy.
+    let admitted_watch = authorization
+        .and_then(|value| crate::ownership::bearer(value.to_str().ok()))
+        .and_then(|token| handle.registry().admit(token));
     let mut app = handle.app.lock().await;
     // `App::refresh_watch` is what reflects the background watch's underlying
     // `ConnectionState` into `state()` (`Watching(Connecting)` -> `Watching(Live)` /
@@ -33,12 +29,15 @@ pub async fn get_state<D: SessionDirectory + Send + Sync + 'static>(
     // has never actually reached `live` before now).
     app.refresh_watch();
     let diag = crate::diag::diag_view(&handle, &app);
-    let watch_id = handle.registry().current_watch_id().map(str::to_owned);
-    Json(
-        AppStateView::from_app(&app)
-            .with_watch_id(watch_id.as_deref())
-            .with_diag(diag),
-    )
+    let registry = handle.registry();
+    let watch_id = registry.current_watch_id();
+    let mut view = AppStateView::from_app(&app)
+        .with_watch_id(watch_id)
+        .with_diag(diag);
+    // The watch may have changed while this request waited for the app lock.
+    view.watch_owned =
+        authorization.map(|_| admitted_watch.is_some() && admitted_watch.as_deref() == watch_id);
+    ([(header::CACHE_CONTROL, "no-store")], Json(view))
 }
 
 /// `GET /api/diagnostics`: where each recent Share/Watch operation is and how it got there

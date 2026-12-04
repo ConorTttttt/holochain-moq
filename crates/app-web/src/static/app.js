@@ -52,7 +52,7 @@ const videoWatch = new HolochainMoqVideo.VideoWatch({
   onStatus: renderVideoStatus,
   // An unexpectedly closed video socket is re-attached only while the server still reports a
   // running watch (never to a session that has ended).
-  canReattach: () => lastWatchState !== null && !lastWatchFinished,
+  canReattach: () => !!watchCred && lastWatchState !== null && !lastWatchFinished,
   // The server closed the socket normally: ask it what happened (an ended watch is then shown
   // as ended at once, not up to a poll interval later).
   onServerClosed: () => refreshState(),
@@ -196,9 +196,13 @@ function clearError() {
   el("error-actions").classList.add("hidden");
 }
 
-// What `POST /api/watch` returned: this watch's id and its secret bearer token. Held in memory
-// only. Presenting it on state polls keeps the watch attended; it is required to stop the watch.
-let watchCred = null;
+// A reload in the owning tab restores the grant before its first state request.
+let watchCred = HolochainMoqUi.readWatchCredential();
+
+function setWatchCredential(credential) {
+  watchCred = credential;
+  HolochainMoqUi.storeWatchCredential(credential);
+}
 
 async function api(method, path, body) {
   const headers = body ? { "content-type": "application/json" } : {};
@@ -349,6 +353,8 @@ function render(state) {
   const watching = state.state === "watching" && state.watch;
   el("watch-select").classList.toggle("hidden", watching);
   el("watch-status").classList.toggle("hidden", !watching);
+  const ownsWatch = watching && watchCred?.id === state.watch.watch_id;
+  el("btn-stop-watch").classList.toggle("hidden", !ownsWatch);
   if (watching) {
     lastWatchState = state.watch.state;
     if (state.watch.state === "connecting") {
@@ -384,10 +390,10 @@ function render(state) {
   // `refreshState`'s existing auto-stop path above already reduces every one of those to
   // exactly this same `state.state` transition, so nothing extra is needed here).
   // ...but only in a browser that can show it (`support`); otherwise no socket is opened.
-  if (watching && !videoActive && support && support.ok) {
+  if (ownsWatch && !videoActive && support && support.ok) {
     videoActive = true;
     videoWatch.start();
-  } else if (!watching && videoActive) {
+  } else if (!ownsWatch && videoActive) {
     videoActive = false;
     videoWatch.stop();
   }
@@ -436,7 +442,12 @@ function schedulePolling(state) {
 
 async function refreshState() {
   try {
+    const presented = watchCred;
     const state = await api("GET", "/api/state");
+    if (watchCred !== presented) return; // a Watch or Leave completed while the poll was in flight
+    if (presented && (state.watch_owned !== true || state.watch?.watch_id !== presented.id)) {
+      setWatchCredential(null);
+    }
     render(state);
     // Mirrors `crates/app`'s own CLI loop (`share_finished()`/`watch_finished()` ->
     // `finish_share()`/`finish_watch()`): a background operation can conclude on its own
@@ -448,7 +459,7 @@ async function refreshState() {
     // Stop already uses; nothing new is implemented here.
     const needsAutoStop =
       (state.state === "sharing" && state.share && state.share.finished) ||
-      (state.state === "watching" && state.watch && state.watch.finished);
+      (state.state === "watching" && state.watch?.finished && watchCred?.id === state.watch.watch_id);
     if (needsAutoStop && !autoStopping) {
       autoStopping = true;
       try {
@@ -616,8 +627,10 @@ async function startWatch(session) {
   clearError();
   selectedSession = session; // for display only: title/publisher/access of what is being watched
   try {
-    const state = await api("POST", "/api/watch", { session_id: session.session_id });
-    watchCred = state.watch_token && state.watch ? { id: state.watch.watch_id, token: state.watch_token } : null;
+    const { watch_token, ...state } = await api("POST", "/api/watch", { session_id: session.session_id });
+    if (watch_token && state.watch?.watch_id) {
+      setWatchCredential({ id: state.watch.watch_id, token: watch_token });
+    }
     render(state);
   } catch (e) {
     selectedSession = null;
@@ -628,17 +641,16 @@ async function startWatch(session) {
 async function stopWatch() {
   clearError();
   try {
-    if (!watchCred) {
-      // This page did not start the running watch (e.g. it was reloaded): it cannot stop it.
-      // The server leaves a watch nobody owns-and-attends after its idle limit.
-      throw new Error("this page does not own the running watch; it will end on its own");
-    }
     const cred = watchCred;
+    if (!cred) return;
     const state = await api("POST", `/api/watch/${encodeURIComponent(cred.id)}/stop`);
-    watchCred = null;
-    render(state);
+    if (watchCred === cred) {
+      setWatchCredential(null);
+      render(state);
+    }
   } catch (e) {
     showError(errText(e), String((e && e.message) || e));
+    if ([401, 403, 404].includes(e.status)) await refreshState();
   }
 }
 
@@ -751,6 +763,7 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pageshow", (ev) => {
   if (ev.persisted) {
+    watchCred = HolochainMoqUi.readWatchCredential();
     videoWatch.stop();
     videoActive = false;
     refreshState();

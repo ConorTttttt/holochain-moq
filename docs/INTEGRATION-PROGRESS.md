@@ -1,5 +1,30 @@
 # Holochain MoQ integration progress
 
+## P0 watch ownership and subscriber reconnection
+
+The physical Wayland run on candidate `fde3f925e4b186767e2932a715bc9c51e65df6a5` recorded these events for viewer operation `W0008-4c65`.
+
+| Lifecycle event | Elapsed |
+| --- | ---: |
+| `watch.connect_started` | 43 ms |
+| `watch.admission_check` | 43 ms |
+| `watch.admission_ok` | 75 ms |
+| `watch.connected` | 170 ms |
+| `watch.live` | 197 ms |
+| `ws.first_frame` | 214 ms |
+| `ws.closed` (`client_closed`) | 35,997 ms |
+| `watch.abandoned` | 69,181 ms |
+| `watch.leave_requested` | 69,182 ms |
+| `watch.ended` | 69,183 ms |
+
+The watchdog recorded `no owner contact for 34159ms (limit 30000ms), video sockets open: 0, watch state: Some(Connected)` while the failure snapshot recorded `last_page_contact_age_ms=947`. The initial connection and first-frame timings are the physical performance baseline for the retest.
+
+The candidate minted a per-watch ID and bearer on `POST /api/watch`. Both browser implementations held the bearer in page memory, which a full refresh discarded. Subsequent anonymous state or session polling updated the page-contact clock. Only a valid bearer on the state request or video handshake renewed the owner clock. The static UI could try to open video without credentials and fail HTTP 401. The React UI skipped opening video when its token was absent. The trace itself contains the old socket closure and watchdog decision. The account of what the refreshed document did follows from the candidate code.
+
+The repair stores the grant in the owning tab’s session storage before starting video. A reload restores the grant and uses the authenticated state response to validate it against the current watch ID. Leave or a server snapshot showing the grant no longer owns the watch clears it. The video handshake still requires the active bearer and selects `moq-watch.v1`. The next authenticated socket takes over the consumer generation, cancelling any previous sender. A detached queue discards incoming media after its initial startup buffer. The replacement starts at the live edge and waits for a random-access frame, with the current epoch sent first when needed. The watchdog still cleans up after genuine browser loss. [Chrome and Firefox physical verification](LIVE-QA.md#physical-wayland-watch-refresh)
+
+Headless tests with 320×180 synthetic AV1 passed same-watch refresh in Chrome 153.0.8010.52 in 0.74 s and Firefox 159.0 in 1.13 s, measured through three fresh canvas paints and the final state check. Each refreshed document opened one authenticated socket and received a keyframe as its first media message. An independent tab could neither attach video nor leave the watch, and the owning tab continued to play. The 1280×720 physical Wayland timing comparison is pending.
+
 ## Round 5 physical QA candidate
 
 - App-web has separate UDP bind and advertised media addresses. The HTTP listener and admin connection require loopback. A live regression exercised a wildcard UDP bind, the advertised endpoint, a pinned TLS connection and one AV1 keyframe through the browser WebSocket. The existing private-session checks covered authorised playback, refusal before media and renewed admission after reconnect.

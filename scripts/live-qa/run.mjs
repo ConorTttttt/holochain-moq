@@ -16,7 +16,7 @@ const engine = process.env.QA_BROWSER ?? 'chromium';
 const syntheticProfile = process.env.QA_SYNTHETIC_PROFILE ?? 'compact';
 assert.ok(['standard', 'compact'].includes(syntheticProfile), 'QA_SYNTHETIC_PROFILE must be standard or compact');
 assert.ok(['chromium', 'firefox'].includes(engine), 'QA_BROWSER must be chromium or firefox');
-const work = fs.mkdtempSync(path.join('/tmp', 'moq-qa-'));
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'moq-qa-'));
 const artifacts = fs.mkdtempSync(path.join(path.resolve(process.env.QA_ARTIFACT_ROOT ?? os.tmpdir()), 'moq-evidence-'));
 const groups = [];
 const ports = new Set();
@@ -386,7 +386,8 @@ async function main() {
   });
 
   if (browser) {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
     const exceptions = [];
     let phase = 'browse';
     page.on('console', message => {
@@ -416,15 +417,20 @@ async function main() {
           super(url, protocols);
           if (new URL(url).pathname === '/api/watch/video') {
             window.qaVideoSockets++;
-            const counters = { opened: false, media: 0, keyframes: 0, closeCode: null };
+            const counters = { opened: false, protocol: null, media: 0, firstMediaKeyframe: null, keyframes: 0, closeCode: null };
             window.qaVideoSocketStats.push(counters);
-            this.addEventListener('open', () => { counters.opened = true; });
+            this.addEventListener('open', () => {
+              counters.opened = true;
+              counters.protocol = this.protocol;
+            });
             this.addEventListener('message', ({ data }) => {
               if (!(data instanceof ArrayBuffer) || data.byteLength <= 14) return;
               const bytes = new Uint8Array(data);
               if (bytes[0] !== 1) return;
+              const keyframe = Boolean(bytes[1] & 1);
+              counters.firstMediaKeyframe ??= keyframe;
               counters.media++;
-              if (bytes[1] & 1) counters.keyframes++;
+              if (keyframe) counters.keyframes++;
             });
             this.addEventListener('close', ({ code }) => { counters.closeCode = code; });
             window.qaInterruptVideo = () => {
@@ -488,28 +494,50 @@ async function main() {
         }
       });
       phase = 'refresh';
-      await check('active browser refresh preserves real mode and permits fresh decoding', async () => {
-        await page.reload();
+      await check('active browser refresh resumes the same watch and decodes fresh video', async () => {
+        const before = await expectStatus(viewer, '/state', 200);
+        assert.ok(before.watch?.watch_id, 'no backend watch to refresh');
+        const started = performance.now();
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 8_000 });
         assert.equal(new URL(page.url()).searchParams.get('backend'), 'real');
-        // A channel deep link can reopen the Watch view. Re-enter Browse via
-        // the app navigation and acquire a fresh in-memory watch grant.
-        await page.getByRole('button', { name: /^(home|(back to )?browse( live (sessions|broadcasts))?)$/i }).last().click({ timeout: 20_000 });
-        await browse();
-        await until('abandoned watch to return to Ready', async () =>
-          (await api(viewer, '/state')).json?.state === 'ready', 60_000);
-        await clickWatch();
-        await decode();
+        await until('decoded AV1 frames after reload', async () => (await paints()) >= 3, 8_000);
+        const after = await expectStatus(viewer, '/state', 200);
+        assert.equal(after.watch?.watch_id, before.watch.watch_id, 'refresh must reuse the original watch');
+        const connections = await page.evaluate(() => window.qaVideoSocketStats);
+        assert.equal(connections.length, 1, 'the refreshed document opens one video socket');
+        assert.equal(connections[0].protocol, 'moq-watch.v1');
+        assert.equal(connections[0].firstMediaKeyframe, true);
+        const elapsedMs = performance.now() - started;
+        assert.ok(elapsedMs < 20_000, `refresh exceeded the recovery budget: ${elapsedMs} ms`);
+        writeEvidence('browser-refresh.json', JSON.stringify({ connections, elapsedMs }, null, 2));
+      });
+      await check('an independent browser tab cannot attach to the running watch', async () => {
+        const other = await context.newPage();
+        try {
+          const sockets = [];
+          other.on('websocket', socket => sockets.push(new URL(socket.url()).pathname));
+          await other.goto(page.url());
+          await other.getByText(/Session .* · .* · Idle/).waitFor({ timeout: 8_000 });
+          assert.equal(await other.getByRole('button', { name: 'Leave Stream' }).count(), 0);
+          await page.bringToFront();
+          const before = await paints();
+          await until('the original tab still receives video', async () => (await paints()) > before, 8_000);
+          assert.ok(!sockets.includes('/api/watch/video'), 'a tab without the grant tried to attach');
+        } finally {
+          await other.close();
+        }
       });
     }
     await check('browser console and uncaught errors', () => {
       assert.equal(consoles.length, 0, 'browser errors during live QA (see browser-console.json)');
       assert.equal(exceptions.length, 0, 'uncaught exception during browser QA');
     });
-    await page.close();
+    await context.close();
   }
   for (const name of [
     'browser real Browse and AV1 canvas playback',
-    'active browser refresh preserves real mode and permits fresh decoding',
+    'active browser refresh resumes the same watch and decodes fresh video',
+    'an independent browser tab cannot attach to the running watch',
     'browser WebSocket interruption and automatic playback recovery',
     'browser console and uncaught errors',
   ]) {

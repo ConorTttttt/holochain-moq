@@ -806,6 +806,15 @@ pub struct ViewerMediaSnapshot {
 struct EncodedQueueState {
     items: VecDeque<SinkEvent<MediaObject>>,
     dropped: u64,
+    browser: Option<BrowserConsumer>,
+    epoch: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserConsumer {
+    Initial,
+    Attached(u64),
+    Detached,
 }
 
 impl EncodedVideoQueue {
@@ -816,6 +825,8 @@ impl EncodedVideoQueue {
             state: Mutex::new(EncodedQueueState {
                 items: VecDeque::with_capacity(capacity),
                 dropped: 0,
+                browser: None,
+                epoch: 0,
             }),
             media: Mutex::new(ViewerMedia::default()),
         }
@@ -901,7 +912,20 @@ impl EncodedVideoQueue {
             self.note_arrival(o);
         }
         let mut st = self.state.lock().unwrap();
+        if let SinkEvent::EpochStarted(epoch) = &item {
+            st.epoch = *epoch;
+        }
+        if st.browser == Some(BrowserConsumer::Detached) {
+            return;
+        }
         if st.items.len() == self.capacity {
+            if st.browser == Some(BrowserConsumer::Initial) {
+                // Retain the startup frames for an immediate attachment. If no browser
+                // arrives before the buffer fills, discard it and wait for live media.
+                st.items.clear();
+                st.browser = Some(BrowserConsumer::Detached);
+                return;
+            }
             // Evict the oldest *media item*, never an `EpochStarted` marker (Stage
             // 15.1): the marker is the only signal that a reconnect happened. Markers
             // are rare and tiny, so keeping them cannot defeat the bound in practice;
@@ -915,6 +939,41 @@ impl EncodedVideoQueue {
             st.dropped += 1;
         }
         st.items.push_back(item);
+    }
+
+    /// Enable browser consumer tracking while retaining media for the initial handshake.
+    pub fn prepare_browser(&self) {
+        self.state.lock().unwrap().browser = Some(BrowserConsumer::Initial);
+    }
+
+    /// Install the new consumer and return its starting media epoch. A replacement
+    /// starts at the live edge, even if an earlier socket still has frames to send.
+    pub fn attach_browser(&self, generation: u64) -> u32 {
+        let mut st = self.state.lock().unwrap();
+        let initial = st.browser == Some(BrowserConsumer::Initial);
+        st.browser = Some(BrowserConsumer::Attached(generation));
+        if initial {
+            return 0; // the initial backlog includes any intervening epoch markers
+        }
+        st.items.clear();
+        st.epoch
+    }
+
+    pub fn detach_browser(&self, generation: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st.browser == Some(BrowserConsumer::Attached(generation)) {
+            st.browser = Some(BrowserConsumer::Detached);
+            st.items.clear();
+        }
+    }
+
+    pub fn drain_browser(&self, generation: u64) -> Vec<SinkEvent<MediaObject>> {
+        let mut st = self.state.lock().unwrap();
+        if st.browser == Some(BrowserConsumer::Attached(generation)) {
+            st.items.drain(..).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Remove and return everything currently queued, oldest first. Never blocks;
@@ -2155,6 +2214,56 @@ mod tests {
             "FIFO order preserved; the oldest (0) was the one dropped"
         );
         assert!(queue.is_empty(), "drain must remove everything returned");
+    }
+
+    #[test]
+    fn absent_browser_discards_backlog_and_a_replacement_owns_the_current_epoch() {
+        let queue = EncodedVideoQueue::new(4);
+        let frame = |sequence| {
+            SinkEvent::Item(MediaObject {
+                group: sequence,
+                sequence,
+                timestamp_ms: sequence,
+                random_access: true,
+                payload: vec![0u8; 4].into(),
+            })
+        };
+
+        queue.prepare_browser();
+        queue.push(frame(0));
+        assert_eq!(queue.attach_browser(1), 0);
+        assert_eq!(
+            queue.drain_browser(1).len(),
+            1,
+            "retain the initial keyframe"
+        );
+        queue.detach_browser(1);
+        for sequence in 1..100 {
+            queue.push(frame(sequence));
+        }
+        queue.push(SinkEvent::EpochStarted(7));
+        assert!(queue.is_empty(), "media must not accumulate while detached");
+        assert_eq!(queue.media_snapshot().objects_received, 100);
+
+        assert_eq!(queue.attach_browser(2), 7);
+        queue.push(frame(100));
+        assert_eq!(queue.attach_browser(3), 7);
+        assert!(queue.is_empty(), "a replacement starts at the live edge");
+        queue.detach_browser(2);
+        queue.push(frame(101));
+        assert!(queue.drain_browser(2).is_empty());
+        assert_eq!(queue.drain_browser(3).len(), 1);
+    }
+
+    #[test]
+    fn the_initial_browser_buffer_is_discarded_if_the_first_socket_never_arrives() {
+        let queue = EncodedVideoQueue::new(4);
+        queue.prepare_browser();
+        for epoch in 1..100 {
+            queue.push(SinkEvent::EpochStarted(epoch));
+        }
+        assert!(queue.is_empty());
+        assert_eq!(queue.attach_browser(1), 99);
     }
 
     // ---- Stage 15.2: private-session access choices and the Unauthorized outcome ----

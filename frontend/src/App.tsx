@@ -721,6 +721,7 @@ export default function App() {
           appView !== 'diagnostics' &&
           appView !== 'labs' ? (
             <RealBackendPanel
+              key={realClientRef.current.videoWebSocketUrl()}
               client={realClientRef.current}
               appView={appView}
               onSelectAppView={setAppView}

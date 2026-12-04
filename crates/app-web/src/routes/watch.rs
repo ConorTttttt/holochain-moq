@@ -4,7 +4,7 @@ use super::{detached, detached_op, ensure_ready, ApiError, AppHandle};
 use crate::view::{error_kind, sessions_view, watch_end_notice, AppStateView, SessionView};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap};
-use axum::Json;
+use axum::{response::IntoResponse, Json};
 use holochain_moq_app::lifecycle::{OpId, OpKind};
 use holochain_moq_node::{RetryPolicy, SessionDirectory};
 use holochain_moq_protocol::SessionId;
@@ -42,7 +42,7 @@ pub struct WatchRequest {
 pub async fn post_watch<D: SessionDirectory + Send + Sync + 'static>(
     State(handle): State<AppHandle<D>>,
     Json(req): Json<WatchRequest>,
-) -> Result<Json<AppStateView>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     // The operation begins here, BEFORE anything else can wait (parsing, the app lock), so a
     // Watch that never starts is still visible as `watch.requested` and where it stopped.
     let lifecycle = handle.lifecycle.clone();
@@ -54,6 +54,7 @@ pub async fn post_watch<D: SessionDirectory + Send + Sync + 'static>(
         watch_inner(handle, req, op),
     )
     .await
+    .map(|body| ([(header::CACHE_CONTROL, "no-store")], body))
 }
 
 async fn watch_inner<D: SessionDirectory + Send + Sync + 'static>(
@@ -103,7 +104,8 @@ async fn watch_inner<D: SessionDirectory + Send + Sync + 'static>(
         .start_watch_encoded(session_id, RetryPolicy::default(), ENCODED_QUEUE_CAPACITY)
         .await
     {
-        Ok(_queue) => {
+        Ok(queue) => {
+            queue.prepare_browser();
             // Mint this watch's identity and its bearer token. The token is returned HERE,
             // once, and is never part of `GET /api/state`; `session_id` is public and is
             // never authority.

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { RealBackendClient } from '../api/realBackendClient';
 import { playWatchVideo } from '../api/watchVideo';
+import { readWatchCredential, storeWatchCredential, type WatchCredential } from '../api/watchCredential';
 import {
   AppStateView,
   DurableChannelProfile,
@@ -79,8 +80,14 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   const [shareAccess, setShareAccess] = useState<'public' | 'allowed'>('public');
   const [allowedAgentsText, setAllowedAgentsText] = useState('');
 
-  // Watch ownership token (in memory only for this tab)
-  const watchTokenRef = useRef<string | null>(null);
+  const videoUrl = client.videoWebSocketUrl();
+  const watchCredential = useRef<WatchCredential | null | undefined>(undefined);
+  if (watchCredential.current === undefined) watchCredential.current = readWatchCredential(videoUrl);
+  const restoringWatch = useRef(watchCredential.current !== null);
+  const setWatchCredential = useCallback((credential: WatchCredential | null) => {
+    watchCredential.current = credential;
+    storeWatchCredential(videoUrl, credential);
+  }, [videoUrl]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [videoStatus, setVideoStatus] = useState<string>('Idle');
 
@@ -133,18 +140,35 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   );
 
   const refresh = useCallback(async () => {
+    const presented = watchCredential.current;
     try {
-      const [st, sess] = await Promise.all([
-        client.getState(watchTokenRef.current),
-        client.listSessions(),
-      ]);
+      const st = await client.getState(presented?.token);
+      if (watchCredential.current !== presented) return;
+      if (presented && (st.watch_owned !== true || st.watch?.watch_id !== presented.id)) {
+        setWatchCredential(null);
+      }
+      if (restoringWatch.current) {
+        restoringWatch.current = false;
+        if (watchCredential.current) onSelectAppView('watch');
+      }
       setAppState(st);
-      setSessions(sess);
       setBackendError(null);
+      setLoading(false);
+      // Restore playback as soon as state confirms ownership. Discovery can take
+      // longer than the local state request and is independent of the video socket.
+      if (st.state === 'watching') {
+        void client.listSessions().then(setSessions, () => {});
+        return;
+      }
+      const current = watchCredential.current;
+      const sess = await client.listSessions();
+      if (watchCredential.current !== current) return;
+      setSessions(sess);
       if (st.agent) {
         void refreshSocial(st.agent, sess);
       }
     } catch (err) {
+      if (watchCredential.current !== presented) return;
       if (err instanceof RealBackendError) {
         setBackendError(err);
       } else {
@@ -160,7 +184,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [client, refreshSocial]);
+  }, [client, onSelectAppView, refreshSocial, setWatchCredential]);
 
   useEffect(() => {
     void refresh();
@@ -171,19 +195,20 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   }, [refresh]);
 
   const watch = appState?.state === 'watching' ? appState.watch : null;
-  const activeWatchId = watch?.finished ? null : watch?.watch_id ?? null;
+  const ownedWatch = watch?.watch_id === watchCredential.current?.id ? watch : null;
+  const activeWatchId = ownedWatch?.finished ? null : ownedWatch?.watch_id ?? null;
 
   useEffect(() => {
-    const token = watchTokenRef.current;
-    if (!activeWatchId || !token) {
+    const credential = watchCredential.current;
+    if (!activeWatchId || !credential) {
       setVideoStatus('Idle');
       return;
     }
 
     return playWatchVideo({
-      url: client.videoWebSocketUrl(),
-      token,
-      ownsWatch: () => watchTokenRef.current === token,
+      url: videoUrl,
+      token: credential.token,
+      ownsWatch: () => watchCredential.current === credential,
       drawFrame(frame) {
         const canvas = canvasRef.current;
         if (!canvas) return;
@@ -195,7 +220,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
       },
       setStatus: setVideoStatus,
     });
-  }, [client, activeWatchId]);
+  }, [videoUrl, activeWatchId]);
 
   const handleStartShare = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -242,9 +267,9 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
     setActionError(null);
     setBusy(true);
     try {
-      const next = await client.startWatch({ session_id: sessionId });
-      if (next.watch_token) {
-        watchTokenRef.current = next.watch_token;
+      const { watch_token, ...next } = await client.startWatch({ session_id: sessionId });
+      if (watch_token && next.watch?.watch_id) {
+        setWatchCredential({ id: next.watch.watch_id, token: watch_token });
       }
       setAppState(next);
       onSelectAppView('watch');
@@ -255,23 +280,34 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
     }
   };
 
-  const handleLeaveWatch = async () => {
-    const watchId = appState?.watch?.watch_id;
-    const token = watchTokenRef.current;
-    if (!watchId || !token) return;
+  const leavingWatch = useRef<WatchCredential | null>(null);
+  const handleLeaveWatch = useCallback(async () => {
+    const credential = watchCredential.current;
+    if (!credential || credential.id !== ownedWatch?.watch_id || leavingWatch.current === credential) return;
+    leavingWatch.current = credential;
     setActionError(null);
     setBusy(true);
     try {
-      const next = await client.stopWatch(watchId, token);
-      watchTokenRef.current = null;
-      setAppState(next);
-      await refresh();
+      const next = await client.stopWatch(credential.id, credential.token);
+      if (watchCredential.current === credential) {
+        setWatchCredential(null);
+        setAppState(next);
+        await refresh();
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
+      if (err instanceof RealBackendError && (err.category === 'unauthorized' || err.category === 'not_found')) {
+        await refresh();
+      }
     } finally {
+      leavingWatch.current = null;
       setBusy(false);
     }
-  };
+  }, [client, ownedWatch?.watch_id, refresh, setWatchCredential]);
+
+  useEffect(() => {
+    if (ownedWatch?.finished) void handleLeaveWatch();
+  }, [ownedWatch?.finished, handleLeaveWatch]);
 
   const handlePublishProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -881,7 +917,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                   : 'No active watch session. Choose a live stream in Browse.'}
               </p>
             </div>
-            {appState?.watch && (
+            {ownedWatch && (
               <button
                 type="button"
                 disabled={busy}

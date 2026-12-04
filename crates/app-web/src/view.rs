@@ -53,6 +53,9 @@ pub struct AppStateView {
     /// holds it owns that watch (see `ownership`); `session_id` is not authority.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watch_token: Option<crate::ownership::WatchToken>,
+    /// Whether the bearer supplied on GET /api/state owns the reported watch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_owned: Option<bool>,
 }
 
 /// Classify a stop/finish error for [`AppStateView::last_error_kind`]. Downcasts to the
@@ -108,6 +111,7 @@ impl AppStateView {
             last_notice: None,
             diag: None,
             watch_token: None,
+            watch_owned: None,
         }
     }
 

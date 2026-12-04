@@ -297,3 +297,33 @@ test("a connecting watch says it is taking a while only after a moment, and prom
   assert.equal(ui.videoNote("live", "decoding", 5, false, 99999), "");
   assert.match(ui.videoNote("live", "decoding", 5, true), /No video is arriving/);
 });
+
+test("the watch credential survives a reload within its tab and can be cleared", () => {
+  const owner = new Map();
+  const otherTab = new Map();
+  const useTab = (values) => {
+    global.window = { sessionStorage: {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, value),
+      removeItem: (key) => values.delete(key),
+    } };
+  };
+  const credential = { id: "efd77175-567b-4f62-934f-fdc0a847dfee", token: "ab".repeat(32) };
+  try {
+    useTab(owner);
+    ui.storeWatchCredential(credential);
+    useTab(otherTab);
+    assert.equal(ui.readWatchCredential(), null);
+    useTab(owner);
+    assert.deepEqual(ui.readWatchCredential(), credential);
+    ui.storeWatchCredential(null);
+    assert.equal(ui.readWatchCredential(), null);
+    ui.storeWatchCredential({ id: credential.id, token: "malformed" });
+    assert.equal(ui.readWatchCredential(), null);
+    Object.defineProperty(window, "sessionStorage", { get() { throw new Error("storage disabled"); } });
+    assert.equal(ui.readWatchCredential(), null);
+    assert.doesNotThrow(() => ui.storeWatchCredential(credential));
+  } finally {
+    delete global.window;
+  }
+});

@@ -737,6 +737,8 @@ owner can stop it or keep it alive.
   reloaded page that lost its token, an old proxy's leftovers - no longer keeps an orphaned watch
   alive. A watch not started over HTTP (in-process use) has no owner, so it has no video socket
   (see below) and keeps the earlier any-contact watchdog rule.
+  The response reports `watch_owned` when an Authorization header is supplied. Diagnostics
+  report the ages of general page contact and authenticated owner contact separately.
 * **The video socket is authenticated before the upgrade.** `GET /api/watch/video` requires the
   active watch's token in `Sec-WebSocket-Protocol` (as above). Missing or malformed -> `401`;
   well-formed but not the active watch's (wrong, a previous watch's, a stopped watch's, or no
@@ -749,5 +751,6 @@ owner can stop it or keep it alive.
 * Ownership lives in this process, not in a proxy: a dev proxy that restarts forgets nothing, and
   the page that started the watch can still stop it with the token it holds. If the owner itself
   disappears (browser killed, token lost), the watchdog ends the watch after its idle limit.
-* Clients keep the token in memory only and should send a best-effort
-  `fetch(..., { keepalive: true })` stop on `pagehide`; the watchdog remains the fallback.
+* Browser clients store the grant in the owning tab's session storage. On reload they validate it
+  with authenticated state polling and reopen video on the same watch. Leave and loss of ownership
+  clear the grant. Closing the browser leaves cleanup to the watchdog.

@@ -538,11 +538,16 @@ async fn post_share_via_http_reaches_live_and_stop_drains_it() {
 #[tokio::test]
 async fn post_share_advertises_the_configured_address_with_the_publisher_identity() {
     let _port = SHARE_PORT.lock().await;
+    let bind = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let advertised = SocketAddr::new(crate::config::DEFAULT_MEDIA_BIND.ip(), bind.port());
     let publisher = ready_app().await;
     let directory = publisher.node().directory().as_agent("bob");
     let handle = AppHandle {
-        media_bind: "0.0.0.0:4443".parse().unwrap(),
-        media_advertise: Some(crate::config::DEFAULT_MEDIA_BIND),
+        media_bind: bind,
+        media_advertise: Some(advertised),
         synthetic_profile: crate::config::SyntheticProfile::Compact,
         ..AppHandle::new(publisher)
     };
@@ -558,7 +563,7 @@ async fn post_share_advertises_the_configured_address_with_the_publisher_identit
         .discover_endpoint(&"alice".into())
         .await
         .unwrap();
-    assert_eq!(endpoint.address, "127.0.0.1:4443");
+    assert_eq!(endpoint.address, advertised.to_string());
     let viewer_handle = AppHandle::new(viewer);
     let viewer = router(viewer_handle.clone());
     let watch = post(
@@ -4912,17 +4917,25 @@ mod soak {
                 "attach {i}: closing must not end the Watch"
             );
         }
-        // Nobody is reading now: the queue fills, then drops its oldest, and stays bounded.
+        // Let more than a full queue of video arrive with no browser attached.
+        let queue = v.handle.app.lock().await.encoded_video_queue().unwrap();
+        let before = queue.media_snapshot();
+        let target = before.objects_received + before.queue_capacity as u64 + 1;
         tokio::time::timeout(Duration::from_secs(30), async {
-            while res(&v).await.encoded_queue_dropped == 0 {
+            while queue.media_snapshot().objects_received < target {
+                assert!(
+                    queue.is_empty(),
+                    "an absent browser must not fill the queue"
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("an unread queue never started dropping its oldest items");
+        .expect("subscriber stopped receiving when the video socket closed");
         let unread = res(&v).await;
-        assert!(
-            unread.encoded_queue_depth <= unread.encoded_queue_capacity,
+        assert_eq!(unread.encoded_queue_depth, 0, "{unread:?}");
+        assert_eq!(
+            unread.encoded_queue_dropped, before.queue_dropped,
             "{unread:?}"
         );
         // ...and a replacement socket attaches normally afterwards.
@@ -4939,7 +4952,7 @@ mod soak {
         stop_watch(&v).await;
         settle(&v, baseline, "after churn").await;
         eprintln!(
-            "SOAK socket churn: attaches={} queue depth<=cap ({}/{}) dropped={}",
+            "SOAK socket churn: attaches={} detached queue depth={}/{} dropped={}",
             CHURN + 1,
             unread.encoded_queue_depth,
             unread.encoded_queue_capacity,
@@ -5284,7 +5297,7 @@ mod ownership {
 
         // The OWNER polling with its token keeps the watch (a hidden tab's timers included).
         for _ in 0..25 {
-            post_get_bearer(&v, &tok).await;
+            assert_eq!(get_as_owner(&v, &tok).await["watch_owned"], true);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(
@@ -5313,7 +5326,7 @@ mod ownership {
         publ.finish_share().await.unwrap();
     }
 
-    async fn post_get_bearer(v: &private_sessions::Viewer, token: &str) {
+    async fn get_as_owner(v: &private_sessions::Viewer, token: &str) -> Value {
         let res = v
             .router
             .clone()
@@ -5327,6 +5340,8 @@ mod ownership {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        json_body(res).await
     }
 
     type WsErr = tokio_tungstenite::tungstenite::Error;
@@ -5493,6 +5508,79 @@ mod ownership {
         );
 
         assert_eq!(stop(&v, &id, &tok).await.status(), StatusCode::OK);
+        server.abort();
+        publ.request_stop();
+        publ.finish_share().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refreshing_an_owner_reuses_its_watch_and_starts_video_at_a_fresh_keyframe() {
+        let (_ak, alice) = keypair(1);
+        let (bk, bob) = keypair(2);
+        let dir = InMemoryPeerDirectory::new(alice.clone());
+        let (mut publ, sid) = publisher(&dir, &alice, "ws-refresh", AccessConfig::Public).await;
+        let v = viewer(&dir, bk, &bob).await;
+        let (addr, server) = serve(&v.router).await;
+        let (id, token) = start(&v, &sid.to_string()).await;
+        let mut old = ws_connect_as(&v.handle, addr).await;
+        first_keyframe(&mut old).await;
+        old.close(None).await.unwrap();
+        drop(old);
+
+        let queue = v.handle.app.lock().await.encoded_video_queue().unwrap();
+        let before = queue.media_snapshot().objects_received;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while v.handle.liveness.video_sockets_open() > 0
+                || queue.media_snapshot().objects_received < before + 3
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the subscriber kept receiving with no browser attached");
+        assert!(
+            queue.is_empty(),
+            "a detached browser must not leave a backlog"
+        );
+        let edge = queue.media_snapshot().media_time_ms;
+        let last_received = queue.media_timings().last().unwrap().media_ts_ms;
+
+        let foreign = state(&v).await;
+        assert_eq!(foreign["watch"]["watch_id"], id);
+        assert!(foreign.get("watch_owned").is_none());
+        assert!(foreign.get("watch_token").is_none());
+        assert_eq!(
+            get_as_owner(&v, &"0".repeat(64)).await["watch_owned"],
+            false
+        );
+        let restored = get_as_owner(&v, &token).await;
+        assert_eq!(restored["watch_owned"], true);
+        assert_eq!(restored["watch"]["watch_id"], id);
+        assert!(restored.get("watch_token").is_none());
+
+        let mut refreshed = try_ws(addr, Some(&token)).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match refreshed.next().await {
+                    Some(Ok(WsMessage::Binary(bytes))) if bytes[0] == 1 => break bytes,
+                    Some(Ok(_)) => {}
+                    other => panic!("socket closed before the first refreshed frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("refreshed socket never received media");
+        assert_eq!(
+            first[1] & 1,
+            1,
+            "the first replacement frame must be a keyframe"
+        );
+        let ts = u64::from_be_bytes(first[6..14].try_into().unwrap());
+        assert!(ts > last_received, "stale frame {ts} at live edge {edge}");
+        assert_eq!(state(&v).await["watch"]["watch_id"], id);
+
+        assert_eq!(stop(&v, &id, &token).await.status(), StatusCode::OK);
+        assert_eq!(get_as_owner(&v, &token).await["watch_owned"], false);
         server.abort();
         publ.request_stop();
         publ.finish_share().await.unwrap();

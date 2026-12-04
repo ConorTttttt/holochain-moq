@@ -70,6 +70,7 @@ pub struct DiagView {
 #[derive(Debug, Serialize, PartialEq)]
 pub struct LivenessView {
     pub last_page_contact_age_ms: u64,
+    pub last_owner_contact_age_ms: Option<u64>,
     pub video_sockets_open: usize,
 }
 
@@ -354,6 +355,10 @@ pub fn diagnostics<D: SessionDirectory + Send + Sync + 'static>(
         app_state: crate::view::AppStateView::from_app(app).state,
         liveness: LivenessView {
             last_page_contact_age_ms: handle.liveness.since_seen().as_millis() as u64,
+            last_owner_contact_age_ms: handle
+                .registry()
+                .owner_idle_for()
+                .map(|age| age.as_millis() as u64),
             video_sockets_open: handle.liveness.video_sockets_open(),
         },
         current_share: lc.current(OpKind::Share).as_ref().map(OpView::from),
@@ -380,6 +385,7 @@ pub fn log_failure_snapshot<D: SessionDirectory + Send + Sync + 'static>(
         app_state = crate::view::AppStateView::from_app(app).state,
         connection = ?app.watch_connection_state(),
         last_page_contact_age_ms = handle.liveness.since_seen().as_millis() as u64,
+        last_owner_contact_age_ms = ?handle.registry().owner_idle_for().map(|age| age.as_millis() as u64),
         video_sockets_open = handle.liveness.video_sockets_open(),
         snapshot = %snap.to_log_line(),
         "diagnostic snapshot"
