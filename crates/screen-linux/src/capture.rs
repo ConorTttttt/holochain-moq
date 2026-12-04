@@ -71,16 +71,17 @@ impl ScreenConfig {
     fn convert_args(&self, args: &mut Vec<String>, wayland: bool) {
         args.extend(["!", "videoconvert", "!", "videoscale", "!", "videorate"].map(String::from));
         let mut caps = format!(
-            "video/x-raw,format=I420,width={},height={}",
-            self.width, self.height
+            "video/x-raw,format=I420,width={},height={},framerate={}/1",
+            self.width, self.height, self.fps
         );
         if wayland {
-            // A compositor may only send a buffer when content changes. Keep
-            // timestamps and cap the rate without generating repeated content.
+            // GNOME can advertise 0/1 (variable rate). Fix the output rate so
+            // videorate cannot guess it from the first two frames and cause
+            // pipewiresrc to disconnect while renegotiating the live stream.
+            // Drop early frames without filling gaps in compositor updates.
+            args.push("drop-only=true".into());
             args.push(format!("max-rate={}", self.fps));
             caps.push_str(",pixel-aspect-ratio=1/1");
-        } else {
-            caps.push_str(&format!(",framerate={}/1", self.fps));
         }
         args.extend(["!".into(), caps]);
         args.extend(["!", "fdsink", "fd=1"].map(String::from));
@@ -431,9 +432,72 @@ mod tests {
 
         let args = ScreenConfig::default().pipewire_args(42).join(" ");
         assert!(args.starts_with("-q pipewiresrc fd=0 path=42 on-disconnect=eos"));
-        assert!(args.contains("videorate max-rate=15"));
-        assert!(args.contains("video/x-raw,format=I420,width=1280,height=720"));
+        assert!(args.contains("videorate drop-only=true max-rate=15"));
+        assert!(args.contains("video/x-raw,format=I420,width=1280,height=720,framerate=15/1"));
         assert!(args.ends_with("fdsink fd=1"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_variable_rate_input_is_limited_without_repeating_frames() {
+        for element in [
+            "videotestsrc",
+            "capssetter",
+            "videoconvert",
+            "videoscale",
+            "videorate",
+            "fdsink",
+        ] {
+            if !Command::new("gst-inspect-1.0")
+                .arg(element)
+                .output()
+                .is_ok_and(|output| output.status.success())
+            {
+                eprintln!("skipping variable-rate GStreamer test: {element} unavailable");
+                return;
+            }
+        }
+        let config = ScreenConfig {
+            width: 320,
+            height: 240,
+            ..ScreenConfig::default()
+        };
+        let frame_len = 320 * 240 * 3 / 2;
+
+        // Present compositor-style variable-rate caps with either continuous
+        // motion or sparse updates. The original pipeline guessed a new rate
+        // from the first two buffers, then exceeded the limit at 30 FPS.
+        for (input_fps, expected_frames) in [(30, 45), (5, 90)] {
+            let mut args = ["-q", "videotestsrc", "num-buffers=90", "pattern=ball", "!"]
+                .map(String::from)
+                .to_vec();
+            args.push(format!(
+                "video/x-raw,format=BGRA,width=640,height=480,framerate={input_fps}/1"
+            ));
+            args.extend(
+                [
+                    "!",
+                    "capssetter",
+                    "caps=video/x-raw,framerate=0/1,max-framerate=30/1",
+                ]
+                .map(String::from),
+            );
+            config.convert_args(&mut args, true);
+
+            let output = Command::new("gst-launch-1.0").args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout.len(), expected_frames * frame_len);
+            assert!(
+                output
+                    .stdout
+                    .chunks_exact(frame_len)
+                    .any(|frame| frame != &output.stdout[..frame_len])
+            );
+        }
     }
 
     #[tokio::test]

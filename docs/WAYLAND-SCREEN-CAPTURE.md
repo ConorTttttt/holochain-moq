@@ -28,14 +28,51 @@ export HOLOCHAIN_MOQ_SVT_IN_FLIGHT=1
 cargo build --release --locked -p holochain-moq-app-web
 ```
 
-Use `target/release/holochain-moq-app-web` with the existing launch flags. For a local capture and encoder check that does not start a conductor or publish a share, run the following from the same desktop terminal and select a test window. Move its contents continuously during the sample.
+Use `target/release/holochain-moq-app-web` with the existing launch flags.
+
+## Local GNOME acceptance
+
+From the candidate checkout, use a terminal in the actual GNOME Wayland session. Build the candidate once, then select a monitor and a single window in the two separate runs. Keep non-sensitive content moving continuously for each 30-second sample. The benchmark does local capture and AV1 encoding without a conductor or a network share.
 
 ```bash
-cargo run --release --locked -p holochain-moq-screenshare --bin media-bench -- \
-  --source screen --width 1280 --height 720 --fps 15 --seconds 30 --json
+cache=/mnt/holochain/build-cache/moq-wayland
+export TMPDIR="$cache/tmp" CARGO_TARGET_DIR="$cache/target"
+export HOLOCHAIN_MOQ_AV1_ENCODER=svt HOLOCHAIN_MOQ_SVT_IN_FLIGHT=1
+mkdir -p "$TMPDIR" "$cache/logs"
+cargo +1.99.0 build --release --locked -p holochain-moq-screenshare --bin media-bench
+
+for selection in monitor window; do
+  printf 'Choose a %s in the GNOME picker.\n' "$selection"
+  GST_DEBUG_NO_COLOR=1 GST_DEBUG='pipewiresrc:6,pipewirepool:5,videorate:5' \
+    PIPEWIRE_DEBUG=3 "$CARGO_TARGET_DIR/release/media-bench" \
+    --source screen --width 1280 --height 720 --fps 15 --seconds 30 --json \
+    >"$cache/logs/wayland-$selection.json" 2>"$cache/logs/wayland-$selection.stderr"
+  printf '%s exit status %s\n' "$selection" "$?"
+done
 ```
 
-If the picker fails, verify the session environment and inspect `journalctl --user -u xdg-desktop-portal -u xdg-desktop-portal-gnome -u pipewire` as the logged-in user. Check the publisher's stderr for GStreamer errors. A screen request on Wayland always uses the portal, even when XWayland sets `DISPLAY`. X11 sessions use `ximagesrc` with the configured display. Synthetic is a separately selected source.
+Record the candidate SHA, selected source, capture and encode FPS, encoded frame count, dropped frames and end reason. Check stderr for SVT-AV1 initialization, the PipeWire node and buffer type, and whether `pipewiresrc` renegotiates after receiving frames. Expected results are moving 1280×720 content and approximately 15 FPS during continuous updates. Verify visible motion in the viewer during the paired test. A static source may deliver fewer frames.
+
+Run the same benchmark again and dismiss the picker. It should report cancellation and leave no capture process or sharing indicator. For revocation, grant a source, then stop sharing from GNOME's indicator while the benchmark is running. Expect a terminal capture error, removal of the indicator and exit of the GStreamer child. Finally, let an approved run reach its duration and check the same cleanup. Preserve the separate stderr logs for each case.
+
+If the picker fails, verify the session environment and inspect `journalctl --user -u xdg-desktop-portal -u xdg-desktop-portal-gnome -u pipewire`. A screen request on Wayland always uses the portal, even when XWayland sets `DISPLAY`. X11 sessions use `ximagesrc` with the configured display. Synthetic is a separately selected source.
+
+## PipeWire negotiation failure and regression
+
+The Ubuntu 26.04.1 failure trace from `74e5a581ec2129ad8f0edf107f11a9aca7263a0c` shows that GStreamer 1.28.2 connected to the portal's selected node 66 over its inherited PipeWire 1.6.2 connection. It negotiated progressive 3840×2160 BGRA at variable rate (`0/1`, maximum `30/1`) and received eight 33,177,600-byte MemFd buffers. That stream reached the streaming state and dequeued two frames. The GNOME parent-window warning occurred during portal setup and the subsequent grant delivered frames.
+
+At 166.7 ms, downstream caps changed from `0/1` to `20000/827`, which matches the first two frame timestamps about 41.35 ms apart. At 170.7 ms, `pipewiresrc` disconnected to renegotiate. Buffer teardown under `on-disconnect=eos` sent EOS downstream. The reconnect was still in `connecting` when GStreamer set the source to flushing at 171.5 ms. `wait_negotiated` returned an error from that flushing path. The trace has no PipeWire stream-state transition to `error`. Initial buffer allocation and the inherited connection had already succeeded before the rate change.
+
+GStreamer 1.28.2's `videorate` guesses a rate from the first two timestamps when the output caps allow variable rate, then requests upstream reconfiguration. PipeWire 1.6.2's GStreamer source reconnects when its peer caps change and emits EOS when that disconnect removes its buffers. Fixing the output caps at the requested rate removes the startup guess. Explicit drop-only mode discards early frames and allows gaps when updates are sparse. The physical failure used system memory through MemFd and required no DMA-BUF modifiers. [GStreamer videorate 1.28.2](https://raw.githubusercontent.com/GStreamer/gstreamer/1.28.2/subprojects/gst-plugins-base/gst/videorate/gstvideorate.c) · [PipeWire GStreamer source 1.6.2](https://raw.githubusercontent.com/PipeWire/pipewire/1.6.2/src/gst/gstpipewiresrc.c)
+
+Reproduce the negotiation sequence with a private PipeWire daemon and a moving BGRA test source that advertises `0/1`. The script needs `dbus-run-session`, PipeWire tools, WirePlumber, Python 3, jq and the GStreamer debug plugin for `capssetter`.
+
+```bash
+TMPDIR=/mnt/holochain/build-cache/moq-wayland/tmp \
+  dbus-run-session -- scripts/live-qa/wayland-pipewire-negotiation.sh
+```
+
+The minimal capture, conversion and scaling stages succeed. With the original rate element, the isolated stream disconnects after guessing a new rate, both with and without the input format list. The repaired pipeline produces about 45 distinct packed 1280×720 I420 frames from 90 source frames. The Rust regression also exercises sparse input and checks that it produces one output frame per update.
 
 ## Capture architecture and resource lifecycle
 
@@ -50,7 +87,7 @@ ScreenSource::open
 
 - Subscribe to each `Request.Response` before issuing its method call, using the path derived from the connection's unique bus name and request token. Subscribe to `Session.Closed` before requesting the session. User dismissal, explicit denial, portal failure and loss of the portal owner surface as errors. Portal response code 2 groups miscellaneous failures and can include a backend rejection.
 - Request a single monitor or window from the supported types. Each share obtains a fresh grant. The application supplies no restore token and requests no persistent permission. The picker uses an empty parent-window handle because the application server and CLI have no native parent window.
-- Require exactly one node from `Start`. Pass the scoped remote descriptor to GStreamer through the child's stdin and pass the numeric node ID through `pipewiresrc path`. This avoids a global PipeWire connection and keeps the descriptor out of the app's other children. The source uses the shared packed-I420 reader and the existing two-frame, drop-oldest source queue. Fixed output dimensions protect the encoder from input size changes. The Wayland pipeline caps the delivered rate and preserves the compositor's event-driven delivery when content is static.
+- Require exactly one node from `Start`. Pass the scoped remote descriptor to GStreamer through the child's stdin and pass the numeric node ID through `pipewiresrc path`. This avoids a global PipeWire connection and keeps the descriptor out of the app's other children. The source uses the shared packed-I420 reader and the existing two-frame, drop-oldest source queue. Fixed output dimensions protect the encoder from input size changes. The Wayland pipeline uses fixed output-rate caps with drop-only frame selection, so sparse compositor updates stay sparse.
 - Wait for permission and a first converted frame before announcing a session. The picker has a two-minute timeout after the portal is discovered. First-frame startup has a ten-second timeout after the PipeWire connection is authorised. Stop and application shutdown can cancel an outstanding web screen request.
 - On portal closure, bus loss, PipeWire EOS or process failure, the source reports a terminal capture error and the existing share path ends its session. Frames already in the encoder or transport may drain. Drop stops and reaps GStreamer and joins the raw reader. The portal task closes a pending request and the session with bounded waits, then disconnects from D-Bus. The portal also reclaims grant state when the D-Bus client disappears. The GStreamer subprocess receives a parent-death signal on Linux.
 - The Linux-only D-Bus dependency lives in the capture crate. The standard Windows viewer uses the existing AV1 payload, TLS fingerprint and challenge-response admission. Capture setup touches neither the local control binds nor conductor state or DNA bundles.
@@ -59,7 +96,7 @@ ScreenSource::open
 
 ## Physical acceptance on Ubuntu and native Windows
 
-Use the same candidate SHA on both computers. Reuse each machine's own conductor identity and committed DNA bundles. On A, use `source=screen` with `access=allowed` and B's real agent key. Only bring up the existing scoped MoQ UDP listener on the LAN. A and B should each open the viewer controls on their own loopback URL.
+After the local GNOME monitor and window checks succeed, use the same candidate SHA on both computers. Reuse each machine's own conductor identity and committed DNA bundles. On A, use `source=screen` with `access=allowed` and B's real agent key. Only bring up the existing scoped MoQ UDP listener on the LAN. A and B should each open the viewer controls on their own loopback URL.
 
 | Case | Evidence to record | Status |
 | --- | --- | --- |
