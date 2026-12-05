@@ -21,6 +21,8 @@ pub struct ImpairmentConfig {
     pub jitter: Duration,
     /// Drop every Nth downstream packet (`Some(20)` = 5% deterministic loss).
     pub loss_every: Option<u64>,
+    /// Optional downstream bandwidth cap in bits per second (serializes packet pacing).
+    pub downstream_bits_per_second: Option<f64>,
     /// Maximum packets buffered in the downstream delay queue.
     pub max_queued_packets: usize,
 }
@@ -31,6 +33,7 @@ impl Default for ImpairmentConfig {
             latency: Duration::ZERO,
             jitter: Duration::ZERO,
             loss_every: None,
+            downstream_bits_per_second: None,
             max_queued_packets: 256,
         }
     }
@@ -49,6 +52,7 @@ pub struct PathStats {
     pub packets_dropped_blackout_upstream: u64,
     pub packets_dropped_queue_overflow: u64,
     pub queue_peak: usize,
+    pub max_queued_bytes: usize,
 }
 
 #[derive(Default)]
@@ -60,6 +64,7 @@ struct BlackoutState {
 pub struct ImpairedUdpProxy {
     pub addr: SocketAddr,
     stats: Arc<Mutex<PathStats>>,
+    #[allow(dead_code)]
     blackout: Arc<Mutex<BlackoutState>>,
     task: JoinHandle<()>,
 }
@@ -81,6 +86,8 @@ impl ImpairedUdpProxy {
             let mut req_buf = vec![0u8; 65_536];
             let mut resp_buf = vec![0u8; 65_536];
             let mut pending: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+            let mut queued_bytes: usize = 0;
+            let mut last_due = Instant::now();
             let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
 
             loop {
@@ -95,6 +102,7 @@ impl ImpairedUdpProxy {
                         }
                     } => {
                         if let Some((_, packet)) = pending.pop_front() {
+                            queued_bytes = queued_bytes.saturating_sub(packet.len());
                             if let Some(peer) = client {
                                 let down_blackout = task_blackout.lock().unwrap().downstream;
                                 if down_blackout {
@@ -140,7 +148,10 @@ impl ImpairedUdpProxy {
                             task_stats.lock().unwrap().packets_dropped_loss += 1;
                             continue;
                         }
-                        if cfg.latency.is_zero() && cfg.jitter.is_zero() {
+                        if cfg.latency.is_zero()
+                            && cfg.jitter.is_zero()
+                            && cfg.downstream_bits_per_second.is_none()
+                        {
                             if let Some(peer) = client {
                                 if front.send_to(&resp_buf[..len], peer).await.is_ok() {
                                     let mut s = task_stats.lock().unwrap();
@@ -165,17 +176,24 @@ impl ImpairedUdpProxy {
                             let max_us = cfg.jitter.as_micros().max(1) as u64;
                             Duration::from_micros(val % max_us)
                         };
-                        let release = Instant::now() + cfg.latency + jitter_delay;
-                        // Keep release order non-decreasing to avoid artificial proxy-only reordering
-                        // when latency + jitter is configured, or insert in order.
-                        let release = pending
-                            .back()
-                            .map_or(release, |(last, _)| release.max(*last));
+                        let transmit = cfg
+                            .downstream_bits_per_second
+                            .filter(|bps| *bps > 0.0)
+                            .map_or(Duration::ZERO, |bps| {
+                                Duration::from_secs_f64(len as f64 * 8.0 / bps)
+                            });
+                        let release =
+                            (Instant::now() + cfg.latency + jitter_delay).max(last_due) + transmit;
+                        last_due = release;
                         pending.push_back((release, resp_buf[..len].to_vec()));
+                        queued_bytes += len;
                         let depth = pending.len();
                         let mut s = task_stats.lock().unwrap();
                         if depth > s.queue_peak {
                             s.queue_peak = depth;
+                        }
+                        if queued_bytes > s.max_queued_bytes {
+                            s.max_queued_bytes = queued_bytes;
                         }
                     }
                 }
@@ -190,6 +208,7 @@ impl ImpairedUdpProxy {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_blackout(&self, downstream: bool, upstream: bool) {
         let mut b = self.blackout.lock().unwrap();
         b.downstream = downstream;
