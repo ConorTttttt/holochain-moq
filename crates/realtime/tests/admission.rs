@@ -618,3 +618,88 @@ async fn multi_subscriber_isolation_allowed_viewer_unaffected_by_rejected_attack
     let srv = send_task.await.unwrap();
     srv.publication.finish(Duration::from_millis(50)).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_admitted_subscriber_cannot_bypass_revocation_on_reconnect() {
+    let (_pub_key, pub_agent) = keypair(40);
+    let (bob_key, bob_agent) = keypair(41);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+
+    let allowlist = Arc::new(std::sync::Mutex::new(vec![bob_agent.clone()]));
+    let access_list = allowlist.clone();
+    let dir = std::env::temp_dir().join(format!(
+        "moq-admission-slow-revoke-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&dir).unwrap();
+    let mut publication = MoqLivePublication::bind_with_access_control(
+        "127.0.0.1:0".parse().unwrap(),
+        &cert,
+        &key,
+        "alice",
+        "t",
+        Default::default(),
+        session_id,
+        pub_agent,
+        Arc::new(move || Some(access_list.lock().unwrap().clone())),
+    )
+    .unwrap();
+    let addr = publication.local_addr();
+
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let send_task = tokio::spawn(async move {
+        let mut i = 0u64;
+        let mut ticker = tokio::time::interval(Duration::from_millis(5));
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = ticker.tick() => {
+                    let _ = publication
+                        .send(bytes::Bytes::from(format!("private-frame-{i}")))
+                        .await;
+                    i += 1;
+                }
+            }
+        }
+        publication
+    });
+
+    // Bob connects while allowed and reads slowly enough to trigger stale-age eviction.
+    let mut bob_sub = try_join(
+        addr,
+        identity,
+        session_id,
+        Some(signer(bob_key.clone(), bob_agent.clone())),
+    )
+    .await
+    .expect("bob must be admitted initially");
+    let first = timeout(T, bob_sub.recv()).await.unwrap().unwrap().unwrap();
+    assert!(first.starts_with(b"private-frame-"));
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let second = timeout(T, bob_sub.recv()).await.unwrap().unwrap().unwrap();
+    assert!(second.starts_with(b"private-frame-"));
+    assert!(
+        bob_sub.overflow_dropped() > 0,
+        "slow admitted subscriber should have shed stale backlog"
+    );
+
+    // Revoke Bob from allowlist and drop his old session.
+    allowlist.lock().unwrap().clear();
+    drop(bob_sub);
+
+    // Any reconnect attempt by Bob must be refused with AdmissionRefused and 0 objects.
+    let revoked_err = refusal_of(
+        try_join(addr, identity, session_id, Some(signer(bob_key, bob_agent))).await,
+    )
+    .await;
+    assert!(
+        is_admission_refused(&revoked_err),
+        "revoked slow viewer must be refused on reconnect: {revoked_err:#}"
+    );
+
+    let _ = stop_tx.send(());
+    let publication = send_task.await.unwrap();
+    publication.finish(Duration::from_millis(50)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

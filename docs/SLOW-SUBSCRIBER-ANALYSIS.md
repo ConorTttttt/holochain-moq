@@ -26,11 +26,27 @@ Total delivered-frame staleness (`generated_now - delivered_seq`) decomposes int
 
 This is **not** a harmless test-only quirk and **not** an `ObjectQueue` leak: it demonstrates that end-to-end subscriber staleness is the **sum** of the application queue (`256`) PLUS the QUIC/MoQ transport's in-flight stream window (`~100`). Under sustained high object rates, a slow subscriber can experience staleness exceeding `SUBSCRIPTION_QUEUE_CAPACITY` by the full QUIC unidirectional stream concurrency window.
 
-## 3. Recommended Transport Remediation (Separate Branch: `fix/realtime-bounded-staleness`)
+## 3. Converged Remediation (Sprint 2.5: `fix/sprint25-bounded-staleness-integration`)
 
-Without weakening `live_fanout.rs` assertions or changing the media wire format:
+Without weakening any `live_fanout.rs` assertion or changing the media wire format or `Cargo.lock`:
 
-1. **Expose transport-vs-application staleness metrics:** Record `objects_received` and `queue_depth` (`SubscriptionStats`) alongside frame timestamps so diagnostics can separate `ObjectQueue` depth from QUIC in-flight lag.
-2. **Bound Quinn unidirectional stream concurrency / receive window** in `moq_native_ietf::quic::Config` (or `crates/realtime` transport config) to a tighter live-media budget (e.g., `max_concurrent_uni_streams` sized to active tracks + recovery headroom rather than 100), OR:
-3. **Skip stale subgroups in `forward_subgroups`:** When a newer `group_id` is already available on `SubgroupsReader::latest()`, stop draining an old stalled subgroup stream (reset/drop `SubgroupReader`) so head-of-line QUIC stream FIN waits cannot accumulate behind live.
-4. **Do not weaken `live_fanout.rs`:** Keep the existing `SUBSCRIPTION_QUEUE_CAPACITY + 100` assertion intact as the acceptance gate for the separate transport branch.
+1. **Bounded ingress-time age eviction in `ObjectQueue` (`crates/realtime/src/subscribe.rs`):**
+   - Keep the existing object-count (`SUBSCRIPTION_QUEUE_CAPACITY = 256`) and byte (`SUBSCRIPTION_QUEUE_MAX_BYTES = 32 MiB`) caps.
+   - Add `SUBSCRIPTION_QUEUE_AGE = 500 ms`: once live reads have started (`has_read`) or the initial backlog has overflowed (`dropped > 0`), `ObjectQueue::push()` evicts oldest entries whose retained ingress age exceeds `500 ms` while always keeping the newest object.
+   - Preserve initial startup buffering for short streams before the first read (preserving deferred multi-viewer AV1 startup tests).
+   - Expose additive `MoqSubscription::queue_bytes()` and `MoqSubscription::stale_dropped()` (subset of `overflow_dropped()`) without altering `SubscriptionStats` or the Sprint 2 `EncodedVideoQueue` conservation law.
+2. **Sequential `forward_subgroups` preserved under pinned `moq-transport 0.16.2`:**
+   - Early `SubgroupReader` abandonment (tried on `fix/realtime-bounded-staleness` with a 100 ms stall grace) triggers `Err(ServeError::Cancel)` in `moq-transport 0.16.2` (`src/session/subscriber.rs:1374,1386`) when a delayed or retransmitted packet for an abandoned subgroup arrives over a lossy/delayed link.
+   - `moq-transport 0.16.2` (and `0.16.4`) propagates that subgroup-local cancellation as a terminal session error, killing the entire subscription (`0/4` impaired-path passes on locked `0.16.2` vs `4/4` with the local backport patch).
+   - Per Sprint 2.5 Gate B decision, `forward_subgroups` remains sequential while `moq-transport 0.16.2` is pinned in `Cargo.lock`, preserving impaired-path resilience (`network_impairment.rs`) alongside `ObjectQueue` age bounding.
+   - The unapplied upstream reference backport is preserved at [patches/moq-transport-0.16.2-subgroup-cancellation.patch](../patches/moq-transport-0.16.2-subgroup-cancellation.patch), and full Sprint 2.5 verification results are recorded in [docs/sprint25/TRANSPORT-CONVERGENCE.md](sprint25/TRANSPORT-CONVERGENCE.md).
+
+## 4. Reproducing Diagnostic Runs
+
+```bash
+cargo test --locked -p holochain-moq-realtime --test live_fanout \
+  a_persistently_slow_subscriber -- --nocapture
+```
+
+- Set `MOQ_FANOUT_TRACE=1` to include upstream `moq_transport` stream/subgroup trace events.
+- Set `MOQ_FANOUT_IMPAIRED=1` to route the slow subscriber through `ImpairedUdpProxy` (10 ms latency, 4 Mbit/s downstream pacing, 1% deterministic packet loss, 64-packet queue) while keeping the fast viewer direct.

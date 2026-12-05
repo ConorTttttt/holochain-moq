@@ -1,0 +1,20 @@
+--- a/src/session/subscriber.rs
++++ b/src/session/subscriber.rs
+@@ -1374 +1374,9 @@
+-            let mut object_writer = subgroup_writer.create(remaining_bytes, extension_headers)?;
++            // An older subgroup can lose its local reader when a newer one
++            // arrives first. Abandon only that stream. The owning track can
++            // still accept later groups.
++            let mut object_writer = match subgroup_writer.create(remaining_bytes, extension_headers)
++            {
++                Ok(writer) => writer,
++                Err(ServeError::Cancel) => return Ok(()),
++                Err(err) => return Err(err.into()),
++            };
+@@ -1386 +1394,5 @@
+-                object_writer.write(chunk)?;
++                match object_writer.write(chunk) {
++                    Ok(()) => {}
++                    Err(ServeError::Cancel) => return Ok(()),
++                    Err(err) => return Err(err.into()),
++                }
