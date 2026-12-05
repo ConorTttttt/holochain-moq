@@ -6274,3 +6274,6 @@ mod diagnostics_sprint2 {
         }
     }
 }
+
+#[path = "tests_sprint2_integration.rs"]
+mod tests_sprint2_integration;

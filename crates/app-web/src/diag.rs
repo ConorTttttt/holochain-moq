@@ -473,12 +473,12 @@ fn lease_status_view<D: SessionDirectory + Send + Sync + 'static>(
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     let state = match status.state {
-        holochain_moq_app::LeaseState::Active => "active",
-        holochain_moq_app::LeaseState::Renewing => "renewing",
-        holochain_moq_app::LeaseState::Retrying => "retrying",
-        holochain_moq_app::LeaseState::Failed => "failed",
-        holochain_moq_app::LeaseState::Cancelled => "cancelled",
-        holochain_moq_app::LeaseState::Expired => "expired",
+        holochain_moq_screenshare::LeaseState::Active => "active",
+        holochain_moq_screenshare::LeaseState::Renewing => "renewing",
+        holochain_moq_screenshare::LeaseState::Retrying => "retrying",
+        holochain_moq_screenshare::LeaseState::Failed => "failed",
+        holochain_moq_screenshare::LeaseState::Cancelled => "cancelled",
+        holochain_moq_screenshare::LeaseState::Expired => "expired",
     };
     Some(LeaseStatusView {
         state,
