@@ -382,6 +382,7 @@ where
 /// A JSON `{"error": "..."}` body with a normal HTTP status - never a backtrace or panic
 /// payload, always the same `Display` text (`{:#}`) `holochain-moq-app`'s own CLI already
 /// prints for the same underlying error.
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     message: String,

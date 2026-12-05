@@ -315,6 +315,60 @@ async fn share_stop_drains_the_session_before_reporting_ready() {
     assert!(session.ended_at.is_some());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn unattended_capture_failure_finalises_the_publisher() {
+    use crate::routes::share::{share_inner, ShareRequest};
+    use holochain_moq_app::{lifecycle::OpKind, AppState};
+    use std::time::Duration;
+
+    let _certs = SHARE_PORT.lock().await;
+    let handle = AppHandle {
+        media_bind: loopback(),
+        ..AppHandle::new(ready_app().await)
+    };
+    let op = handle
+        .lifecycle
+        .begin(OpKind::Share, "test capture termination");
+    let capture: Box<dyn VideoFrameSource> = Box::new(
+        SyntheticVideoFrameSource::new(64, 64, 30, u64::MAX)
+            .paced()
+            .fail_after(4, "capture subprocess exited"),
+    );
+    share_inner(
+        handle.clone(),
+        ShareRequest {
+            source: "screen".into(),
+            access: None,
+            allowed_agents: vec![],
+            title: None,
+        },
+        op.clone(),
+        async { Ok((ShareSource::Screen, capture)) },
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while handle.lifecycle.snapshot(&op).unwrap().terminal.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the publisher task never reported completion");
+
+    // No HTTP requests or browser polling have occurred since the share was started.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if matches!(handle.app.lock().await.state(), AppState::Ready { .. }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("media completed but the app stayed in Sharing");
+}
+
 #[tokio::test]
 async fn share_stop_with_nothing_active_is_a_bad_request() {
     let app = ready_app().await;

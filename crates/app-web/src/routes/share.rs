@@ -11,8 +11,9 @@ use crate::view::AppStateView;
 use axum::extract::State;
 use axum::Json;
 use holochain_moq_app::lifecycle::{OpId, OpKind};
-use holochain_moq_app::AccessConfig;
+use holochain_moq_app::{AccessConfig, ShareSource};
 use holochain_moq_node::SessionDirectory;
+use holochain_moq_video::VideoFrameSource;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -65,19 +66,26 @@ pub async fn post_share<D: SessionDirectory + Send + Sync + 'static>(
     // operation is visible as `share.requested` with no `http.lock_acquired`.
     let lifecycle = handle.lifecycle.clone();
     let op = lifecycle.begin(OpKind::Share, "POST /api/share");
+    let source = req.source.clone();
+    let profile = handle.synthetic_profile;
     detached_op(
         lifecycle,
         op.clone(),
         "share.failed",
-        share_inner(handle, req, op),
+        share_inner(handle, req, op, async move {
+            build_video_source(&source, profile).await
+        }),
     )
     .await
 }
 
-async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
+pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     handle: AppHandle<D>,
     req: ShareRequest,
     op: OpId,
+    capture: impl std::future::Future<
+        Output = Result<(ShareSource, Box<dyn VideoFrameSource>), ApiError>,
+    >,
 ) -> Result<Json<AppStateView>, ApiError> {
     // Validate the access choice BEFORE touching the app's state: a malformed request
     // must not be able to leave the app anywhere but `Ready`, and an unrecognized `access`
@@ -110,7 +118,6 @@ async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
         ));
     }
 
-    let capture = build_video_source(&req.source, handle.synthetic_profile);
     let result = if req.source == "screen" {
         // Keep the app's share reservation while awaiting OS permission. Stop and
         // shutdown can cancel the picker without waiting to acquire the app lock.
