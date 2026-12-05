@@ -147,6 +147,13 @@ class FakeAudioContext implements AudioContextLike {
   closed = false;
   resumeSucceeds = true;
   modulesAdded: string[] = [];
+  gainNodes: FakeGainNode[] = [];
+
+  createGain(): FakeGainNode {
+    const node = new FakeGainNode();
+    this.gainNodes.push(node);
+    return node;
+  }
 
   readonly audioWorklet = {
     addModule: async (url: string) => {
@@ -167,6 +174,20 @@ class FakeAudioContext implements AudioContextLike {
   async close(): Promise<void> {
     this.state = 'closed';
     this.closed = true;
+  }
+}
+
+class FakeGainNode {
+  gain = { value: 1 };
+  connectedTo: unknown = null;
+  disconnected = false;
+
+  connect(destination: unknown): void {
+    this.connectedTo = destination;
+  }
+
+  disconnect(): void {
+    this.disconnected = true;
   }
 }
 
@@ -266,6 +287,108 @@ function validPacket(epoch: number, seq: bigint, startSample: bigint): Uint8Arra
 }
 
 describe('WatchAudioController lifecycle, auth, backpressure, and teardown', () => {
+  it('controls local output gain without activating playback and restores volume on unmute', async () => {
+    const h = createHarness();
+    assert.equal(h.controller.setVolume(0.25), 0.25);
+    assert.equal(h.sockets.length, 0);
+    await h.controller.unmute();
+    h.sockets[0].emitBinary(validConfig(1, 2n, true));
+    await new Promise((r) => setImmediate(r));
+
+    const firstGain = h.ctx.gainNodes[0];
+    assert.equal(h.worklets[0].connectedTo, firstGain);
+    assert.equal(firstGain.connectedTo, h.ctx.destination);
+    assert.equal(firstGain.gain.value, 0.25);
+    assert.equal(h.controller.setVolume(2), 1);
+    assert.equal(h.controller.setVolume(-1), 0);
+    assert.equal(h.controller.setVolume(Number.NaN), 0);
+
+    h.controller.setVolume(0.5);
+    h.controller.mute();
+    assert.equal(firstGain.gain.value, 0);
+    h.controller.setVolume(0.75);
+    assert.equal(firstGain.gain.value, 0);
+    assert.equal(h.sockets.length, 1);
+
+    await h.controller.unmute();
+    h.sockets[1].emitBinary(validConfig(2, 3n, true));
+    await new Promise((r) => setImmediate(r));
+
+    const secondGain = h.ctx.gainNodes[1];
+    assert.equal(firstGain.disconnected, true);
+    assert.equal(secondGain.gain.value, 0.75);
+    h.controller.dispose();
+    assert.equal(secondGain.disconnected, true);
+  });
+
+  it('shares a pending worklet module load and connects only the latest audio configuration', async () => {
+    const h = createHarness();
+    let resolveLoad!: () => void;
+    const pending = new Promise<void>((resolve) => { resolveLoad = resolve; });
+    h.ctx.audioWorklet.addModule = (url: string) => {
+      h.ctx.modulesAdded.push(url);
+      return pending;
+    };
+    await h.controller.unmute();
+    h.sockets[0].emitBinary(validConfig(1, 2n, false));
+    await new Promise((r) => setImmediate(r));
+    h.sockets[0].emitBinary(validConfig(2, 3n, true));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.worklets.length, 0);
+    assert.equal(h.ctx.modulesAdded.length, 1);
+
+    resolveLoad();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.worklets.length, 1);
+    assert.equal(h.decoders.length, 1);
+    assert.equal(h.controller.getTelemetry().audio_generation, 3);
+    h.controller.dispose();
+  });
+
+  it('ignores a superseded resume result across mute and a newer unmute', async () => {
+    for (const rejectOldResume of [false, true]) {
+      const h = createHarness();
+      let finishOldResume!: () => void;
+      const pending = new Promise<void>((resolve, reject) => {
+        finishOldResume = rejectOldResume ? () => reject(new Error('old gesture')) : resolve;
+      });
+      const resume = h.ctx.resume.bind(h.ctx);
+      h.ctx.resume = () => pending;
+      const oldAttempt = h.controller.unmute();
+      await new Promise((r) => setImmediate(r));
+      h.controller.mute();
+
+      h.ctx.resume = resume;
+      await h.controller.unmute();
+      assert.equal(h.sockets.length, 1);
+      finishOldResume();
+      await oldAttempt;
+
+      assert.equal(h.sockets.length, 1);
+      assert.equal(h.controller.isMuted(), false);
+      assert.equal(h.controller.getState(), 'connecting');
+      h.controller.dispose();
+    }
+  });
+
+  it('handles an audio context rejection while capability probing is still pending', async () => {
+    const env = makeSupportedEnv();
+    let finishProbe!: () => void;
+    const probe = new Promise<{ supported: boolean }>((resolve) => {
+      finishProbe = () => resolve({ supported: true });
+    });
+    env.AudioDecoder!.isConfigSupported = () => probe;
+    const h = createHarness({ env });
+    h.ctx.resume = async () => { throw new Error('gesture required'); };
+    const attempt = h.controller.unmute();
+    await new Promise((r) => setImmediate(r));
+    finishProbe();
+    await attempt;
+    assert.equal(h.controller.getState(), 'autoplay_suspended');
+    assert.equal(h.sockets.length, 0);
+    h.controller.dispose();
+  });
+
   it('starts muted, offers moq-watch.v1 + token subprotocol on unmute, and configures raw Opus without description', async () => {
     const h = createHarness();
     assert.equal(h.controller.getState(), 'muted');

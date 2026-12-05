@@ -25,6 +25,8 @@ export interface WatchAudioControlsProps {
   telemetry: BrowserAudioTelemetry | null;
   isMuted: boolean;
   canUnmute: boolean;
+  volume: number;
+  changeVolume: (volume: number) => void;
   unmute: () => Promise<void>;
   mute: () => void;
   retry: () => Promise<void>;
@@ -53,8 +55,10 @@ export function useWatchAudio({
 
   const [state, setState] = useState<BrowserAudioState>('muted');
   const [telemetry, setTelemetry] = useState<BrowserAudioTelemetry | null>(null);
+  const [volume, setVolume] = useState(1);
 
   useEffect(() => {
+    setVolume(1);
     if (!watchId || !token) {
       controllerRef.current?.dispose();
       controllerRef.current = null;
@@ -92,6 +96,11 @@ export function useWatchAudio({
     controllerRef.current?.mute();
   }, []);
 
+  const changeVolume = useCallback((value: number) => {
+    const controller = controllerRef.current;
+    if (controller) setVolume(controller.setVolume(value));
+  }, []);
+
   const retry = useCallback(async () => {
     await controllerRef.current?.unmute();
   }, []);
@@ -114,6 +123,8 @@ export function useWatchAudio({
     telemetry,
     isMuted,
     canUnmute,
+    volume,
+    changeVolume,
     unmute,
     mute,
     retry,
