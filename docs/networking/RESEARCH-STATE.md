@@ -5,11 +5,11 @@ Starting commit (verified): 64508d71b47f87fef64317ac9066e4241cfcf34c
 Date started: 2026-12-05
 
 ## Preflight (Stage 0) — COMPLETE
-- Workspace /mnt/holochain/moq-internet-architecture, branch and SHA verified.
+- Research worktree, branch and SHA verified.
 - Five agents configured read-only (tools limited to Read/Grep/Glob/Web*):
   auditor (haiku), protocol-researcher (sonnet), relay-architect (sonnet),
   scalability-analyst (sonnet), security-reviewer (opus).
-- Sprint 2.5 runs in separate worktrees (/mnt/holochain/build-cache/moq-sprint25/*): not touched.
+- Sprint 2.5 runs in separate worktrees (separate local worktrees): not touched.
 - Restrictions: no builds/tests, no conductors, no encoders, no benchmarks, no production code/DNA changes.
 
 ## Stage status
