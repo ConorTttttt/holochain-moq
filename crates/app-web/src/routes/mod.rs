@@ -42,6 +42,8 @@ pub struct AppHandle<D: SessionDirectory + Send + Sync + 'static> {
     /// Who owns the active watch (its id, token hash, and owner-attendance clock); see
     /// [`crate::ownership`]. A std mutex, held only for short, non-awaiting sections.
     pub watches: Arc<std::sync::Mutex<crate::ownership::WatchRegistry>>,
+    /// Authenticated, generation-fenced browser rendering telemetry for the active watch.
+    pub browser_telemetry: Arc<std::sync::Mutex<crate::telemetry::BrowserTelemetryStore>>,
     /// Optional durable social directory (`moq_social` DNA). `None` when running against a
     /// directory-only installation; social routes return 503 rather than simulated data.
     pub social: Option<Arc<dyn SocialDirectory>>,
@@ -81,6 +83,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
             liveness: self.liveness.clone(),
             lifecycle: self.lifecycle.clone(),
             watches: self.watches.clone(),
+            browser_telemetry: self.browser_telemetry.clone(),
             social: self.social.clone(),
             media_bind: self.media_bind,
             media_advertise: self.media_advertise,
@@ -98,6 +101,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             liveness: Arc::new(Liveness::new()),
             lifecycle,
             watches: Arc::default(),
+            browser_telemetry: Arc::default(),
             social: None,
             media_bind: crate::config::DEFAULT_MEDIA_BIND,
             media_advertise: None,
@@ -115,6 +119,14 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
     /// plain bookkeeping; the data is still usable.
     pub(crate) fn registry(&self) -> std::sync::MutexGuard<'_, crate::ownership::WatchRegistry> {
         self.watches.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn telemetry(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::telemetry::BrowserTelemetryStore> {
+        self.browser_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -196,6 +208,10 @@ impl Liveness {
 
     pub(crate) fn is_current_video_socket(&self, generation: u64) -> bool {
         self.ws_generation.load(std::sync::atomic::Ordering::SeqCst) == generation
+    }
+
+    pub(crate) fn current_video_socket_generation(&self) -> u64 {
+        self.ws_generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -553,6 +569,10 @@ pub fn router_with_policy<D: SessionDirectory + Send + Sync + 'static>(
         .route(
             "/api/watch/{watch_id}/stop",
             post(watch::post_watch_stop::<D>),
+        )
+        .route(
+            "/api/watch/{watch_id}/telemetry",
+            post(crate::telemetry::post_watch_telemetry::<D>),
         )
         // The old unscoped stop ended whatever watch was active; it is gone.
         .route("/api/watch/stop", post(watch::post_watch_stop_removed))

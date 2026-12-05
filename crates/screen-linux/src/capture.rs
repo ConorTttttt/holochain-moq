@@ -366,6 +366,10 @@ impl VideoFrameSource for ScreenSource {
     fn dropped_frames(&self) -> u64 {
         self.queue.dropped()
     }
+
+    fn subprocess_pid(&self) -> Option<u32> {
+        self.thread.as_ref().map(|_| self.child.id())
+    }
 }
 
 impl Drop for ScreenSource {

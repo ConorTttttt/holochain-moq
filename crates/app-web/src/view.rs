@@ -118,6 +118,23 @@ impl AppStateView {
         self
     }
 
+    /// Populate `WatchView` dimensions and decoded picture progress from authenticated browser
+    /// telemetry when the watch is decode-free (`App::watch_progress()` is `None`).
+    pub fn with_browser_telemetry(
+        mut self,
+        telemetry: Option<&crate::telemetry::BrowserTelemetryView>,
+    ) -> Self {
+        if let (Some(w), Some(t)) = (self.watch.as_mut(), telemetry) {
+            if w.pictures == 0 && w.width == 0 && w.height == 0 {
+                w.pictures = t.frames_decoded;
+                w.epoch = t.epoch;
+                w.width = t.width as usize;
+                w.height = t.height as usize;
+            }
+        }
+        self
+    }
+
     pub fn with_watch_token(mut self, token: crate::ownership::WatchToken) -> Self {
         self.watch_token = Some(token);
         self

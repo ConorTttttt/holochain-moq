@@ -149,6 +149,7 @@ pub(crate) fn end_current_watch<D: SessionDirectory + Send + Sync + 'static>(
             .with_last_error(format!("{e:#}"))
             .with_error_kind(error_kind(&e)),
     };
+    handle.telemetry().clear();
     handle
         .registry()
         .end_current(serde_json::to_value(&view).unwrap_or(serde_json::Value::Null));

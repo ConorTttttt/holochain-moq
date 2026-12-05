@@ -31,8 +31,10 @@ pub async fn get_state<D: SessionDirectory + Send + Sync + 'static>(
     let diag = crate::diag::diag_view(&handle, &app);
     let registry = handle.registry();
     let watch_id = registry.current_watch_id();
+    let browser_telemetry = watch_id.and_then(|id| handle.telemetry().snapshot_for(id));
     let mut view = AppStateView::from_app(&app)
         .with_watch_id(watch_id)
+        .with_browser_telemetry(browser_telemetry.as_ref())
         .with_diag(diag);
     // The watch may have changed while this request waited for the app lock.
     view.watch_owned =

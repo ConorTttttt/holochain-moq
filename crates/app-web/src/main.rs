@@ -7,11 +7,13 @@
 //! `crates/app-web/README.md` for the API, the security model, and what is deliberately
 //! not implemented yet (browser video, WebSocket/SSE, authentication beyond loopback).
 
+mod build_info;
 mod config;
 mod diag;
 mod guard;
 mod ownership;
 mod routes;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 mod video_ws;
@@ -163,7 +165,16 @@ async fn main() -> Result<()> {
     };
     let mut app = App::starting(RealtimeNode::new(directory)).with_admission_signer(sign);
     app.connect().await.context("loading the local identity")?;
-    tracing::info!(agent = %app.agent().await?, "connected and ready");
+    let bi = build_info::build_info();
+    tracing::info!(
+        agent = %app.agent().await?,
+        version = bi.version,
+        git_sha = bi.git_short_sha,
+        dirty = ?bi.dirty,
+        profile = bi.profile,
+        target = bi.target,
+        "connected and ready"
+    );
 
     let mut handle = routes::AppHandle::new(app);
     handle.media_bind = media_bind;

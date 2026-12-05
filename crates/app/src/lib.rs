@@ -475,6 +475,8 @@ struct ActiveShare {
     stats: LiveStats,
     /// The running encoder's statistics (Stage 17A, observational).
     media: holochain_moq_screenshare::MediaStatsHandle,
+    /// OS PID of an external capture subprocess (e.g. Linux `gst-launch-1.0`), if any.
+    capture_pid: Option<u32>,
     source: ShareSource,
     stop_tx: Option<oneshot::Sender<()>>,
     agent: AgentPubKeyB64,
@@ -592,6 +594,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
 
         let stats = sharer.stats();
         let media = sharer.media_stats();
+        let capture_pid = video.subprocess_pid();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (completed, completion) = tokio::sync::watch::channel(());
         let node = self.node.clone();
@@ -609,7 +612,15 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
                     })
                     .await
                     .map_err(publisher_failure);
+                if !stopped {
+                    let detail = match &run_result {
+                        Ok(_) => "source_ended",
+                        Err(failure) => failure.kind,
+                    };
+                    lc_task.event(&op_task, "share.capture_terminated", Some(detail.into()));
+                }
                 lc_task.event(&op_task, "share.ending", None);
+                lc_task.event(&op_task, "share.finalisation_started", None);
 
                 let directory_result = match tokio::time::timeout(
                     SHARE_DIRECTORY_END_LIMIT,
@@ -623,7 +634,15 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
                 if let Err(error) = &directory_result {
                     tracing::warn!(%error, "could not mark the session ended");
                 }
+                lc_task.event(
+                    &op_task,
+                    "share.directory_removed",
+                    Some(if directory_result.is_ok() { "ok" } else { "error" }.into()),
+                );
                 sharer.finish().await;
+                lc_task.event(&op_task, "share.transport_cleaned", None);
+                lc_task.event(&op_task, "share.capture_cleaned", None);
+                lc_task.event(&op_task, "share.finalisation_completed", None);
 
                 let result = run_result.and_then(|objects| {
                     directory_result
@@ -652,6 +671,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
             session,
             stats,
             media,
+            capture_pid,
             source,
             stop_tx: Some(stop_tx),
             agent,
@@ -695,6 +715,11 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
 
     pub fn share_source(&self) -> Option<ShareSource> {
         self.active_share.as_ref().map(|a| a.source)
+    }
+
+    /// OS PID of the active capture subprocess (e.g. Linux `gst-launch-1.0`), if any.
+    pub fn share_capture_pid(&self) -> Option<u32> {
+        self.active_share.as_ref().and_then(|a| a.capture_pid)
     }
 
     /// Non-blocking: whether the background share task has already finished on its own
@@ -774,6 +799,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         self.state = AppState::Ready {
             agent: active.agent,
         };
+        self.lifecycle.event(&active.op, "share.ready", None);
         result.map_err(|failure| failure.error)
     }
 }
@@ -849,6 +875,76 @@ pub struct ViewerTiming {
     pub forwarded_unix_us: Option<u64>,
 }
 
+/// Distinguishable reasons a received subscriber media object was discarded before being
+/// forwarded over the browser WebSocket. Every counter resets per watch (one `EncodedVideoQueue`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerDiscardReason {
+    DetachedSocket,
+    InitialBufferOverflow,
+    WaitingForKeyframe,
+    StaleGeneration,
+    ReattachClear,
+    DetachClear,
+    QueueOverflow,
+    SendAborted,
+    DuplicateObjects,
+    InvalidMedia,
+    ExplicitCancel,
+}
+
+/// Cumulative subscriber-side discard counters between `EncodedVideoQueue::note_arrival` and
+/// `EncodedVideoQueue::note_forwarded`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewerDiscardCounters {
+    pub detached_socket: u64,
+    pub initial_buffer_overflow: u64,
+    pub waiting_for_keyframe: u64,
+    pub stale_generation: u64,
+    pub reattach_clear: u64,
+    pub detach_clear: u64,
+    pub queue_overflow: u64,
+    pub send_aborted: u64,
+    pub duplicate_objects: u64,
+    pub invalid_media: u64,
+    pub explicit_cancel: u64,
+}
+
+impl ViewerDiscardCounters {
+    pub fn total(&self) -> u64 {
+        self.detached_socket
+            + self.initial_buffer_overflow
+            + self.waiting_for_keyframe
+            + self.stale_generation
+            + self.reattach_clear
+            + self.detach_clear
+            + self.queue_overflow
+            + self.send_aborted
+            + self.duplicate_objects
+            + self.invalid_media
+            + self.explicit_cancel
+    }
+
+    fn record(&mut self, reason: ViewerDiscardReason, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let slot = match reason {
+            ViewerDiscardReason::DetachedSocket => &mut self.detached_socket,
+            ViewerDiscardReason::InitialBufferOverflow => &mut self.initial_buffer_overflow,
+            ViewerDiscardReason::WaitingForKeyframe => &mut self.waiting_for_keyframe,
+            ViewerDiscardReason::StaleGeneration => &mut self.stale_generation,
+            ViewerDiscardReason::ReattachClear => &mut self.reattach_clear,
+            ViewerDiscardReason::DetachClear => &mut self.detach_clear,
+            ViewerDiscardReason::QueueOverflow => &mut self.queue_overflow,
+            ViewerDiscardReason::SendAborted => &mut self.send_aborted,
+            ViewerDiscardReason::DuplicateObjects => &mut self.duplicate_objects,
+            ViewerDiscardReason::InvalidMedia => &mut self.invalid_media,
+            ViewerDiscardReason::ExplicitCancel => &mut self.explicit_cancel,
+        };
+        *slot = slot.saturating_add(count);
+    }
+}
+
 #[derive(Default)]
 struct ViewerMedia {
     objects: u64,
@@ -856,6 +952,7 @@ struct ViewerMedia {
     keyframes: u64,
     forwarded: u64,
     forwarded_bytes: u64,
+    discards: ViewerDiscardCounters,
     first_media_ts: Option<u64>,
     last_media_ts: u64,
     first_arrival_unix_us: Option<u64>,
@@ -864,7 +961,8 @@ struct ViewerMedia {
 }
 
 /// What this viewer's process has received and forwarded (payload bytes only: no JSON,
-/// WebSocket, QUIC or TLS framing), plus its queue's bound and drops.
+/// WebSocket, QUIC or TLS framing), plus its queue's bound, overflow drops, and full discard
+/// accounting.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewerMediaSnapshot {
     pub objects_received: u64,
@@ -876,6 +974,8 @@ pub struct ViewerMediaSnapshot {
     pub queue_dropped: u64,
     pub queue_depth: usize,
     pub queue_capacity: usize,
+    /// Distinguishable discard counters across queue and WebSocket forwarding paths.
+    pub discards: ViewerDiscardCounters,
     /// `bytes_received * 8 / media time` between the first and the latest object.
     pub bitrate_bps: f64,
     pub media_time_ms: u64,
@@ -952,6 +1052,14 @@ impl EncodedVideoQueue {
         }
     }
 
+    /// Record `count` media objects discarded for `reason` (observational only).
+    pub fn note_discard(&self, reason: ViewerDiscardReason, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.media.lock().unwrap().discards.record(reason, count);
+    }
+
     /// Counters for this watch's media so far (Stage 17A, observational).
     pub fn media_snapshot(&self) -> ViewerMediaSnapshot {
         let (depth, dropped) = {
@@ -971,6 +1079,7 @@ impl EncodedVideoQueue {
             queue_dropped: dropped,
             queue_depth: depth,
             queue_capacity: self.capacity,
+            discards: m.discards,
             bitrate_bps: if span > 0 {
                 m.bytes as f64 * 8000.0 / span as f64
             } else {
@@ -988,37 +1097,59 @@ impl EncodedVideoQueue {
     }
 
     fn push(&self, item: SinkEvent<MediaObject>) {
+        let is_media = matches!(&item, SinkEvent::Item(_));
         if let SinkEvent::Item(o) = &item {
             self.note_arrival(o);
         }
-        let mut st = self.state.lock().unwrap();
-        if let SinkEvent::EpochStarted(epoch) = &item {
-            st.epoch = *epoch;
-        }
-        if st.browser == Some(BrowserConsumer::Detached) {
-            return;
-        }
-        if st.items.len() == self.capacity {
-            if st.browser == Some(BrowserConsumer::Initial) {
-                // Retain the startup frames for an immediate attachment. If no browser
-                // arrives before the buffer fills, discard it and wait for live media.
-                st.items.clear();
-                st.browser = Some(BrowserConsumer::Detached);
-                return;
+        let mut discard: Option<(ViewerDiscardReason, u64)> = None;
+        {
+            let mut st = self.state.lock().unwrap();
+            if let SinkEvent::EpochStarted(epoch) = &item {
+                st.epoch = *epoch;
             }
-            // Evict the oldest *media item*, never an `EpochStarted` marker (Stage
-            // 15.1): the marker is the only signal that a reconnect happened. Markers
-            // are rare and tiny, so keeping them cannot defeat the bound in practice;
-            // only if the queue held nothing but markers does the oldest go.
-            let victim = st
-                .items
-                .iter()
-                .position(|e| matches!(e, SinkEvent::Item(_)))
-                .unwrap_or(0);
-            st.items.remove(victim);
-            st.dropped += 1;
+            if st.browser == Some(BrowserConsumer::Detached) {
+                if is_media {
+                    discard = Some((ViewerDiscardReason::DetachedSocket, 1));
+                }
+            } else {
+                if st.items.len() == self.capacity {
+                    if st.browser == Some(BrowserConsumer::Initial) {
+                        // Retain the startup frames for an immediate attachment. If no browser
+                        // arrives before the buffer fills, discard it and wait for live media.
+                        let cleared_media = st
+                            .items
+                            .iter()
+                            .filter(|e| matches!(e, SinkEvent::Item(_)))
+                            .count() as u64
+                            + u64::from(is_media);
+                        st.items.clear();
+                        st.browser = Some(BrowserConsumer::Detached);
+                        discard = Some((ViewerDiscardReason::InitialBufferOverflow, cleared_media));
+                    } else {
+                        // Evict the oldest *media item*, never an `EpochStarted` marker (Stage
+                        // 15.1): the marker is the only signal that a reconnect happened. Markers
+                        // are rare and tiny, so keeping them cannot defeat the bound in practice;
+                        // only if the queue held nothing but markers does the oldest go.
+                        let victim = st
+                            .items
+                            .iter()
+                            .position(|e| matches!(e, SinkEvent::Item(_)))
+                            .unwrap_or(0);
+                        let evicted = st.items.remove(victim);
+                        st.dropped += 1;
+                        if matches!(evicted, Some(SinkEvent::Item(_))) {
+                            discard = Some((ViewerDiscardReason::QueueOverflow, 1));
+                        }
+                        st.items.push_back(item);
+                    }
+                } else {
+                    st.items.push_back(item);
+                }
+            }
         }
-        st.items.push_back(item);
+        if let Some((reason, count)) = discard {
+            self.note_discard(reason, count);
+        }
     }
 
     /// Enable browser consumer tracking while retaining media for the initial handshake.
@@ -1029,22 +1160,42 @@ impl EncodedVideoQueue {
     /// Install the new consumer and return its starting media epoch. A replacement
     /// starts at the live edge, even if an earlier socket still has frames to send.
     pub fn attach_browser(&self, generation: u64) -> u32 {
-        let mut st = self.state.lock().unwrap();
-        let initial = st.browser == Some(BrowserConsumer::Initial);
-        st.browser = Some(BrowserConsumer::Attached(generation));
-        if initial {
-            return 0; // the initial backlog includes any intervening epoch markers
-        }
-        st.items.clear();
-        st.epoch
+        let (epoch, cleared_media) = {
+            let mut st = self.state.lock().unwrap();
+            let initial = st.browser == Some(BrowserConsumer::Initial);
+            st.browser = Some(BrowserConsumer::Attached(generation));
+            if initial {
+                return 0; // the initial backlog includes any intervening epoch markers
+            }
+            let cleared = st
+                .items
+                .iter()
+                .filter(|e| matches!(e, SinkEvent::Item(_)))
+                .count() as u64;
+            st.items.clear();
+            (st.epoch, cleared)
+        };
+        self.note_discard(ViewerDiscardReason::ReattachClear, cleared_media);
+        epoch
     }
 
     pub fn detach_browser(&self, generation: u64) {
-        let mut st = self.state.lock().unwrap();
-        if st.browser == Some(BrowserConsumer::Attached(generation)) {
-            st.browser = Some(BrowserConsumer::Detached);
-            st.items.clear();
-        }
+        let cleared_media = {
+            let mut st = self.state.lock().unwrap();
+            if st.browser == Some(BrowserConsumer::Attached(generation)) {
+                st.browser = Some(BrowserConsumer::Detached);
+                let cleared = st
+                    .items
+                    .iter()
+                    .filter(|e| matches!(e, SinkEvent::Item(_)))
+                    .count() as u64;
+                st.items.clear();
+                cleared
+            } else {
+                0
+            }
+        };
+        self.note_discard(ViewerDiscardReason::DetachClear, cleared_media);
     }
 
     pub fn drain_browser(&self, generation: u64) -> Vec<SinkEvent<MediaObject>> {
@@ -2344,6 +2495,70 @@ mod tests {
         }
         assert!(queue.is_empty());
         assert_eq!(queue.attach_browser(1), 99);
+    }
+
+    #[test]
+    fn subscriber_discard_accounting_conserves_every_received_object() {
+        let queue = EncodedVideoQueue::new(3);
+        let frame = |seq, key| {
+            SinkEvent::Item(MediaObject {
+                group: seq / 3,
+                sequence: seq,
+                timestamp_ms: seq * 66,
+                random_access: key,
+                payload: vec![1u8; 8].into(),
+            })
+        };
+
+        // 1. Initial buffer overflow (capacity 3 -> 4th item flushes all 4 into initial_buffer_overflow).
+        queue.prepare_browser();
+        for seq in 0..4 {
+            queue.push(frame(seq, seq == 0));
+        }
+        // 2. Detached socket drops 2 more frames.
+        queue.push(frame(4, false));
+        queue.push(frame(5, false));
+
+        // 3. Attach generation 1, push 4 frames (capacity 3 -> 1 queue_overflow), then re-attach gen 2 (reattach_clear = 3).
+        assert_eq!(queue.attach_browser(1), 0);
+        for seq in 6..10 {
+            queue.push(frame(seq, seq == 6));
+        }
+        assert_eq!(queue.attach_browser(2), 0);
+
+        // 4. Push 2 frames, detach gen 2 (detach_clear = 2).
+        queue.push(frame(10, true));
+        queue.push(frame(11, false));
+        queue.detach_browser(2);
+
+        // 5. Attach gen 3, push 2 frames, drain: 1 forwarded, 1 waiting_for_keyframe.
+        assert_eq!(queue.attach_browser(3), 0);
+        queue.push(frame(12, false));
+        queue.push(frame(13, true));
+        let drained = queue.drain_browser(3);
+        assert_eq!(drained.len(), 2);
+        queue.note_discard(ViewerDiscardReason::WaitingForKeyframe, 1);
+        queue.note_forwarded(13 * 66, 8);
+
+        // 6. Push 1 more frame still in queue (queue_depth = 1).
+        queue.push(frame(14, false));
+
+        let snap = queue.media_snapshot();
+        assert_eq!(snap.objects_received, 15);
+        assert_eq!(snap.objects_forwarded, 1);
+        assert_eq!(snap.queue_depth, 1);
+        assert_eq!(snap.discards.initial_buffer_overflow, 4);
+        assert_eq!(snap.discards.detached_socket, 2);
+        assert_eq!(snap.discards.queue_overflow, 1);
+        assert_eq!(snap.queue_dropped, 1);
+        assert_eq!(snap.discards.reattach_clear, 3);
+        assert_eq!(snap.discards.detach_clear, 2);
+        assert_eq!(snap.discards.waiting_for_keyframe, 1);
+        assert_eq!(
+            snap.objects_received,
+            snap.objects_forwarded + snap.discards.total() + snap.queue_depth as u64,
+            "every received object must be forwarded, queued, or accounted for in discards"
+        );
     }
 
     // ---- Stage 15.2: private-session access choices and the Unauthorized outcome ----
