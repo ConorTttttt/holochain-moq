@@ -50,7 +50,12 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod lease;
 pub use holochain_moq_av_reconnect::PlayEnd;
+pub use lease::{
+    no_lease_hook, LeaseEventHook, LeaseHandle, LeasePolicy, LeasePolicyError, LeaseRenewalTask,
+    LeaseState, LeaseStatus,
+};
 
 /// Stage 15.4: an observer told, by name, each time a Watch crosses a lifecycle boundary
 /// (`watch.discovery_started`, `watch.session_found`, `watch.connect_started`, ...) with an
@@ -266,9 +271,20 @@ impl Sharer {
         endpoint: Endpoint,
         title: Option<String>,
     ) -> Result<Session, NodeError> {
+        self.announce_at(node, endpoint, title, now_ms()).await
+    }
+
+    /// Like [`Self::announce`], using an explicit `created_at` timestamp (ms since Unix
+    /// epoch) so deterministic tests can inject a controlled clock.
+    pub async fn announce_at<D: SessionDirectory>(
+        &self,
+        node: &RealtimeNode<D>,
+        endpoint: Endpoint,
+        title: Option<String>,
+        created_at: i64,
+    ) -> Result<Session, NodeError> {
         let publisher = node.directory().local_identity().await?;
         node.publish_endpoint(endpoint).await?;
-        let created_at = now_ms();
         let ttl_ms = i64::try_from(self.session_ttl.as_millis()).unwrap_or(i64::MAX);
         let mut session = Session::new(
             self.session_id,

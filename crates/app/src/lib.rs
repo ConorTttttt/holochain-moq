@@ -81,14 +81,17 @@
 pub mod lifecycle;
 use crate::lifecycle::{Lifecycle, OpId, OpKind};
 use holochain_moq_av_reconnect::{EncodedVideoSink, PlayEnd};
-use holochain_moq_node::{ConnectionState, NodeError, RealtimeNode, RetryPolicy, SessionDirectory};
+use holochain_moq_node::{
+    Clock, ConnectionState, NodeError, RealtimeNode, RetryPolicy, SessionDirectory,
+};
 use holochain_moq_playback::SinkEvent;
 use holochain_moq_protocol::{AgentPubKeyB64, Session, SessionId};
 use holochain_moq_realtime::AdmissionSigner;
 use holochain_moq_realtime::{LiveStats, MediaObject};
 use holochain_moq_screenshare::{
-    end_session, joinable_sessions, now_ms, watch_encoded_probed, watch_with_status,
-    Progress as WatchProgress, ShareConfig, Sharer, WatchError, WatchProbe,
+    end_session, joinable_sessions, now_ms, system_clock, watch_encoded_probed, watch_with_status,
+    LeaseHandle, LeasePolicy, LeaseRenewalTask, LeaseStatus, Progress as WatchProgress,
+    ShareConfig, Sharer, WatchError, WatchProbe,
 };
 use std::{
     collections::VecDeque,
@@ -472,6 +475,7 @@ impl AccessConfig {
 struct ActiveShare {
     op: OpId,
     session: Session,
+    lease: Option<LeaseHandle>,
     stats: LiveStats,
     /// The running encoder's statistics (Stage 17A, observational).
     media: holochain_moq_screenshare::MediaStatsHandle,
@@ -536,6 +540,32 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         video: Box<dyn holochain_moq_video::VideoFrameSource>,
         access: AccessConfig,
     ) -> anyhow::Result<()> {
+        let lease_policy = LeasePolicy::for_ttl(cfg.session_ttl);
+        self.start_share_with_lease_policy(
+            cfg,
+            advertise,
+            source,
+            video,
+            access,
+            lease_policy,
+            system_clock(),
+        )
+        .await
+    }
+
+    /// Like [`Self::start_share`], with explicit [`LeasePolicy`] and injectable [`Clock`]
+    /// so deterministic tests can exercise accelerated lease renewal schedules.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_share_with_lease_policy(
+        &mut self,
+        cfg: ShareConfig,
+        advertise: Option<String>,
+        source: ShareSource,
+        video: Box<dyn holochain_moq_video::VideoFrameSource>,
+        access: AccessConfig,
+        lease_policy: Option<LeasePolicy>,
+        clock: Clock,
+    ) -> anyhow::Result<()> {
         let op = self.op_for(OpKind::Share, "App::start_share");
         let lc = self.lifecycle.clone();
         let agent = match self.agent().await {
@@ -577,7 +607,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
             endpoint.address = address.clone();
         }
         let session = match sharer
-            .announce(&self.node, endpoint, cfg.title.clone())
+            .announce_at(&self.node, endpoint, cfg.title.clone(), clock())
             .await
         {
             Ok(s) => s,
@@ -589,6 +619,21 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         };
         lc.set_session(&op, session.session_id);
         lc.event(&op, "share.session_created", None);
+
+        let renewal = lease_policy.map(|policy| {
+            let (lc_hook, op_hook) = (lc.clone(), op.clone());
+            let hook = Arc::new(move |event: &'static str, detail: Option<String>| {
+                lc_hook.event(&op_hook, event, detail);
+            });
+            LeaseRenewalTask::spawn(
+                self.node.clone(),
+                session.clone(),
+                policy,
+                clock,
+                hook,
+            )
+        });
+        let lease_handle = renewal.as_ref().map(|r| r.handle());
 
         let stats = sharer.stats();
         let media = sharer.media_stats();
@@ -611,9 +656,17 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
                     .map_err(publisher_failure);
                 lc_task.event(&op_task, "share.ending", None);
 
+                let latest_session = if let Some(renewal) = renewal {
+                    let s = renewal.cancel_and_join().await;
+                    lc_task.event(&op_task, "share.renewal_cancelled", Some("ok".into()));
+                    s
+                } else {
+                    session_for_task
+                };
+
                 let directory_result = match tokio::time::timeout(
                     SHARE_DIRECTORY_END_LIMIT,
-                    end_session(&node, session_for_task),
+                    end_session(&node, latest_session),
                 )
                 .await
                 {
@@ -650,6 +703,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         self.active_share = Some(ActiveShare {
             op: op.clone(),
             session,
+            lease: lease_handle,
             stats,
             media,
             source,
@@ -666,6 +720,26 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// The live session's id/metadata, while `Sharing(Live)` or `Sharing(Ending)`.
     pub fn share_session(&self) -> Option<&Session> {
         self.active_share.as_ref().map(|a| &a.session)
+    }
+
+    /// The live session's latest metadata (including any renewed `expires_at`).
+    pub fn share_session_current(&self) -> Option<Session> {
+        self.active_share.as_ref().map(|a| {
+            a.lease
+                .as_ref()
+                .map(|h| h.session())
+                .unwrap_or_else(|| a.session.clone())
+        })
+    }
+
+    /// Read-only lease renewal status for the active share, if any.
+    pub fn share_lease_status(&self) -> Option<LeaseStatus> {
+        self.active_share.as_ref().map(|a| {
+            a.lease
+                .as_ref()
+                .map(|h| h.status())
+                .unwrap_or_else(|| LeaseStatus::initial(&a.session))
+        })
     }
 
     /// `Sharer::stats()`'s handle, cheap to clone and query directly (it reads shared
