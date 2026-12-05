@@ -446,6 +446,20 @@ export function collectDiagnosticSnapshot(params: {
         : 'Compile-time build provenance from GET /api/diagnostics.',
     },
     {
+      id: 'session_lease',
+      group: 'Host Runtime',
+      label: 'Session Lease Renewal',
+      value: isReal
+        ? realDiagnostics?.lease
+          ? `${String(realDiagnostics.lease.state ?? 'active')} · ${Number(realDiagnostics.lease.renewal_count ?? 0)} renewals${Number(realDiagnostics.lease.consecutive_failures ?? 0) > 0 ? ` · ${Number(realDiagnostics.lease.consecutive_failures)} failures` : ''}`
+          : 'Idle'
+        : 'Simulated',
+      provenance: isReal ? (realDiagnostics ? 'measured' : 'unavailable') : 'simulated',
+      detail: isReal && realDiagnostics?.lease
+        ? `${typeof realDiagnostics.lease.expires_in_ms === 'number' ? `Expires in ${(realDiagnostics.lease.expires_in_ms / 1000).toFixed(1)}s` : 'Lease active'}${realDiagnostics.lease.last_error ? ` · Last error: ${String(realDiagnostics.lease.last_error)}` : ''}`
+        : 'Active broadcast lease renewal state from GET /api/diagnostics.',
+    },
+    {
       id: 'lifecycle_timing',
       group: 'Host Runtime',
       label: 'Lifecycle & Finalisation Timing',
@@ -564,8 +578,8 @@ export interface SanitizedDiagnosticExport {
   redactionPolicy: string;
   backendMode: RuntimeBackendMode;
   architectureInvariants: {
-    dhtMediaFrameCalls: number;
-    dhtChatWrites: number;
+    dhtMediaFrameCalls: number | null;
+    dhtChatWrites: number | null;
   };
   metrics: DiagnosticMetric[];
   warnings: string[];
@@ -578,8 +592,8 @@ export interface SanitizedDiagnosticExport {
  */
 export function buildSanitizedDiagnosticReport(params: {
   snapshot: DiagnosticSnapshot;
-  dhtMediaFrameCalls: number;
-  dhtChatWrites: number;
+  dhtMediaFrameCalls: number | null;
+  dhtChatWrites: number | null;
   extraContext?: Record<string, unknown>;
 }): SanitizedDiagnosticExport {
   let allowlistedContext: Record<string, unknown> | undefined;
