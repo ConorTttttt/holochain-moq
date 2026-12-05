@@ -435,6 +435,73 @@ async fn incoherent_and_foreign_sessions_are_rejected_and_ids_cannot_be_taken_ov
     assert_eq!(get_session(&net, BOB, live.session_id).await, Some(live));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn live_session_lease_renewal_preserves_dna_hash_and_policy_and_blocks_resurrection() {
+    // Verify the committed DNA bundle's integrity hash is completely untouched.
+    let committed_dna_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dna/workdir/moq_directory.dna");
+    let committed_dna = holochain::sweettest::SweetDnaFile::from_bundle(&committed_dna_path)
+        .await
+        .expect("load committed moq_directory.dna");
+    assert_eq!(
+        committed_dna.dna_hash().to_string(),
+        "uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY",
+        "committed moq_directory.dna integrity DnaHash must remain unchanged"
+    );
+
+    let net = network(2).await;
+    let alice = net.agent_b64(ALICE);
+    let bob = net.agent_b64(BOB);
+
+    let live = a_session(&alice, 42)
+        .with_allowed(vec![bob.clone()])
+        .start()
+        .unwrap();
+    publish_session(&net, ALICE, &live).await.unwrap();
+    net.settle().await;
+    assert_eq!(get_session(&net, BOB, live.session_id).await, Some(live.clone()));
+
+    // Alice renews twice on the same logical session_id.
+    let r1 = live.renew(10_000).unwrap();
+    let r2 = r1.renew(15_000).unwrap();
+    publish_session(&net, ALICE, &r1).await.unwrap();
+    publish_session(&net, ALICE, &r2).await.unwrap();
+    net.settle().await;
+
+    assert_eq!(get_session(&net, BOB, live.session_id).await, Some(r2.clone()));
+    assert_eq!(live_sessions(&net, BOB).await, vec![r2.clone()]);
+
+    // Bob cannot forge a renewal claiming Alice as publisher (rejected by integrity validation).
+    let forged = r2.renew(30_000).unwrap();
+    publish_session(&net, BOB, &forged)
+        .await
+        .expect_err("integrity zome must reject renewal authored by non-publisher");
+
+    // Bob cannot hijack Alice's session_id under Bob's own name.
+    let mut squat = a_session(&bob, 42).start().unwrap();
+    squat.expires_at = 99_000;
+    publish_session(&net, BOB, &squat).await.unwrap();
+    net.settle().await;
+    assert_eq!(get_session(&net, BOB, live.session_id).await, Some(r2.clone()));
+
+    // A Live renewal attempting to expand the allowlist is ignored by resolution.
+    let mut expanded = r2.renew(50_000).unwrap();
+    expanded.allowed = None;
+    publish_session(&net, ALICE, &expanded).await.unwrap();
+    net.settle().await;
+    assert_eq!(get_session(&net, BOB, live.session_id).await, Some(r2.clone()));
+
+    // Ending is terminal: a subsequent Live renewal cannot resurrect the session.
+    let ended = r2.end(12_000).unwrap();
+    publish_session(&net, ALICE, &ended).await.unwrap();
+    let late_renewal = live.renew(80_000).unwrap();
+    publish_session(&net, ALICE, &late_renewal).await.unwrap();
+    net.settle().await;
+
+    assert_eq!(get_session(&net, BOB, live.session_id).await, Some(ended));
+    assert!(live_sessions(&net, BOB).await.is_empty());
+}
+
 /// The zome API is exactly these control-plane functions - nothing
 /// media-shaped (`send_media`/`publish_frame`/...). (`sign_admission_proof` is the one
 /// Stage 14F addition: a signature over a session/challenge, never media.)
