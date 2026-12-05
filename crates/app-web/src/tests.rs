@@ -315,58 +315,269 @@ async fn share_stop_drains_the_session_before_reporting_ready() {
     assert!(session.ended_at.is_some());
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn unattended_capture_failure_finalises_the_publisher() {
+mod publisher_finalisation {
+    use super::*;
     use crate::routes::share::{share_inner, ShareRequest};
     use holochain_moq_app::{lifecycle::OpKind, AppState};
+    use holochain_moq_node::SessionDirectory;
     use std::time::Duration;
 
-    let _certs = SHARE_PORT.lock().await;
-    let handle = AppHandle {
-        media_bind: loopback(),
-        ..AppHandle::new(ready_app().await)
-    };
-    let op = handle
-        .lifecycle
-        .begin(OpKind::Share, "test capture termination");
-    let capture: Box<dyn VideoFrameSource> = Box::new(
-        SyntheticVideoFrameSource::new(64, 64, 30, u64::MAX)
-            .paced()
-            .fail_after(4, "capture subprocess exited"),
-    );
-    share_inner(
-        handle.clone(),
+    type Handle = AppHandle<InMemoryPeerDirectory>;
+
+    async fn publisher() -> Handle {
+        let media_bind = std::net::UdpSocket::bind(loopback())
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        AppHandle {
+            media_bind,
+            synthetic_profile: crate::config::SyntheticProfile::Compact,
+            ..AppHandle::new(ready_app().await)
+        }
+    }
+
+    fn screen_request() -> ShareRequest {
         ShareRequest {
             source: "screen".into(),
             access: None,
             allowed_agents: vec![],
             title: None,
-        },
-        op.clone(),
-        async { Ok((ShareSource::Screen, capture)) },
-    )
-    .await
-    .unwrap();
-
-    tokio::time::timeout(Duration::from_secs(4), async {
-        while handle.lifecycle.snapshot(&op).unwrap().terminal.is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    })
-    .await
-    .expect("the publisher task never reported completion");
+    }
 
-    // No HTTP requests or browser polling have occurred since the share was started.
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if matches!(handle.app.lock().await.state(), AppState::Ready { .. }) {
-                break;
+    async fn wait_ready(handle: &Handle) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(handle.app.lock().await.state(), AppState::Ready { .. }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        })
+        .await
+        .expect("media completed but the app stayed in Sharing");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unattended_capture_failure_finalises_the_publisher() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let op = handle
+            .lifecycle
+            .begin(OpKind::Share, "test capture termination");
+        let capture: Box<dyn VideoFrameSource> = Box::new(
+            SyntheticVideoFrameSource::new(64, 64, 30, u64::MAX)
+                .paced()
+                .fail_after(4, "capture subprocess exited"),
+        );
+        let started = share_inner(handle.clone(), screen_request(), op.clone(), async {
+            Ok((ShareSource::Screen, capture))
+        })
+        .await
+        .unwrap()
+        .0;
+        let id: SessionId = started.share.unwrap().session_id.unwrap().parse().unwrap();
+
+        // No HTTP requests or browser polling since the share started.
+        wait_ready(&handle).await;
+        let ended = handle
+            .app
+            .lock()
+            .await
+            .node()
+            .directory()
+            .find_session(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ended.is_live());
+        let listener = std::net::UdpSocket::bind(handle.media_bind)
+            .expect("publisher UDP port was not released");
+        drop(listener);
+        let snapshot = handle.lifecycle.snapshot(&op).unwrap();
+        assert_eq!(snapshot.terminal, Some("share.failed"));
+        assert_eq!(snapshot.failure_kind, Some("capture_failed"));
+        assert!(handle.app.lock().await.share_op().is_none());
+
+        let r = router(handle);
+        for _ in 0..2 {
+            let state = json_body(get(&r, "/api/state").await).await;
+            assert_eq!(state["state"], "ready");
+            assert_eq!(state["last_error_kind"], "capture_failed");
+            assert!(state["last_error"]
+                .as_str()
+                .unwrap()
+                .contains("capture subprocess exited"));
         }
-    })
-    .await
-    .expect("media completed but the app stayed in Sharing");
+        assert_eq!(json_body(get(&r, "/api/sessions").await).await, json!([]));
+
+        let restarted = post(&r, "/api/share", json!({"source": "synthetic"})).await;
+        assert_eq!(restarted.status(), StatusCode::OK);
+        let restarted = json_body(restarted).await;
+        assert!(restarted["last_error"].is_null());
+        assert_ne!(restarted["share"]["session_id"], id.to_string());
+        assert_eq!(
+            post(&r, "/api/share/stop", json!({})).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn encoder_failure_finalises_and_a_racing_stop_reports_the_same_error() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let op = handle
+            .lifecycle
+            .begin(OpKind::Share, "test encoder termination");
+        // Even, valid I420 dimensions below the encoder's minimum video size.
+        let capture: Box<dyn VideoFrameSource> =
+            Box::new(SyntheticVideoFrameSource::new(2, 2, 30, 3).paced());
+        let _ = share_inner(handle.clone(), screen_request(), op.clone(), async {
+            Ok((ShareSource::Screen, capture))
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !handle
+                .lifecycle
+                .snapshot(&op)
+                .unwrap()
+                .events
+                .iter()
+                .any(|event| event.name == "share.ending")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("encoder failure did not begin publisher drain");
+
+        let r = router(handle.clone());
+        let stop = post(&r, "/api/share/stop", json!({})).await;
+        assert_eq!(stop.status(), StatusCode::OK);
+        let stopped = json_body(stop).await;
+        assert_eq!(stopped["state"], "ready");
+        assert_eq!(stopped["last_error_kind"], "encoder_failed");
+        let later = json_body(get(&r, "/api/state").await).await;
+        assert_eq!(later["last_error"], stopped["last_error"]);
+        assert_eq!(later["last_error_kind"], stopped["last_error_kind"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn normal_source_end_and_picker_cancellation_both_allow_a_new_share() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let r = router(handle.clone());
+        let picker = handle
+            .lifecycle
+            .begin(OpKind::Share, "test picker cancellation");
+        let (opened, opening) = tokio::sync::oneshot::channel();
+        let pending_picker = tokio::spawn(share_inner(
+            handle.clone(),
+            screen_request(),
+            picker,
+            async {
+                opened.send(()).unwrap();
+                std::future::pending().await
+            },
+        ));
+        opening.await.unwrap();
+        let cancelled = post(&r, "/api/share/stop", json!({})).await;
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        assert_eq!(json_body(cancelled).await["state"], "ready");
+        assert!(pending_picker.await.unwrap().is_err());
+
+        let op = handle
+            .lifecycle
+            .begin(OpKind::Share, "test normal source end");
+        let capture: Box<dyn VideoFrameSource> =
+            Box::new(SyntheticVideoFrameSource::new(64, 64, 30, 2).paced());
+        let _ = share_inner(handle.clone(), screen_request(), op.clone(), async {
+            Ok((ShareSource::Screen, capture))
+        })
+        .await
+        .unwrap();
+        wait_ready(&handle).await;
+        let state = json_body(get(&r, "/api/state").await).await;
+        assert!(state["last_error"].is_null());
+        assert_eq!(
+            handle.lifecycle.snapshot(&op).unwrap().terminal,
+            Some("share.ended")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_and_publisher_completion_share_the_same_finalisation() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let r = router(handle.clone());
+        assert_eq!(
+            post(&r, "/api/share", json!({"source": "synthetic"}))
+                .await
+                .status(),
+            StatusCode::OK,
+        );
+        let op = handle.app.lock().await.share_op().unwrap();
+
+        let (clean, stopped) = tokio::join!(
+            crate::routes::shutdown_app(&handle, Duration::from_secs(5)),
+            post(&r, "/api/share/stop", json!({})),
+        );
+        assert!(clean);
+        assert_eq!(stopped.status(), StatusCode::OK);
+        assert_eq!(json_body(stopped).await["state"], "ready");
+        let event = handle
+            .lifecycle
+            .snapshot(&op)
+            .unwrap()
+            .events
+            .into_iter()
+            .find(|event| event.name == "share.ended")
+            .unwrap();
+        assert_eq!(event.detail.as_deref(), Some("stopped"));
+        assert_eq!(
+            post(&r, "/api/share", json!({"source": "synthetic"}))
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn five_broadcasts_survive_concurrent_stops_and_a_stale_stop_is_harmless() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let r = router(handle.clone());
+        let mut previous = None;
+        for _ in 0..5 {
+            let started = post(&r, "/api/share", json!({"source": "synthetic"})).await;
+            assert_eq!(started.status(), StatusCode::OK);
+            let id = json_body(started).await["share"]["session_id"].clone();
+            let op = handle.app.lock().await.share_op().unwrap();
+            if let Some(previous) = previous {
+                let late = post(&r, "/api/share/stop", json!({"session_id": previous})).await;
+                assert_eq!(late.status(), StatusCode::OK);
+                assert_eq!(json_body(late).await["share"]["session_id"], id);
+            }
+
+            let (first, second) = tokio::join!(
+                post(&r, "/api/share/stop", json!({"session_id": id})),
+                post(&r, "/api/share/stop", json!({"session_id": id})),
+            );
+            for stopped in [first, second] {
+                assert_eq!(stopped.status(), StatusCode::OK);
+                let stopped = json_body(stopped).await;
+                assert_eq!(stopped["state"], "ready");
+                assert!(stopped["last_error"].is_null());
+            }
+            assert_eq!(
+                handle.lifecycle.snapshot(&op).unwrap().terminal,
+                Some("share.ended")
+            );
+            previous = Some(id);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1974,9 +2185,10 @@ mod lifecycle {
             // The QUIC port really was released: a leak would make this bind fail.
             std::net::UdpSocket::bind("127.0.0.1:4443")
                 .unwrap_or_else(|e| panic!("cycle {i}: UDP 4443 still held after stop: {e}"));
-            // ...and a double stop is a clean error, not a stuck state.
+            // A repeated Stop observes the completed operation.
             let res = post(&r, "/api/share/stop", json!({})).await;
-            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(json_body(res).await["state"], "ready");
         }
         let _ = std::fs::remove_dir_all("dev");
     }
@@ -3755,7 +3967,8 @@ mod hardening {
         let handle = AppHandle::new(app);
         let r = router(handle.clone());
         // Idle: nothing to end, returns promptly and clean.
-        assert!(crate::routes::shutdown_app(&handle, std::time::Duration::from_secs(5)).await);
+        let idle = AppHandle::new(ready_app().await);
+        assert!(crate::routes::shutdown_app(&idle, std::time::Duration::from_secs(5)).await);
 
         let res = post(
             &r,

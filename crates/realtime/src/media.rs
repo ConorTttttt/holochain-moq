@@ -201,6 +201,12 @@ impl MediaObjectSource for GroupedSyntheticSource {
     }
 }
 
+/// The publication rejected an encoded object. This context distinguishes it
+/// from capture and encoder errors while preserving the underlying cause.
+#[derive(Debug, thiserror::Error)]
+#[error("sending a media object")]
+pub struct PublicationSendFailed;
+
 /// Pull objects from `source` into `publication` until the source ends,
 /// `stop` resolves, or a send fails. Returns how many objects were sent.
 pub async fn publish_media<P, S>(
@@ -222,7 +228,10 @@ where
         let Some(object) = object else {
             return Ok(sent);
         };
-        publication.send_object(&object).await?;
+        publication
+            .send_object(&object)
+            .await
+            .map_err(|error| error.context(PublicationSendFailed))?;
         sent += 1;
     }
 }

@@ -253,7 +253,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
     setActionError(null);
     setBusy(true);
     try {
-      const next = await client.stopShare();
+      const next = await client.stopShare(appState?.share?.session_id);
       setAppState(next);
       await refresh();
     } catch (err) {
@@ -394,12 +394,12 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
 
   const statusTone = useMemo(() => {
     if (backendError) return 'border-red-500/30 bg-red-500/10 text-red-200';
-    if (appState?.state === 'sharing')
+    if (appState?.state === 'sharing' && !appState.share?.finished)
       return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200';
     if (appState?.state === 'watching')
       return 'border-blue-500/30 bg-blue-500/10 text-blue-200';
     return 'border-white/10 bg-[#121721] text-slate-200';
-  }, [backendError, appState?.state]);
+  }, [backendError, appState?.state, appState?.share?.finished]);
 
   return (
     <div className="space-y-6">
@@ -654,7 +654,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                   Publishes a real Holochain session and MoQ/QUIC AV1 stream via <code className="font-mono">POST /api/share</code>.
                 </p>
               </div>
-              {appState?.state === 'sharing' && (
+              {appState?.state === 'sharing' && !appState.share?.finished && (
                 <button
                   type="button"
                   disabled={busy}
@@ -668,9 +668,11 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
             </div>
 
             {appState?.share ? (
-              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-4 space-y-2 text-xs">
-                <div className="font-semibold text-emerald-200">
-                  Broadcast Active ({appState.share.state})
+              <div className={`rounded-lg border p-4 space-y-2 text-xs ${
+                appState.share.finished ? 'border-white/10 bg-white/5' : 'border-emerald-500/30 bg-emerald-500/10'
+              }`}>
+                <div className="font-semibold">
+                  {appState.share.finished ? 'Broadcast ended' : `Broadcast (${appState.share.state})`}
                 </div>
                 <div className="font-mono text-slate-200">
                   Session: {appState.share.session_id}

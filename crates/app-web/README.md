@@ -84,11 +84,16 @@ only while a Share or Watch is active - see `src/static/app.js`. No WebSocket, n
 | `GET /api/state` | the current `AppStateView` - readiness, identity, and (if active) the live Share or Watch view |
 | `GET /api/sessions` | `App::discover_sessions()`'s result - every session that is joinable *right now* (Stage 14D unchanged) |
 | `POST /api/share` | `{"source": "screen"\|"synthetic", "access": "public"\|"allowed", "allowed_agents": [...]}` - `access` defaults to public; an unknown value is a 400; `allowed_agents` are validated (see "Private sessions") |
-| `POST /api/share/stop` | `request_stop()` then `finish_share()` - only responds once the existing Stage 14E drain has completed |
+| `POST /api/share/stop` | Ends the current broadcast and waits for its drain. Pass `{ "session_id": "…" }` to scope Stop to the displayed broadcast. A repeated Stop returns the resulting state. |
 | `POST /api/watch` | `{"session_id": "..."}` - Stage 14H.5: starts the **decode-free** watch (`App::start_watch_encoded`); see "Browser video" below |
 | `POST /api/watch/{watch_id}/stop` | needs `Authorization: Bearer <watch_token>`; then `request_stop_watch()` and `finish_watch()` - strictly local; never touches the publisher's session (Stage 14G.3 unchanged). Idempotent: repeating it (or a late one for an older watch) replays that watch's result and never touches a newer watch. See "Watch ownership". |
 | `POST /api/watch/stop` | **removed** (answers `410 Gone`): it stopped whatever watch was active |
 | `GET /api/watch/video` (WebSocket) | Stage 14H.5: the browser video carrier - see "Browser video" below |
+
+The server finalises a publisher after its task exits, including when every browser is closed.
+The terminal publisher error is available from `GET /api/state` until the next accepted
+share or watch. [Publisher lifecycle investigation](../../docs/INTEGRATION-PROGRESS.md#p0-automatic-publisher-finalisation)
+
 
 Errors are `{"error": "<message>"}` with a normal 4xx/5xx status, using the same
 `Display` text (`{:#}`) `holochain-moq-app`'s own CLI already prints for the identical

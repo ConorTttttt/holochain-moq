@@ -53,14 +53,12 @@
 //!   Dropping the sender (e.g. the whole `App` being dropped) has the same effect as
 //!   sending: the task's `stop` future resolves either way, since it only inspects
 //!   whether the channel is closed, not what (if anything) was sent.
-//! * **How its result is collected.** A single `oneshot::Receiver` per operation
-//!   (`done_rx`), fed exactly once by the task before it ends. `finished` (an
-//!   `Arc<AtomicBool>`, set immediately before that send) lets the interactive loop poll
-//!   non-destructively (`share_finished`/`watch_finished`) without ever touching
-//!   `done_rx` itself - only [`App::finish_share`]/[`App::finish_watch`] do that, and
-//!   each `take()`s its `Active*` first, so the channel can be consumed at most once by
-//!   construction (a second call finds nothing to finish and returns a plain `Err`,
-//!   never a stale or duplicate result).
+//! * **How its result is collected.** The publisher's join handle owns the result.
+//!   A channel closes when that task exits, allowing app-web to wake without consuming
+//!   the result. `finish_share` awaits the handle by reference and releases ownership
+//!   after it receives the result. A watch keeps its existing result channel and
+//!   completion flag. The interactive loop can observe either completion without
+//!   consuming the result.
 //! * **If the app is exiting.** `crates/app`'s own binary (`main.rs`) races every
 //!   interactive prompt against `tokio::signal::ctrl_c()` (and treats stdin EOF the same
 //!   way): if either fires while a share or watch is active, the app performs the same
@@ -70,13 +68,10 @@
 //!   impatient `SIGINT` while already shutting down), nothing here can run - that is a
 //!   platform-level limit no cooperative shutdown code can close, not a gap in this
 //!   crate's own logic.
-//! * **If the operation fails unexpectedly.** `end_session`/`Sharer::finish()` (Share) or
-//!   the task's own error return (Watch) still run/resolve normally - `run_result`/`result`
-//!   is whatever `Sharer::run`/`watch_with_status` produced, `Ok` or `Err`, and is
-//!   delivered through `done_rx` exactly like a clean outcome. Nothing here treats a
-//!   panic specially beyond what `oneshot` already guarantees: a panicking task drops
-//!   `done_tx` without sending, so `done_rx.await` resolves to `Err` (a closed channel,
-//!   handled explicitly in both `finish_share` and `finish_watch`), never hangs.
+//! * **If the operation fails unexpectedly.** A publisher error follows the same
+//!   directory update and media drain as normal completion. The app retains the terminal
+//!   error after returning to Ready. A publisher task panic reaches the app as a join
+//!   error. Watch errors continue through their result channel.
 //! * **Whether cancellation leaves resources behind.** No: `Sharer::finish()` (Share) and
 //!   dropping the sink/`AvHalf` at the end of `watch_with_status` (Watch) are the same
 //!   cleanup that already runs on any other path through those functions - `crates/app`
@@ -259,6 +254,7 @@ pub struct App<D: holochain_moq_node::PeerDirectory> {
     state: AppState,
     /// Set while `state` is `Sharing(Live)` or `Sharing(Ending)`; see [`Self::start_share`].
     active_share: Option<ActiveShare>,
+    last_share_result: Option<Result<(), ShareFailure>>,
     /// Set while `state` is `Watching(Connecting|Live|Reconnecting)`; see
     /// [`Self::start_watch`].
     active_watch: Option<ActiveWatch>,
@@ -290,6 +286,7 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
             node: Arc::new(node),
             state: AppState::Starting,
             active_share: None,
+            last_share_result: None,
             active_watch: None,
             active_encoded_watch: None,
             admission_signer: None,
@@ -360,6 +357,7 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
         if !matches!(self.state, AppState::Ready { .. }) {
             return false;
         }
+        self.last_share_result = None;
         self.state = AppState::Sharing(SharingState::ChoosingSource);
         true
     }
@@ -369,6 +367,7 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
         if !matches!(self.state, AppState::Ready { .. }) {
             return false;
         }
+        self.last_share_result = None;
         self.state = AppState::Watching(WatchingState::Discovering);
         true
     }
@@ -478,12 +477,38 @@ struct ActiveShare {
     media: holochain_moq_screenshare::MediaStatsHandle,
     source: ShareSource,
     stop_tx: Option<oneshot::Sender<()>>,
-    done_rx: oneshot::Receiver<anyhow::Result<u64>>,
-    /// Set by the background task just before it sends on `done_rx`, so the interactive
-    /// loop can cheaply check "has this finished on its own" (source ended, or failed)
-    /// without consuming `done_rx` - only [`App::finish_share`] does that.
-    finished: Arc<AtomicBool>,
+    agent: AgentPubKeyB64,
+    task: tokio::task::JoinHandle<Result<u64, PublisherTaskFailure>>,
+    completion: tokio::sync::watch::Receiver<()>,
 }
+
+#[derive(Debug)]
+struct PublisherTaskFailure {
+    kind: &'static str,
+    error: anyhow::Error,
+}
+
+/// The last terminal publisher error, retained until a new operation is accepted.
+#[derive(Debug)]
+pub struct ShareFailure {
+    pub kind: &'static str,
+    pub message: String,
+}
+
+fn publisher_failure(error: anyhow::Error) -> PublisherTaskFailure {
+    let kind = if error.is::<holochain_moq_video::VideoSourceError>() {
+        "capture_failed"
+    } else if error.is::<holochain_moq_realtime::media::PublicationSendFailed>() {
+        "transport_failed"
+    } else {
+        "encoder_failed"
+    };
+    PublisherTaskFailure { kind, error }
+}
+
+/// Allow the durable update to precede the existing bounded media drain even when
+/// the conductor is unresponsive. Session expiry remains the fallback in that case.
+const SHARE_DIRECTORY_END_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// Stage 14G.2: bind, announce and start running an existing `Sharer` in the
@@ -568,35 +593,56 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         let stats = sharer.stats();
         let media = sharer.media_stats();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let (done_tx, done_rx) = oneshot::channel::<anyhow::Result<u64>>();
-        let finished = Arc::new(AtomicBool::new(false));
+        let (completed, completion) = tokio::sync::watch::channel(());
         let node = self.node.clone();
         let session_for_task = session.clone();
-        let finished_for_task = finished.clone();
         let mut sharer = sharer;
         let (lc_task, op_task) = (lc.clone(), op.clone());
-        tokio::spawn(
+        let task = tokio::spawn(
             async move {
-                let stop_fut = async move {
-                    let _ = stop_rx.await;
-                };
-                let run_result = sharer.run(video, stop_fut).await;
+                // Closing the notification channel wakes the finaliser on every task exit.
+                let _completion = completed;
+                let mut stopped = false;
+                let run_result = sharer
+                    .run(video, async {
+                        stopped = stop_rx.await.is_ok();
+                    })
+                    .await
+                    .map_err(publisher_failure);
                 lc_task.event(&op_task, "share.ending", None);
-                // Stage 14E invariant, preserved: the session is marked `Ended` and the
-                // publication fully drained/finished before this reports a result -
-                // unconditionally, whatever `run` returned.
-                if let Err(e) = end_session(&node, session_for_task).await {
-                    tracing::warn!(error = %e, "could not mark the session ended");
+
+                let directory_result = match tokio::time::timeout(
+                    SHARE_DIRECTORY_END_LIMIT,
+                    end_session(&node, session_for_task),
+                )
+                .await
+                {
+                    Ok(result) => result.map_err(anyhow::Error::from),
+                    Err(_) => Err(anyhow::anyhow!("timed out marking the session ended")),
+                };
+                if let Err(error) = &directory_result {
+                    tracing::warn!(%error, "could not mark the session ended");
                 }
                 sharer.finish().await;
-                match &run_result {
-                    Ok(_) => lc_task.terminal(&op_task, "share.ended", None, None),
-                    Err(_) => {
-                        lc_task.terminal(&op_task, "share.failed", Some("publish_failed"), None)
+
+                let result = run_result.and_then(|objects| {
+                    directory_result
+                        .map(|_| objects)
+                        .map_err(|error| PublisherTaskFailure {
+                            kind: "session_cleanup_failed",
+                            error,
+                        })
+                });
+                match &result {
+                    Ok(_) => {
+                        let reason = if stopped { "stopped" } else { "source_ended" };
+                        lc_task.terminal(&op_task, "share.ended", None, Some(reason.into()));
+                    }
+                    Err(failure) => {
+                        lc_task.terminal(&op_task, "share.failed", Some(failure.kind), None)
                     }
                 }
-                finished_for_task.store(true, Ordering::SeqCst);
-                let _ = done_tx.send(run_result);
+                result
             }
             .instrument(tracing::info_span!("share", op = %op)),
         );
@@ -608,8 +654,9 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
             media,
             source,
             stop_tx: Some(stop_tx),
-            done_rx,
-            finished,
+            agent,
+            task,
+            completion,
         });
         self.state = AppState::Sharing(SharingState::Live);
         lc.event(&op, "share.live", None);
@@ -656,7 +703,20 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     pub fn share_finished(&self) -> bool {
         self.active_share
             .as_ref()
-            .is_some_and(|a| a.finished.load(Ordering::SeqCst))
+            .is_some_and(|a| a.task.is_finished())
+    }
+
+    /// Passive notification that closes with the active publisher task, including on panic.
+    pub fn share_completion(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.active_share.as_ref().map(|a| a.completion.clone())
+    }
+
+    pub fn share_completed(&self) -> bool {
+        self.last_share_result.is_some()
+    }
+
+    pub fn last_share_failure(&self) -> Option<&ShareFailure> {
+        self.last_share_result.as_ref()?.as_ref().err()
     }
 
     /// Ask an active share to stop and enter `Ending`. Idempotent: a second call (or one
@@ -683,18 +743,38 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// erroring, or the task never reporting) surfaces as `Err` rather than a fabricated
     /// application state; the shell still returns to `Ready`.
     pub async fn finish_share(&mut self) -> anyhow::Result<u64> {
-        let Some(active) = self.active_share.take() else {
+        let Some(active) = self.active_share.as_mut() else {
             anyhow::bail!("no active share to finish");
         };
+        // Await by reference so a cancelled stop/shutdown cannot lose the handle or
+        // strand the app in Ending. Once the result arrives there are no more awaits.
         self.state = AppState::Sharing(SharingState::Ending);
-        let result = active
-            .done_rx
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("the share task ended without a result")));
+        let result = (&mut active.task).await.unwrap_or_else(|error| {
+            self.lifecycle.terminal(
+                &active.op,
+                "share.failed",
+                Some("publisher_task_failed"),
+                None,
+            );
+            Err(PublisherTaskFailure {
+                kind: "publisher_task_failed",
+                error: anyhow::Error::new(error).context("publisher task did not complete"),
+            })
+        });
+        let active = self
+            .active_share
+            .take()
+            .expect("publisher result belongs to the active share");
         self.state = AppState::Sharing(SharingState::Ended);
-        let agent = self.agent().await?;
-        self.state = AppState::Ready { agent };
-        result
+        self.last_share_result =
+            Some(result.as_ref().map(|_| ()).map_err(|failure| ShareFailure {
+                kind: failure.kind,
+                message: format!("{:#}", failure.error),
+            }));
+        self.state = AppState::Ready {
+            agent: active.agent,
+        };
+        result.map_err(|failure| failure.error)
     }
 }
 
@@ -1756,7 +1836,7 @@ mod tests {
 
         // Give the background task a bounded amount of time to actually reach the end
         // of its (tiny, finite) source and report - polling `share_finished()`, never
-        // consuming `done_rx` directly (only `finish_share` may do that).
+        // consuming the task result directly (only `finish_share` may do that).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !a.share_finished() {
             assert!(
@@ -2729,6 +2809,88 @@ mod tests {
             "Ended must already be durable by the time finish_share reports completion"
         );
         assert!(session.ended_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelling_finish_share_leaves_the_publisher_owned_until_completion() {
+        let mut app = self::app();
+        app.connect().await.unwrap();
+        assert!(app.choose_share());
+        app.start_share(
+            share_cfg("cancel-finish"),
+            None,
+            ShareSource::Synthetic,
+            synthetic(u64::MAX),
+            AccessConfig::Public,
+        )
+        .await
+        .unwrap();
+        let op = app.share_op().unwrap();
+        assert!(app.request_stop());
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, app.finish_share())
+                .await
+                .is_err()
+        );
+        assert_eq!(app.share_op(), Some(op));
+        assert!(app.finish_share().await.is_ok());
+        assert!(matches!(app.state(), AppState::Ready { .. }));
+    }
+
+    #[tokio::test]
+    async fn publication_send_failure_returns_to_ready_with_its_transport_classification() {
+        use holochain_moq_realtime::{
+            certs, publish_media, GroupedSyntheticSource, MediaObject, MediaPublication,
+            MoqLivePublication,
+        };
+
+        let cfg = share_cfg("transport-error");
+        let (cert, key, _) = certs::generate_localhost_cert_with_identity(&cfg.cert_dir).unwrap();
+        let mut publication =
+            MoqLivePublication::bind(cfg.bind, &cert, &key, "alice", "video").unwrap();
+        publication
+            .send_object(&MediaObject {
+                group: 1,
+                sequence: 0,
+                random_access: true,
+                timestamp_ms: 0,
+                payload: vec![1].into(),
+            })
+            .await
+            .unwrap();
+        // The real MoQ publication rejects an object in a group older than its
+        // current one. Exercise the same sending boundary as Sharer::run.
+        let mut source = GroupedSyntheticSource::new(Duration::from_millis(1), 1).with_groups(1);
+        let error = publish_media(&mut publication, &mut source, std::future::pending())
+            .await
+            .unwrap_err();
+        let failure = publisher_failure(error);
+        assert_eq!(failure.kind, "transport_failed");
+        assert!(format!("{:#}", failure.error).contains("older than the open group"));
+        publication.abort().await;
+
+        // Inject that result at the publisher task boundary. Let the real share
+        // complete its teardown so the test exercises the App transition with
+        // the same terminal error a failed send delivers.
+        let mut app = self::app();
+        app.connect().await.unwrap();
+        assert!(app.choose_share());
+        app.start_share(
+            share_cfg("transport-finalisation"),
+            None,
+            ShareSource::Synthetic,
+            synthetic(2),
+            AccessConfig::Public,
+        )
+        .await
+        .unwrap();
+        let active = app.active_share.as_mut().unwrap();
+        let original = std::mem::replace(&mut active.task, tokio::spawn(async { Err(failure) }));
+        assert!(original.await.unwrap().is_ok());
+        assert!(app.finish_share().await.is_err());
+        assert!(matches!(app.state(), AppState::Ready { .. }));
+        assert_eq!(app.last_share_failure().unwrap().kind, "transport_failed");
     }
 
     #[tokio::test]

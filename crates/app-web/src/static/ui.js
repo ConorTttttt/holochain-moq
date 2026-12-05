@@ -263,7 +263,8 @@
       }
     }
     if (appState === "sharing") {
-      return headline("sharing", share && share.state === "ending" ? "Stopping..." : "");
+      if (share?.finished || share?.state === "ended") return headline("ended", "The broadcast has ended.");
+      return headline("sharing", share?.state === "ending" ? "Stopping..." : "");
     }
     // Ready: how the last operation ended, if there was one.
     switch (ctx.lastErrorKind) {

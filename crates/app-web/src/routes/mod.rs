@@ -48,16 +48,25 @@ pub struct AppHandle<D: SessionDirectory + Send + Sync + 'static> {
     pub media_bind: std::net::SocketAddr,
     pub media_advertise: Option<std::net::SocketAddr>,
     pub synthetic_profile: crate::config::SyntheticProfile,
-    pub(crate) screen_setup: Arc<std::sync::Mutex<ScreenSetup>>,
+    pub(crate) publisher_control: Arc<std::sync::Mutex<PublisherControl>>,
 }
 
 #[derive(Default)]
-pub(crate) struct ScreenSetup {
+pub(crate) struct PublisherControl {
+    // The HTTP operation owns the picker reservation and fences delayed Stop requests.
+    op: Option<holochain_moq_app::lifecycle::OpId>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     shutting_down: bool,
 }
 
-impl ScreenSetup {
+impl PublisherControl {
+    fn release(&mut self, op: &holochain_moq_app::lifecycle::OpId) {
+        if self.op.as_ref() == Some(op) {
+            self.op = None;
+            self.cancel = None;
+        }
+    }
+
     fn cancel(&mut self) -> bool {
         self.cancel
             .take()
@@ -76,7 +85,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
             media_bind: self.media_bind,
             media_advertise: self.media_advertise,
             synthetic_profile: self.synthetic_profile,
-            screen_setup: self.screen_setup.clone(),
+            publisher_control: self.publisher_control.clone(),
         }
     }
 }
@@ -93,7 +102,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             media_bind: crate::config::DEFAULT_MEDIA_BIND,
             media_advertise: None,
             synthetic_profile: crate::config::SyntheticProfile::default(),
-            screen_setup: Arc::default(),
+            publisher_control: Arc::default(),
         }
     }
 
@@ -284,15 +293,17 @@ pub async fn shutdown_app<D: SessionDirectory + Send + Sync + 'static>(
     limit: std::time::Duration,
 ) -> bool {
     {
-        let mut setup = handle.screen_setup.lock().unwrap();
+        let mut setup = handle.publisher_control.lock().unwrap();
         setup.shutting_down = true;
         setup.cancel();
     }
     tokio::time::timeout(limit, async {
         let mut app = handle.app.lock().await;
-        if app.request_stop() {
+        if let Some(op) = app.share_op() {
+            app.request_stop();
             tracing::info!("shutdown: ending the active share");
-            if let Err(e) = app.finish_share().await {
+            if let Err(e) = share::finish_publisher(&handle.publisher_control, &mut app, &op).await
+            {
                 tracing::warn!("shutdown: the share did not end cleanly: {e:#}");
             }
         }
