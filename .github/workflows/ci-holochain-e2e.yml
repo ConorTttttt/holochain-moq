@@ -2,18 +2,21 @@ name: CI — Holochain 0.7.0 DNA & E2E
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - fix/sprint3-ci-activation
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - integration/sprint2-streaming-foundation
+      - integration/sprint25-alpha2-convergence
+      - integration/sprint3-browser-audio-foundation
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
-      - "crates/holochain-e2e/**"
-      - "crates/hdk-bridge/**"
-      - "crates/node/**"
-      - "crates/realtime/**"
-      - "crates/app/**"
-      - "crates/app-web/**"
+      - "crates/**"
+      - "dna/**"
+      - "dnas/**"
       - "scripts/ci/**"
       - ".github/workflows/ci-holochain-e2e.yml"
   schedule:
@@ -29,19 +32,22 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: "1.99.0"
-  HOLOCHAIN_RELEASE: "https://github.com/holochain/holochain/releases/download/holochain-0.7.0"
-  HC_LINUX_SHA256: "f1eca56b97bc2261324e00e0e86a274f7dc8363f73264e697fd0c0216b2aac23"
-  HOLOCHAIN_LINUX_SHA256: "ffa40a0c6fab5ce062c4af76328dfe2de143256ddf791a504d72bca698a9ba20"
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   holochain-e2e:
     name: Holochain 0.7.0 DNA Verification & Two-Conductor E2E
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
-        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Install Linux build dependencies
         run: |
@@ -56,33 +62,22 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Install SHA-256-verified Holochain 0.7.0 binaries (hc & holochain)
-        run: |
-          mkdir -p "${HOME}/.local/bin"
-          curl -fsSL "${HOLOCHAIN_RELEASE}/hc-x86_64-unknown-linux-gnu" -o "${HOME}/.local/bin/hc"
-          curl -fsSL "${HOLOCHAIN_RELEASE}/holochain-x86_64-unknown-linux-gnu" -o "${HOME}/.local/bin/holochain"
-          (
-            cd "${HOME}/.local/bin"
-            printf '%s  hc\n%s  holochain\n' "${HC_LINUX_SHA256}" "${HOLOCHAIN_LINUX_SHA256}" | sha256sum -c -
-          )
-          chmod +x "${HOME}/.local/bin/hc" "${HOME}/.local/bin/holochain"
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-          "${HOME}/.local/bin/hc" --version
-          "${HOME}/.local/bin/holochain" --version
+      - name: Install SHA-256-verified Holochain 0.7.0 binaries
+        run: bash scripts/ci/install-holochain-linux.sh
 
       - name: Verify DNA/hApp SHA-256 checksums and exact DnaHash values
+        id: verify-dna
         env:
           REQUIRE_HC: "1"
         run: ./scripts/ci/verify-dna-artifacts.sh
 
-      - name: Cache Cargo registry and E2E target
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target-e2e
           key: linux-hc070-e2e-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             linux-hc070-e2e-${{ env.RUST_TOOLCHAIN }}-
@@ -108,6 +103,7 @@ jobs:
           done
 
       - name: Run social_dna Holochain E2E binary serially (transparent reporting)
+        if: ${{ !cancelled() && steps.verify-dna.outcome == 'success' }}
         run: |
           unset CARGO_TARGET_DIR
           mkdir -p "${RUNNER_TEMP}/moq-e2e-social-tmp"

@@ -2,7 +2,11 @@ name: CI — Native Windows x64 MSVC
 
 on:
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - integration/sprint2-streaming-foundation
+      - integration/sprint25-alpha2-convergence
+      - integration/sprint3-browser-audio-foundation
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -11,7 +15,9 @@ on:
       - "scripts/ci/**"
       - ".github/workflows/ci-windows.yml"
   push:
-    branches: [main]
+    branches:
+      - main
+      - fix/sprint3-ci-activation
   workflow_dispatch:
 
 permissions:
@@ -26,18 +32,24 @@ env:
   RUST_TARGET: "x86_64-pc-windows-msvc"
   NODE_VERSION: "22.22.0"
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   windows-msvc-build-and-test:
     name: Native Windows x64 MSVC (app-web, Win32 Diagnostics & Frontend)
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Checkout repository
-        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -47,25 +59,41 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           rustup toolchain install "$env:RUST_TOOLCHAIN-$env:RUST_TARGET" --profile minimal
           rustup default "$env:RUST_TOOLCHAIN-$env:RUST_TARGET"
           rustc --version
           cargo --version
 
-      - name: Verify MSVC, CMake, Perl, and NASM tools
+      - name: Install SHA-256-verified NASM 3.02
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $NasmDir = Join-Path $env:RUNNER_TEMP 'moq-nasm'
+          $Archive = Join-Path $env:RUNNER_TEMP 'nasm-3.02-win64.zip'
+          $Uri = 'https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip'
+          Invoke-WebRequest $Uri -OutFile $Archive
+          $Expected = '161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7'
+          if ((Get-FileHash $Archive -Algorithm SHA256).Hash -ne $Expected) {
+            throw 'NASM archive SHA-256 mismatch'
+          }
+          Expand-Archive -Path $Archive -DestinationPath $NasmDir
+          Join-Path $NasmDir 'nasm-3.02' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify CMake, Perl, and NASM on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           Get-Command cmake.exe, perl.exe, nasm.exe, git.exe, node.exe, npm.cmd | Format-Table Name, Source
 
-      - name: Cache Cargo registry and Windows target
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target
           key: windows-msvc-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             windows-msvc-${{ env.RUST_TOOLCHAIN }}-
@@ -74,57 +102,63 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $SodiumDir = Join-Path $env:RUNNER_TEMP 'moq-sodium'
           New-Item -ItemType Directory -Force $SodiumDir | Out-Null
           $Base = 'https://download.libsodium.org/libsodium/releases'
           foreach ($File in 'libsodium-1.0.22-stable-msvc.zip', 'libsodium-1.0.22-stable-msvc.zip.minisig') {
             Invoke-WebRequest "$Base/$File" -OutFile (Join-Path $SodiumDir $File)
           }
-          Invoke-WebRequest "$Base/libsodium-1.0.22-stable.tar.gz" -OutFile (Join-Path $SodiumDir 'LATEST.tar.gz')
-          Invoke-WebRequest "$Base/libsodium-1.0.22-stable.tar.gz.minisig" -OutFile (Join-Path $SodiumDir 'LATEST.tar.gz.minisig')
           "SODIUM_DIST_DIR=$SodiumDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build holochain-moq-app-web (native Windows MSVC)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --locked --target $env:RUST_TARGET -p holochain-moq-app-web
 
       - name: Build holochain-moq-app-web release binary on main/dispatch
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: (github.ref == 'refs/heads/main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --locked --release --target $env:RUST_TARGET -p holochain-moq-app-web
 
       - name: Test Win32 kernel32.dll process diagnostics (codec-av1 procstat)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --target $env:RUST_TARGET -p holochain-moq-codec-av1 --lib procstat::
 
       - name: Test screen-linux Windows stub/config compatibility
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --target $env:RUST_TARGET -p holochain-moq-screen-linux --lib
 
       - name: Test holochain-moq-app-web security, config, and Sprint 2 integration
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo test --locked --target $env:RUST_TARGET -p holochain-moq-app-web --bin holochain-moq-app-web -- guard:: ownership:: telemetry:: stream_config:: routes::social:: tests_sprint2_integration::
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --target $env:RUST_TARGET -p holochain-moq-app-web --bin holochain-moq-app-web -- guard:: ownership:: telemetry:: stream_config:: routes::social:: tests_sprint2_integration:: --test-threads=1
 
       - name: Run built-in static JS tests on Windows
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           node --test crates/app-web/src/static/markup.test.js crates/app-web/src/static/style.test.js crates/app-web/src/static/ui.test.js crates/app-web/src/static/video.test.js
 
       - name: Install, typecheck, test, and build frontend on Windows
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           npm.cmd ci --prefix frontend
           npm.cmd --prefix frontend run typecheck
           npm.cmd --prefix frontend test
