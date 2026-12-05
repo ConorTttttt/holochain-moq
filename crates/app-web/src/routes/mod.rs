@@ -48,6 +48,7 @@ pub struct AppHandle<D: SessionDirectory + Send + Sync + 'static> {
     pub media_bind: std::net::SocketAddr,
     pub media_advertise: Option<std::net::SocketAddr>,
     pub synthetic_profile: crate::config::SyntheticProfile,
+    pub capabilities: Arc<crate::stream_config::HostCapabilities>,
     pub(crate) publisher_control: Arc<std::sync::Mutex<PublisherControl>>,
 }
 
@@ -57,6 +58,8 @@ pub(crate) struct PublisherControl {
     op: Option<holochain_moq_app::lifecycle::OpId>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     shutting_down: bool,
+    /// Effective streaming configuration of the active share, cleared on release.
+    effective_config: Option<crate::stream_config::EffectiveStreamConfigView>,
 }
 
 impl PublisherControl {
@@ -64,6 +67,17 @@ impl PublisherControl {
         if self.op.as_ref() == Some(op) {
             self.op = None;
             self.cancel = None;
+            self.effective_config = None;
+        }
+    }
+
+    pub(crate) fn set_effective_config(
+        &mut self,
+        op: &holochain_moq_app::lifecycle::OpId,
+        config: crate::stream_config::EffectiveStreamConfigView,
+    ) {
+        if self.op.as_ref() == Some(op) {
+            self.effective_config = Some(config);
         }
     }
 
@@ -85,6 +99,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
             media_bind: self.media_bind,
             media_advertise: self.media_advertise,
             synthetic_profile: self.synthetic_profile,
+            capabilities: self.capabilities.clone(),
             publisher_control: self.publisher_control.clone(),
         }
     }
@@ -102,8 +117,25 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             media_bind: crate::config::DEFAULT_MEDIA_BIND,
             media_advertise: None,
             synthetic_profile: crate::config::SyntheticProfile::default(),
+            capabilities: Arc::new(crate::stream_config::HostCapabilities::probe()),
             publisher_control: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_capabilities(mut self, caps: crate::stream_config::HostCapabilities) -> Self {
+        self.capabilities = Arc::new(caps);
+        self
+    }
+
+    pub fn effective_stream_config(
+        &self,
+    ) -> Option<crate::stream_config::EffectiveStreamConfigView> {
+        self.publisher_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective_config
+            .clone()
     }
 
     pub fn with_social(mut self, social: Arc<dyn SocialDirectory>) -> Self {
@@ -557,6 +589,7 @@ pub fn router_with_policy<D: SessionDirectory + Send + Sync + 'static>(
         // The old unscoped stop ended whatever watch was active; it is gone.
         .route("/api/watch/stop", post(watch::post_watch_stop_removed))
         .route("/api/diagnostics", get(state::get_diagnostics::<D>))
+        .route("/api/capabilities", get(state::get_capabilities::<D>))
         .route("/api/media/timings", get(state::get_media_timings::<D>))
         .route(
             "/api/watch/video",

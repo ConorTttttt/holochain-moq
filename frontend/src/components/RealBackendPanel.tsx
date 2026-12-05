@@ -21,10 +21,13 @@ import { readWatchCredential, storeWatchCredential, type WatchCredential } from 
 import {
   AppStateView,
   DurableChannelProfile,
+  EncoderBackend,
   RealBackendError,
   SessionView,
   SocialFollowLists,
   SocialModerationLists,
+  StreamCapabilitiesView,
+  StreamProfileId,
 } from '../api/types';
 import { AppView } from './TopBar';
 
@@ -79,6 +82,13 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   const [shareSource, setShareSource] = useState<'screen' | 'synthetic'>('synthetic');
   const [shareAccess, setShareAccess] = useState<'public' | 'allowed'>('public');
   const [allowedAgentsText, setAllowedAgentsText] = useState('');
+  const [capabilities, setCapabilities] = useState<StreamCapabilitiesView | null>(null);
+  const [shareProfile, setShareProfile] = useState<StreamProfileId>('standard');
+  const [shareEncoder, setShareEncoder] = useState<EncoderBackend>('rav1e');
+  const [shareKeyframeMs, setShareKeyframeMs] = useState<number>(333);
+  const [sharePreset, setSharePreset] = useState<string>('');
+  const [shareQuality, setShareQuality] = useState<string>('');
+  const [allowExploratory, setAllowExploratory] = useState<boolean>(false);
 
   const videoUrl = client.videoWebSocketUrl();
   const watchCredential = useRef<WatchCredential | null | undefined>(undefined);
@@ -188,11 +198,12 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
 
   useEffect(() => {
     void refresh();
+    void client.getCapabilities().then(setCapabilities, () => {});
     const id = window.setInterval(() => {
       void refresh();
     }, 2500);
     return () => window.clearInterval(id);
-  }, [refresh]);
+  }, [client, refresh]);
 
   const watch = appState?.state === 'watching' ? appState.watch : null;
   const ownedWatch = watch?.watch_id === watchCredential.current?.id ? watch : null;
@@ -234,11 +245,21 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
               .map((s) => s.trim())
               .filter(Boolean)
           : [];
+      const parsedPreset = sharePreset.trim() !== '' ? Number(sharePreset) : undefined;
+      const parsedQuality = shareQuality.trim() !== '' ? Number(shareQuality) : undefined;
       const next = await client.startShare({
         source: shareSource,
         access: shareAccess,
         allowed_agents,
         title: shareTitle.trim() || undefined,
+        stream_config: {
+          profile: shareProfile,
+          encoder: shareEncoder,
+          keyframe_interval_ms: shareKeyframeMs,
+          ...(parsedPreset !== undefined && !Number.isNaN(parsedPreset) ? { preset: parsedPreset } : {}),
+          ...(parsedQuality !== undefined && !Number.isNaN(parsedQuality) ? { quality: parsedQuality } : {}),
+          ...(allowExploratory ? { allow_exploratory: true } : {}),
+        },
       });
       setAppState(next);
       await refresh();
@@ -686,6 +707,28 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                   </span>
                   <span>Objects: {appState.share.objects_published ?? 0}</span>
                 </div>
+                {appState.share.effective_config && (
+                  <div className="pt-2 border-t border-white/10 text-[11px] font-mono text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+                    <span>
+                      Profile: {appState.share.effective_config.profile}
+                      {appState.share.effective_config.exploratory ? ' (exploratory)' : ''}
+                    </span>
+                    <span>
+                      Output: {appState.share.effective_config.width}×{appState.share.effective_config.height}@{appState.share.effective_config.fps}fps
+                    </span>
+                    <span>
+                      Encoder: {appState.share.effective_config.encoder}
+                      {appState.share.effective_config.encoder_version ? ` ${appState.share.effective_config.encoder_version}` : ''}
+                    </span>
+                    <span>Preset: {appState.share.effective_config.preset}</span>
+                    <span>
+                      {appState.share.effective_config.quality_mode}: {appState.share.effective_config.quality_value}
+                    </span>
+                    <span>
+                      Keyframe: {appState.share.effective_config.keyframe_interval_frames}f ({appState.share.effective_config.keyframe_interval_ms}ms)
+                    </span>
+                  </div>
+                )}
               </div>
             ) : (
               <form onSubmit={(e) => void handleStartShare(e)} className="space-y-4">
@@ -733,6 +776,116 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                     </select>
                   </div>
                 </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Quality Profile
+                    </label>
+                    <select
+                      value={shareProfile}
+                      onChange={(e) => setShareProfile(e.target.value as StreamProfileId)}
+                      className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
+                    >
+                      {(capabilities?.profiles ?? [
+                        { id: 'low_bandwidth' as const, label: 'Low bandwidth (360p15)', width: 640, height: 360, fps: 15, exploratory: false },
+                        { id: 'standard' as const, label: 'Standard (720p15)', width: 1280, height: 720, fps: 15, exploratory: false },
+                        { id: 'smooth' as const, label: 'Smooth (720p30)', width: 1280, height: 720, fps: 30, exploratory: false },
+                        { id: 'high_quality' as const, label: 'High quality (1080p30)', width: 1920, height: 1080, fps: 30, exploratory: false },
+                        { id: 'high_performance' as const, label: 'High performance (1080p60 — exploratory)', width: 1920, height: 1080, fps: 60, exploratory: true },
+                      ]).map((p) => (
+                        <option
+                          key={p.id}
+                          value={p.id}
+                          disabled={p.exploratory && !allowExploratory}
+                        >
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      AV1 Encoder
+                    </label>
+                    <select
+                      value={shareEncoder}
+                      onChange={(e) => {
+                        setShareEncoder(e.target.value as EncoderBackend);
+                        setSharePreset('');
+                        setShareQuality('');
+                      }}
+                      className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
+                    >
+                      {(capabilities?.encoders ?? [
+                        { id: 'rav1e' as const, label: 'rav1e (pure Rust AV1 — default)', available: true, reason: null },
+                      ]).map((enc) => (
+                        <option key={enc.id} value={enc.id} disabled={!enc.available}>
+                          {enc.label}{enc.available ? '' : ' (unavailable)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Keyframe Interval
+                    </label>
+                    <select
+                      value={shareKeyframeMs}
+                      onChange={(e) => setShareKeyframeMs(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
+                    >
+                      <option value={333}>333 ms (default)</option>
+                      <option value={500}>500 ms</option>
+                      <option value={1000}>1000 ms (1 s)</option>
+                      <option value={2000}>2000 ms (2 s)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Preset ({shareEncoder === 'svt_av1' ? '0–13, def 10' : '0–10, def 10'})
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={shareEncoder === 'svt_av1' ? 13 : 10}
+                      value={sharePreset}
+                      onChange={(e) => setSharePreset(e.target.value)}
+                      placeholder="10"
+                      className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      {shareEncoder === 'svt_av1' ? 'CRF (1–63, def 35)' : 'Quantizer (0–255, def 60)'}
+                    </label>
+                    <input
+                      type="number"
+                      min={shareEncoder === 'svt_av1' ? 1 : 0}
+                      max={shareEncoder === 'svt_av1' ? 63 : 255}
+                      value={shareQuality}
+                      onChange={(e) => setShareQuality(e.target.value)}
+                      placeholder={shareEncoder === 'svt_av1' ? '35' : '60'}
+                      className="w-full px-3 py-2 text-sm bg-[#0B0E14] border border-white/15 rounded-lg text-white"
+                    />
+                  </div>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowExploratory}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAllowExploratory(next);
+                      if (!next && shareProfile === 'high_performance') {
+                        setShareProfile('standard');
+                      }
+                    }}
+                    className="rounded border-white/20 bg-[#0B0E14]"
+                  />
+                  <span>Enable exploratory profiles (&gt;30 FPS, e.g. 1080p60 — experimental)</span>
+                </label>
                 {shareAccess === 'allowed' && (
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1">

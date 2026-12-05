@@ -33,7 +33,12 @@ pub async fn get_state<D: SessionDirectory + Send + Sync + 'static>(
     let watch_id = registry.current_watch_id();
     let mut view = AppStateView::from_app(&app)
         .with_watch_id(watch_id)
-        .with_diag(diag);
+        .with_diag(diag)
+        .with_effective_config(if app.share_op().is_some() {
+            handle.effective_stream_config()
+        } else {
+            None
+        });
     // The watch may have changed while this request waited for the app lock.
     view.watch_owned =
         authorization.map(|_| admitted_watch.is_some() && admitted_watch.as_deref() == watch_id);
@@ -47,6 +52,14 @@ pub async fn get_diagnostics<D: SessionDirectory + Send + Sync + 'static>(
 ) -> Json<crate::diag::Diagnostics> {
     let app = handle.app.lock().await;
     Json(crate::diag::diagnostics(&handle, &app))
+}
+
+/// `GET /api/capabilities`: supported streaming profiles, runtime-probed encoders, and
+/// validated configuration limits.
+pub async fn get_capabilities<D: SessionDirectory + Send + Sync + 'static>(
+    State(handle): State<AppHandle<D>>,
+) -> Json<crate::stream_config::StreamCapabilitiesView> {
+    Json(handle.capabilities.view())
 }
 
 /// `GET /api/media/timings`: the bounded per-object stage timestamps of the running share and/or

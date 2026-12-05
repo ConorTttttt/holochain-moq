@@ -16,6 +16,7 @@ import {
   ShareRequest,
   SocialFollowLists,
   SocialModerationLists,
+  StreamCapabilitiesView,
   WatchRequest,
 } from './types';
 import { BackendHealthProbe } from '../services/backendContracts';
@@ -274,6 +275,12 @@ export class RealBackendClient {
 
   getDiagnostics(): Promise<Record<string, unknown>> {
     return this.requestJson<Record<string, unknown>>('/api/diagnostics', {
+      method: 'GET',
+    });
+  }
+
+  getCapabilities(): Promise<StreamCapabilitiesView> {
+    return this.requestJson<StreamCapabilitiesView>('/api/capabilities', {
       method: 'GET',
     });
   }

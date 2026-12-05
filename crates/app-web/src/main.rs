@@ -12,6 +12,7 @@ mod diag;
 mod guard;
 mod ownership;
 mod routes;
+mod stream_config;
 #[cfg(test)]
 mod tests;
 mod video_ws;

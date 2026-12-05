@@ -142,6 +142,17 @@ impl AppStateView {
         self.last_error = Some(message.into());
         self
     }
+
+    /// Attach the active share's effective streaming configuration, if any.
+    pub fn with_effective_config(
+        mut self,
+        config: Option<crate::stream_config::EffectiveStreamConfigView>,
+    ) -> Self {
+        if let Some(share) = self.share.as_mut() {
+            share.effective_config = config;
+        }
+        self
+    }
 }
 
 fn sharing_state_label(s: SharingState) -> &'static str {
@@ -172,6 +183,8 @@ pub struct ShareView {
     pub objects_published: Option<u64>,
     pub viewers: Option<usize>,
     pub finished: bool,
+    /// Effective streaming quality & encoder configuration for this share (additive).
+    pub effective_config: Option<crate::stream_config::EffectiveStreamConfigView>,
 }
 
 impl ShareView {
@@ -202,6 +215,7 @@ impl ShareView {
             objects_published: stats.as_ref().map(|s| s.objects_published()),
             viewers: stats.as_ref().map(|s| s.session_count()),
             finished,
+            effective_config: None,
         }
     }
 }
