@@ -14,14 +14,17 @@ Companion to NETWORK-THREAT-MODEL.md. States what the architecture does and does
 
 **Private broadcasts through a relay are not confidential in the current design.** Do not describe them as confidential in any user-facing text.
 
-## 2. Rules (proposed policy)
-1. Private sessions (`allowed` set) never select a MoQ relay path unless (a) object-level E2E encryption is active, or (b) the publisher opted in for this session to a specific relay fingerprint, with UI disclosure that this relay can see the content. Failure must name the reason.
-2. DHT-discovered relays are never used for private sessions.
-3. Public relayed streams are labelled "relayed – unverified" until object signing exists.
-4. The unpinned subscriber constructor must not be used by relay code (F-08).
-5. No relay is deployed publicly while TLS key logging can be enabled (F-03).
+## 2. Rules (owner decisions)
+1. The initial relay supports **public streams only**. Private sessions (`allowed` set) never select a MoQ relay, including a user-selected relay and including a relay the publisher trusts. There is no opt-in path in the initial release.
+2. Relayed streams without publisher-authenticated media are labelled "relayed – unverified".
+3. TLS hop encryption is not end-to-end confidentiality and must never be described as such.
+4. Private relay delivery requires a separately reviewed end-to-end encryption and key-distribution design (NF-7).
+5. DHT-discovered relays are never used for private sessions (moot until rule 1 changes).
+6. The unpinned subscriber constructor must not be used by relay code (F-08).
+7. No relay is exposed to third parties while TLS key logging can be enabled (F-03).
 
-## 3. Admission v2 (proposed)
+## 3. Admission v2 (see ADMISSION-V2-SPEC.md, authoritative)
+The summary below is superseded by that document.
 Signed payload under a new context, e.g. `.../admission/v2`, covering: verifier-chosen random nonce (not derived from connection id), verifier transport fingerprint, TLS exporter value if available [U], session_id, viewer agent key, expiry. Relay admission uses a distinct context (`.../relay-admission/v1`) that must not verify under the direct context in either direction. A proof for relay A must fail at relay B and at the publisher.
 Delivery of the nonce to the viewer: the pinned moq-transport cannot call `publish_namespace` twice, so options are a SETUP parameter (depends on OQ-5), a response on the control track, or a pre-admission stream. Choice open.
 Acceptance tests are listed per finding in NETWORK-THREAT-MODEL.md and in RELAY-PROTOTYPE-SPEC.md §7.

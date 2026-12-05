@@ -20,5 +20,14 @@ Prerequisites: CLAUDE.md rule 11 defers relay/NAT; starting M1+ needs an explici
 ## Dependencies on Sprint 2.5 and browser audio
 Do not start before Sprint 2.5 lands (UI convergence, bounded staleness, CI, browser audio bridge and playback, A/V sync). Browser audio uses an authenticated local WebSocket path (`crates/app-web/src/video_ws.rs`); relays must not change it. Bounded-staleness work interacts with relay queues (BANDWIDTH §4), so M2 queue defaults should follow the Sprint 2.5 result.
 
-## Recommended next sprint
-Sprint "Network foundations": M0 only plus the M1 pure selector and the relay spike (RELAY-PROTOTYPE-SPEC §8 step 1). It changes no wire protocol and no DNA, resolves the largest unknowns (OQ-1, forwarding feasibility, exporter availability) and fixes F-01/F-03 design before any network exposure.
+## Relationship to the Network Foundations Sprint
+NETWORK-FOUNDATIONS-SPRINT.md (NF-0..NF-7) supersedes M0-M2 and part of M3/M5 above: NF-0 ≈ M0 version checks, NF-1/NF-2 = F-01/F-03 fixes (previously folded into M0/M3), NF-3 ≈ M1 selector, NF-4 ≈ M2, NF-5 ≈ the object-signing part of M5, NF-6 ≈ M8, NF-7 = the private-relay part of M5. Private relay delivery (M5) is out of the initial release. Later milestones M4, M6, M7, M9, M10 are unchanged and follow G3.
+
+## Recommended implementation sequence
+1. Owner decisions OD-1..OD-7.
+2. NF-0 (verification, docs and comment corrections).
+3. NF-1 and NF-2 (P0 security), in parallel with NF-3; rebase on the Sprint 2.5 convergence branch and sequence around Sprint 3 browser audio.
+4. Gate G1: independent re-review of Admission v2.
+5. NF-4 (public-relay prototype), Gate G2.
+6. NF-5, NF-6, Gate G3.
+7. NF-7 design review; remaining milestones.

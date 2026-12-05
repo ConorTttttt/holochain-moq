@@ -1,25 +1,26 @@
 # MoQ Relay Architecture
 
-Status: PROPOSED, not implemented. A relay is an ordinary MoQ endpoint with no Holochain dependency in the data path. Security gating is in NETWORK-THREAT-MODEL.md and PRIVATE-RELAY-SECURITY.md. Implementation choice (option A: own relay on pinned moq-transport 0.16.2) and alternatives are in INTERNET-STREAMING-ARCHITECTURE.md §5. Feasibility of option A is **unverified**: library message support is not relay support, and OQ-1/OQ-5 are open.
+Status: PROPOSED, not implemented. **Initial scope: public streams only (owner decision).** A relay is an ordinary MoQ endpoint with no Holochain dependency in the data path. Security gating is in NETWORK-THREAT-MODEL.md and PRIVATE-RELAY-SECURITY.md. Implementation choice (option A: own relay on pinned moq-transport 0.16.2) and alternatives are in INTERNET-STREAMING-ARCHITECTURE.md §5. Feasibility of option A is **unverified**: library message support is not relay support, and OQ-1/OQ-5 are open.
 
 ## 1. Roles and identity
 - Relay identity = TLS cert fingerprint (same scheme as peers) plus optional Ed25519 relay key signing its advertisement. Certificates currently regenerate each run (audit); a relay needs a persistent certificate to be useful, which is a change for the relay crate only.
 - Operator identity = DHT author of the advertisement. Authorship gives no authority or trustworthiness.
-- Publisher→relay and viewer→relay authentication use relay-bound contexts (PRIVATE-RELAY-SECURITY.md §3), never the direct-mode context.
+- Authorisation follows D-1 (ADMISSION-V2-SPEC.md §11): publisher-issued short-lived capabilities and an issuer certificate; the relay never calls Holochain. For public streams only the publisher side is needed (issuer certificate + derived namespace + proof of possession); viewers are anonymous. Viewer capabilities are for later restricted modes and are not part of the initial release.
+- Clients reach the relay as the repo's nodes do today: ALPN `h3`, WebTransport CONNECT carrying protocol `moqt-16` [SV `crates/realtime/src/path.rs:44`].
 
 ## 2. Flows
 ```
 Publisher registration                      Viewer subscription
  P ==QUIC(pinned relay fp)==> R              V ==QUIC(pinned relay fp)==> R
  P: SETUP                                     V: SETUP
- P: relay-bound proof + namespace claim       V: relay-bound proof (private only)
+ P: issuer certificate + proof (role 0x03)    V: anonymous (public streams only)
  R: verify sig, claim, policy, quota          R: admit; gate cache + keyframe fwd (R-10)
  P: PUBLISH_NAMESPACE ns                      V: SUBSCRIBE ns/track
  P: objects (video, audio, control) ==> R     R: latest group from cache, then live
  R: one upstream per track, N downstream      V: keyframe request on reverse track,
                                                  R coalesces upstream
 ```
-Namespace for public streams: `holochain-moq/<stream_id>/<publisher_agent_b64>`, key must match the claim. Private sessions use opaque namespaces (R-09).
+Namespace: derived from the root key and session id (`hm2/<hex SHA-256(...)>`, ADMISSION-V2-SPEC.md §11), so only the root holder can claim it and it does not reveal the AgentPubKey. This replaces the earlier `holochain-moq/<stream_id>/<agent_b64>` proposal.
 
 ## 3. Fanout, backpressure, bounds
 Proposed defaults mirror the repo's per-subscriber limits (256 objects, 32 MiB, drop-oldest; subscribe.rs:426-524). **Numbers for caps are placeholders to be set by benchmark (R-06); no figures are claimed.**
@@ -48,3 +49,18 @@ Publishing needs a namespace claim plus operator policy (open with quota, allowl
 5. Zero Holochain calls during relayed delivery and recovery.
 6. Relay restart: publisher and viewers recover within the 22 s establish bound, with no manual intervention.
 Numbers in these criteria are to be set after measurement.
+
+## 7. Existing relay implementations and reuse (research pass 2; FETCHED/SV unless marked)
+| Option | Evidence | Verdict |
+|---|---|---|
+| A. Own relay on pinned moq-transport 0.16.2 | pinned crate exposes `serve::{Tracks,TracksWriter,TracksReader}` and `session::{Publisher,Subscriber}` [SV]; same wire as our nodes (h3 + `moqt-16`) | recommended for NF-4; forwarding feasibility UV until the spike |
+| B. cloudflare/moq-rs `moq-relay-ietf` | 0.8.1 (2026-11-10), MIT OR Apache-2.0, depends on moq-transport ^0.17 and moq-native-ietf ^0.11 [F crates.io]; repo says draft-18 only; includes moq-api (Redis-backed origin coordination) and optional CAT support | not a dependency now: needs an upgrade pair (moq-transport 0.17 + moq-native-ietf 0.11) with unknown wire effect; Redis/HTTP coordination conflicts with "no mandatory central infrastructure"; auth hook shape UV |
+| C. moq-dev/moq `moq-relay` | 0.17.19 (2026-12-02) [F]; moq-lite native, IETF compatibility with unnamed draft; JWT auth; clustering; `moq-e2ee` crate | interop target only; draft/ALPN UV |
+| D. Upgrade moq-transport (0.16.5 / 0.17.x) | 0.16.5 exists in local registry; 0.17.x declared draft unknown | separate reviewed task (OD-7); NF-0 reports first |
+| rvoip-moq-relay | draft-19 fork inside an unrelated project | not recommended |
+Cloudflare's hosted relay supports drafts 14/16/18 [F] but is a service, not a dependency, and would also be a central operator.
+
+## 8. Object extensions and token parsing in the pinned crate (SV)
+- Subgroup and fetch objects carry `extension_headers` on the wire (`data/subgroup.rs:243-266`, `data/fetch.rs:55`); non-normal-status objects must not carry them (`subgroup.rs:294,347`). Whether the high-level publish API can set them is UV.
+- The crate knows AUTHORIZATION_TOKEN (0x03) and MAX_AUTH_TOKEN_CACHE_SIZE (0x04) parameters and the `MalformedAuthToken`/`ExpiredAuthToken` error codes (`setup/param_types.rs:10-11`, `message/params.rs:14`, `message/request_error.rs:20-21`) but contains no token parsing. Whether token bytes are exposed to application code is UV.
+- draft-ietf-moq-c4m-02 (CAT for MOQT; Informational; expires 2027-05-06 [F]) maps naturally to publisher-issued capabilities (issuer key, namespace/track claims, expiry, optional key binding). The capability format in ADMISSION-V2-SPEC.md §11 is a compact custom envelope; adopting CAT would need a CBOR/COSE dependency (fastly `common-access-token` 0.7.1 or Cloudflare's alpha `cat-token`; compatibility UV). Decision OD-6.

@@ -1,6 +1,6 @@
 # Relay Prototype Specification
 
-Status: implementation-ready SPEC. **Nothing was built, compiled or run.** Smallest meaningful isolated prototype to answer: can a relay built on the pinned MoQ stack fan out one publisher to many viewers with relay-bound admission, bounded memory and zero Holochain calls?
+Status: implementation-ready SPEC, **amended for owner decisions: public streams only; D-1 capability authorisation; clients connect over h3 + WebTransport (`moqt-16`).** Implementation is not authorised; see NETWORK-FOUNDATIONS-SPRINT.md NF-4. **Nothing was built, compiled or run.** Smallest meaningful isolated prototype to answer: can a relay built on the pinned MoQ stack fan out one publisher to many viewers with relay-bound admission, bounded memory and zero Holochain calls?
 
 ## 1. Reuse investigation (read-only)
 - Local cargo registry contains moq-transport 0.16.2 (pinned) and 0.16.5, moq-native-ietf 0.10.0. **No `moq-relay`/`moq-relay-ietf` crate is present locally.** Evidence from a source listing only; suitability is unverified.
@@ -22,9 +22,9 @@ Depends on: existing `realtime`, `protocol` (admission types), `moq-transport` =
 
 ## 3. Interactions
 1. Relay starts with a persistent test cert; fingerprint pinned by clients.
-2. Publisher connects, sends relay-bound proof and publisher-signed namespace claim; relay verifies, registers namespace.
+2. Publisher connects (h3 WebTransport, `moqt-16`), presents the issuer certificate and an Admission v2 proof (role 0x03); relay verifies and registers the derived namespace.
 3. Publisher sends synthetic video and audio tracks plus control track (existing deterministic synthetic sources).
-4. Viewer connects, (private) presents relay-bound proof from the verifier nonce, subscribes; relay serves cached latest group then live objects.
+4. Viewer connects anonymously (public streams only; private sessions are refused a relay path) and subscribes; relay serves cached latest group then live objects.
 5. Viewer keyframe request travels the reverse control track; relay coalesces upstream.
 
 ## 4. Test identities and fixtures
@@ -40,8 +40,8 @@ Same synthetic stream, N viewers: record publisher egress, relay egress, added l
 | ID | Test | Expected |
 |---|---|---|
 | A1 | replay captured proof with reused DCID at another endpoint | refused (F-01) |
-| A2 | proof for relay A presented at relay B / publisher | refused (R-04) |
-| A3 | direct-context proof at relay and relay-context proof at publisher | refused both ways |
+| A2 | issuer certificate or capability for relay A presented at relay B | refused |
+| A3 | role-0x01 proof presented at relay and role-0x03 proof at publisher | refused both ways |
 | A4 | non-owner namespace claim | refused |
 | A5 | expired delegation / namespace claim | admission stops |
 | A6 | 5000 junk handshakes then replay | replay refused (F-02) |
@@ -50,7 +50,7 @@ Same synthetic stream, N viewers: record publisher egress, relay egress, added l
 | A9 | relay test double flips a byte, swaps tracks, replays group n-10 | detected by viewer (R-01), needs signing spike |
 | A10 | `SSLKEYLOGFILE` set in release profile | refuses to start or writes nothing (F-03) |
 | A11 | revoke connected viewer | media cut and re-admission refused within bound (F-04) |
-| A12 | private session with only relay candidates | selector fails with named reason (R-02) |
+| A12 | private session with only relay candidates | selector fails with named reason, no opt-in (R-02) |
 | R1 | relay restart mid-stream | publisher and viewers recover within 22 s bound |
 | R2 | 500-viewer reconnect storm (scaled to test host) | admitted within bound, memory under budget |
 | R3 | publisher crash | registration expires; viewers get a clean end |

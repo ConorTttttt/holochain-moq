@@ -28,5 +28,5 @@ Date started: 2026-12-05
 | Commit (no push without approval) | pending |
 
 ## Last completed milestone
-Stages 0-6 complete and committed locally. Not pushed. Awaiting human approval to push and open draft PR to integration/sprint2-streaming-foundation.
+Stages 0-6 complete; PR #9 open (draft). Follow-up pass 2 (Tasks 2-6) documented: ADMISSION-V2-SPEC.md, NETWORK-FOUNDATIONS-SPRINT.md and revisions. Awaiting commit/push of pass 2.
 Note: auditor needed a resume (turn limit); protocol researcher found sections 3-4 from memory, unverified.

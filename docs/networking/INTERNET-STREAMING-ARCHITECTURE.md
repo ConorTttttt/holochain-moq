@@ -10,7 +10,7 @@ CLAUDE.md rule 11 defers relay and NAT traversal. Implementing any of this needs
   - `Direct` (LAN, public, port-mapped, punched): the QUIC session ends at the publisher and is pinned to the publisher's fingerprint. Authenticity and confidentiality come from that session.
   - `MoqRelay`: TLS terminates at the relay. The viewer pins the relay, not the publisher. Authenticity requires publisher-signed objects (R-01); confidentiality for private sessions requires object-level encryption (R-02). Neither exists today.
   - `TurnLike` UDP relay (optional later): keeps publisher pinning, but has no fanout.
-- **Hard rule:** private sessions never use a MoQ relay unless object-level E2E encryption is active, or the publisher opts in per session to a named relay fingerprint with explicit disclosure. DHT-discovered relays are never used for private sessions.
+- **Hard rule (owner decision, supersedes the earlier per-session opt-in):** private sessions never use a MoQ relay in the initial release, including a user-selected relay. Private relay delivery requires a separately reviewed end-to-end encryption and key distribution design (NF-7).
 - **Public relayed streams are labelled "relayed – unverified"** until object signing exists.
 - No mandatory operator. At least one reachable relay is still required for CGNAT-to-CGNAT users, so "no mandatory central infrastructure" means "no mandatory operator".
 
@@ -82,13 +82,13 @@ Not adopted: libp2p, PeerKit, iroh (iroh is in the lock only via Holochain; adop
 See MOQ-RELAY-ARCHITECTURE.md.
 
 ## 9. Gate C: required prerequisites for relay v1 (from security review)
-1. F-01 fix: verifier-supplied random nonce, TLS exporter binding (if quinn exposes it, [U]), verifier fingerprint in signed payload, new ADMISSION_CONTEXT version; correct the false source comment.
-2. R-04 relay-bound proof, namespace claim, delegation.
+1. F-01 fix: specified in ADMISSION-V2-SPEC.md (TLS exporter + verifier fingerprint binding in the existing 32-byte challenge; no DNA change). Exporter reachability needs an owned endpoint wrapper (OD-1).
+2. R-04 addressed by D-1 capabilities (ADMISSION-V2-SPEC.md §11), no relay-bound proof of the earlier kind.
 3. R-01 ephemeral media signing key certified by AgentPubKey (for attributable streams).
 4. F-03 key-log guard.
 5. R-06 resource limits with concrete numbers (to be chosen from the benchmark plan, not invented).
 6. F-06 separate pool and deadline for unadmitted connections.
-Without 1-4 and 6, a relay may serve only public streams, labelled unverified.
+The initial relay serves only public streams, labelled unverified until NF-5. Prerequisites are re-expressed as work packages in NETWORK-FOUNDATIONS-SPRINT.md.
 
 ### Gate C checklist
 | Check | Result |

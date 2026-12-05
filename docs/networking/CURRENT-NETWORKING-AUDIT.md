@@ -5,7 +5,7 @@ Evidence labels: **IMPL** code exists; **TEST-NAMED** a test exists but was NOT 
 Companion records: RESEARCH-SOURCES.md (external specs), OPEN-QUESTIONS.md.
 
 ## 1. Summary
-The repo is a direct-first P2P streaming stack. Holochain provides discovery and metadata. Media goes over raw QUIC with MoQ. There is no relay server, no NAT traversal, no address discovery and no migration. Only LAN and reachable-public-address operation exists.
+The repo is a direct-first P2P streaming stack. Holochain provides discovery and metadata. Media goes over h3 + WebTransport carrying MoQ (moqt-16). There is no relay server, no NAT traversal, no address discovery and no migration. Only LAN and reachable-public-address operation exists.
 
 ## 2. Evidence by area
 
@@ -21,13 +21,12 @@ The repo is a direct-first P2P streaming stack. Holochain provides discovery and
 - Certs regenerate on every run (`certs.rs:24-27`), so each restart needs a re-advertisement.
 - Client binds `[::]:0` with IPv4 fallback (`subscribe.rs:113-139`). Server accepts any SocketAddr (`live.rs:228-248`).
 - Blanket-trust path `subscribe.rs:72-79` is used only by tests.
-- Media is raw QUIC through moq-native-ietf. Browser viewing uses a local WebSocket (`crates/app-web/src/video_ws.rs`), not WebTransport.
+- Media path (corrected): the repo dials `https://` URLs (`crates/realtime/src/path.rs:44`, `crates/node/src/node.rs:370`), so it uses ALPN `h3` plus a WebTransport CONNECT carrying protocol `moqt-16` through moq-native-ietf. Raw-QUIC `moqt-16` ALPN is supported by the server but not used by the repo's dialers. Browser viewing uses a local WebSocket (`crates/app-web/src/video_ws.rs`).
 
-### Pinned MoQ stack (VERIFIED-LEAD)
-- moq-native-ietf 0.10.0 `src/quic.rs:311-314` offers two ALPNs: web-transport-quinn and `moq_transport::setup::ALPN`.
-- moq-transport 0.16.2 `src/setup/mod.rs:21-23`: ALPN = `moqt-16`, "draft-ietf-moq-transport-16". `setup/version.rs` constants: drafts 11, 12, 13, 14, 16.
-- **Finding:** the workspace comment ("IETF draft-14 branch", Cargo.toml:42) and CLAUDE.md "draft-14" do not match the raw-QUIC ALPN, which is draft-16 (ALPN-only version negotiation). Which draft actually runs on the wire between two of our nodes was NOT empirically established. Needs a controlled check by the operator (OQ-1).
-- Upstream is at draft-23; Cloudflare relay supports drafts 14/16/18. See RESEARCH-SOURCES.md.
+### Pinned MoQ stack (SOURCE-VERIFIED, OQ-1 answered; details in RESEARCH-SOURCES.md)
+- The server offers ALPNs `h3` and `moqt-16` (moq-native-ietf `quic.rs:310-314`). The negotiated MoQ identifier is `moqt-16`; SETUP carries no version list (moq-transport `setup/client.rs:5-23`). Version constants for drafts 11-14 and 16 exist but are used only by tests, so **draft-14 cannot be negotiated on the wire in 0.16.2**.
+- The "draft-14" wording in `Cargo.toml:42`, `ARCHITECTURE.md:47-49` and `PROTOCOL.md:12-14` is stale. Full draft-16 compliance is not established, only the negotiated identifier and setup shape.
+- Upstream is at draft-23; Cloudflare relay supports drafts 14/16/18 (see RESEARCH-SOURCES.md).
 
 ### Publisher / subscriber (IMPL, TEST-NAMED)
 - `crates/realtime/src/live.rs`: accept loop :268-401, MAX_SUBSCRIBER_SESSIONS 1024 :513, per-subscriber drop-oldest queue (capacity 256, 32 MiB budget) `subscribe.rs:426-524`.
@@ -69,8 +68,13 @@ iroh 1.2.0, iroh-relay, netwatch, portmapper, igd-next are present in the lock o
 6. Setup precedes admission, so unauthorised peers get a transient session.
 7. Admission proof carries no relay or transport binding.
 8. No revocation or deletion of DHT entries.
-9. Wire draft ambiguity (draft-14 claimed, draft-16 ALPN present).
+9. Stale "draft-14" wording in Cargo.toml, ARCHITECTURE.md, PROTOCOL.md; wire is moqt-16 (resolved, OQ-1).
 10. Keyframe requests are not retried; recovery latency is known.
 
-## 5. Not verified by this audit
-No tests were executed; "TEST-NAMED" means only that a test exists. recovery.rs, app-web route list, the other docs (ARCHITECTURE.md, PROTOCOL.md) were not read in detail.
+## 5. Pass 2 additions
+- `crates/realtime/src/recovery.rs`: reverse control track `moq-control`/`keyframe-request`, 10-byte object, coalescing and throttling (defaults 500 ms forced-keyframe interval, 100 ms per session), no retry. Admission shares the same reverse track with a different kind byte (`admission.rs:69-70,119-134`).
+- Stale docs: `ARCHITECTURE.md:117-141,158-167,238-241` (directory blocked, features not started), `PROTOCOL.md:102-114` (disable_verify only mode). `ARCHITECTURE.md:231-233` says there is no threat model; this branch adds one.
+- Signing boundary: the zome takes `SignAdmissionProofInput { session_id, challenge: [u8;32] }`, builds the payload itself (context ‖ session_id ‖ challenge ‖ agent key) and calls `sign_raw` (`dna/coordinator/src/lib.rs:334-349`; `crates/protocol/src/admission.rs:48,61-77,172-187`). The integrity zome has no admission references. The 32-byte challenge is host-derived (`subscribe.rs:698`), so a different host-side derivation needs no zome change; changing the payload layout changes the coordinator wasm (redeploy, DNA hash expected unchanged, unverified).
+
+## 6. Not verified
+No tests were executed; "TEST-NAMED" means a test exists. App-web route list not enumerated.
