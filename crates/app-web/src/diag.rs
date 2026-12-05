@@ -309,6 +309,8 @@ pub struct Diagnostics {
     pub current_share: Option<OpView>,
     pub current_watch: Option<OpView>,
     pub recent: Vec<OpView>,
+    /// Effective streaming quality & encoder configuration of the active share, if any.
+    pub effective_config: Option<crate::stream_config::EffectiveStreamConfigView>,
 }
 
 pub fn diag_view<D: SessionDirectory + Send + Sync + 'static>(
@@ -364,6 +366,11 @@ pub fn diagnostics<D: SessionDirectory + Send + Sync + 'static>(
         current_share: lc.current(OpKind::Share).as_ref().map(OpView::from),
         current_watch: lc.current(OpKind::Watch).as_ref().map(OpView::from),
         recent: lc.recent(16).iter().map(OpView::from).collect(),
+        effective_config: if app.share_op().is_some() {
+            handle.effective_stream_config()
+        } else {
+            None
+        },
     }
 }
 

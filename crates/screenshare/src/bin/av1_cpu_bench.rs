@@ -49,6 +49,12 @@ struct Cli {
 enum Src {
     Synthetic,
     File,
+    /// Controlled static desktop: fixed UI grid with a small moving cursor/clock region.
+    StaticDesktop,
+    /// Controlled scrolling text: sharp high-contrast horizontal text bands scrolling upward.
+    ScrollingText,
+    /// Controlled moving content: moving geometric regions over a textured gradient.
+    MovingContent,
 }
 
 /// Which encoder the production `Av1Source` runs (Stage 17G).
@@ -228,6 +234,105 @@ impl Dump {
     }
 }
 
+struct ControlledPatternSource {
+    kind: Src,
+    width: usize,
+    height: usize,
+    fps: u32,
+    next: u64,
+}
+
+#[async_trait::async_trait]
+impl VideoFrameSource for ControlledPatternSource {
+    async fn next_frame(&mut self) -> Result<Option<RawVideoFrame>, VideoSourceError> {
+        let n = self.next;
+        self.next += 1;
+        let (w, h) = (self.width, self.height);
+        let mut y = vec![24u8; w * h];
+        let mut u = vec![128u8; (w / 2) * (h / 2)];
+        let mut v = vec![128u8; (w / 2) * (h / 2)];
+
+        match self.kind {
+            Src::StaticDesktop => {
+                // Static dark desktop with top bar, sidebar, and code lines; only a 48x24
+                // clock/cursor region updates each frame.
+                for row in 0..h {
+                    let base = row * w;
+                    if row < 32 {
+                        y[base..base + w].fill(42);
+                    } else {
+                        for col in 0..w {
+                            if col < w / 6 {
+                                y[base + col] = 32;
+                            } else if (row % 20) < 10 && (col % 14) < 9 && col < (w * 4 / 5) {
+                                y[base + col] = 185;
+                            }
+                        }
+                    }
+                }
+                // Small animated cursor/clock badge in top-right.
+                let cx = w.saturating_sub(80) + ((n as usize * 3) % 32);
+                let cy = 6;
+                for row in cy..(cy + 18).min(h) {
+                    for col in cx..(cx + 28).min(w) {
+                        y[row * w + col] = 230;
+                    }
+                }
+            }
+            Src::ScrollingText => {
+                // Sharp high-contrast text-like bands scrolling upward by 4 px/frame.
+                let scroll = (n as usize * 4) % h.max(1);
+                for row in 0..h {
+                    let src_row = (row + scroll) % h.max(1);
+                    let is_line = (src_row % 24) >= 6 && (src_row % 24) < 18;
+                    let line_len = (w / 3) + ((src_row / 24 * 97) % (w / 2).max(1));
+                    let base = row * w;
+                    for col in 0..w {
+                        if is_line && col >= 40 && col < line_len && ((col + src_row) % 9) < 6 {
+                            y[base + col] = 235;
+                        } else {
+                            y[base + col] = 18;
+                        }
+                    }
+                }
+            }
+            Src::MovingContent => {
+                // Moving high-motion blocks + drifting gradient + chroma motion.
+                let bx = (n as usize * 11) % w.saturating_sub(120).max(1);
+                let by = (n as usize * 7) % h.saturating_sub(90).max(1);
+                for row in 0..h {
+                    let base = row * w;
+                    for col in 0..w {
+                        let in_box = col >= bx && col < bx + 120 && row >= by && row < by + 90;
+                        y[base + col] = if in_box {
+                            (((col - bx) * 2 + (row - by) + n as usize * 5) % 200 + 30) as u8
+                        } else {
+                            (((col + row * 2 + n as usize * 3) % 180) + 25) as u8
+                        };
+                    }
+                }
+                for crow in 0..h / 2 {
+                    for ccol in 0..w / 2 {
+                        u[crow * (w / 2) + ccol] = ((ccol + n as usize * 2) % 160 + 48) as u8;
+                        v[crow * (w / 2) + ccol] = ((crow + n as usize * 3) % 160 + 48) as u8;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        Ok(Some(RawVideoFrame {
+            width: w,
+            height: h,
+            sequence: n,
+            capture_timestamp_ms: n * 1000 / self.fps as u64,
+            y,
+            u,
+            v,
+        }))
+    }
+}
+
 async fn dump(
     source: Src,
     file: Option<PathBuf>,
@@ -251,6 +356,15 @@ async fn dump(
             fc.max_height = height;
             fc.max_fps = fps;
             Box::new(FileVideoSource::open(&fc)?)
+        }
+        kind @ (Src::StaticDesktop | Src::ScrollingText | Src::MovingContent) => {
+            Box::new(ControlledPatternSource {
+                kind,
+                width: width as usize,
+                height: height as usize,
+                fps,
+                next: 0,
+            })
         }
     };
     let mut body: Vec<u8> = vec![];

@@ -36,6 +36,110 @@ export type ShareErrorKind =
 
 export type WatchNoticeKind = 'session_ended' | 'left';
 
+export type StreamProfileId =
+  | 'low_bandwidth'
+  | 'standard'
+  | 'smooth'
+  | 'high_quality'
+  | 'high_performance';
+
+export type EncoderBackend = 'rav1e' | 'svt_av1';
+
+export interface StreamConfigRequest {
+  profile?: StreamProfileId;
+  width?: number;
+  height?: number;
+  fps?: number;
+  encoder?: EncoderBackend;
+  preset?: number;
+  quality?: number;
+  keyframe_interval_ms?: number;
+  keyframe_interval_frames?: number;
+  threads?: number;
+  tiles?: number;
+  in_flight?: number;
+  raw_queue_capacity?: number;
+  allow_exploratory?: boolean;
+}
+
+export interface StreamProfileView {
+  id: StreamProfileId;
+  label: string;
+  width: number;
+  height: number;
+  fps: number;
+  exploratory: boolean;
+}
+
+export interface EncoderCapabilityView {
+  id: EncoderBackend;
+  label: string;
+  available: boolean;
+  version: string | null;
+  reason: string | null;
+  preset_min: number;
+  preset_max: number;
+  default_preset: number;
+  quality_mode: 'quantizer' | 'crf';
+  quality_min: number;
+  quality_max: number;
+  default_quality: number;
+  supports_tiles: boolean;
+  supports_in_flight: boolean;
+}
+
+export interface StreamLimitsView {
+  min_width: number;
+  max_width: number;
+  width_step: number;
+  min_height: number;
+  max_height: number;
+  height_step: number;
+  min_fps: number;
+  max_core_fps: number;
+  max_exploratory_fps: number;
+  min_keyframe_ms: number;
+  max_keyframe_ms: number;
+  min_keyframe_frames: number;
+  max_keyframe_frames: number;
+  default_keyframe_frames: number;
+  max_threads: number;
+  default_threads: number;
+  max_tiles: number;
+  default_tiles: number;
+  max_in_flight: number;
+  max_raw_queue_capacity: number;
+  default_raw_queue_capacity: number;
+}
+
+export interface StreamCapabilitiesView {
+  default_profile: StreamProfileId;
+  default_encoder: EncoderBackend;
+  profiles: StreamProfileView[];
+  encoders: EncoderCapabilityView[];
+  limits: StreamLimitsView;
+}
+
+export interface EffectiveStreamConfigView {
+  profile: string;
+  source: 'screen' | 'synthetic';
+  width: number;
+  height: number;
+  fps: number;
+  encoder: EncoderBackend;
+  encoder_version: string | null;
+  preset: number;
+  quality_mode: 'quantizer' | 'crf';
+  quality_value: number;
+  keyframe_interval_frames: number;
+  keyframe_interval_ms: number;
+  threads: number;
+  tiles: number | null;
+  in_flight: number;
+  raw_queue_capacity: number;
+  exploratory: boolean;
+}
+
 export interface ShareView {
   state: ShareLifecycleState;
   source: 'screen' | 'synthetic' | null;
@@ -48,6 +152,7 @@ export interface ShareView {
   objects_published: number | null;
   viewers: number | null;
   finished: boolean;
+  effective_config?: EffectiveStreamConfigView | null;
 }
 
 export interface WatchView {
@@ -99,6 +204,7 @@ export interface ShareRequest {
   access?: 'public' | 'allowed';
   allowed_agents?: string[];
   title?: string;
+  stream_config?: StreamConfigRequest;
 }
 
 export interface WatchRequest {

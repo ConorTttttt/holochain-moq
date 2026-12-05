@@ -342,6 +342,7 @@ mod publisher_finalisation {
             access: None,
             allowed_agents: vec![],
             title: None,
+            stream_config: None,
         }
     }
 
@@ -5954,5 +5955,127 @@ mod ownership {
         assert_eq!(repeat, end, "a repeat replays the same outcome");
         publ.request_stop();
         publ.finish_share().await.unwrap();
+    }
+}
+
+mod streaming_quality_config {
+    use super::*;
+    use crate::stream_config::HostCapabilities;
+
+    async fn handle_with_ephemeral_bind() -> AppHandle<InMemoryPeerDirectory> {
+        let mut handle = AppHandle::new(ready_app().await);
+        handle.media_bind = loopback();
+        handle
+    }
+
+    #[tokio::test]
+    async fn capabilities_endpoint_exposes_profiles_encoders_and_limits() {
+        let handle = handle_with_ephemeral_bind().await.with_capabilities(HostCapabilities {
+            cpu_cores: 8,
+            svt_version: None,
+            svt_error: Some("libSvtAv1Enc.so.2 missing".into()),
+        });
+        let r = router(handle);
+        let resp = get(&r, "/api/capabilities").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["default_profile"], "standard");
+        assert_eq!(body["default_encoder"], "rav1e");
+        let profiles = body["profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 5);
+        assert_eq!(profiles[4]["id"], "high_performance");
+        assert_eq!(profiles[4]["exploratory"], true);
+        let encoders = body["encoders"].as_array().unwrap();
+        assert_eq!(encoders[0]["id"], "rav1e");
+        assert_eq!(encoders[0]["available"], true);
+        assert_eq!(encoders[1]["id"], "svt_av1");
+        assert_eq!(encoders[1]["available"], false);
+    }
+
+    #[tokio::test]
+    async fn invalid_stream_config_fails_cleanly_without_reserving_publisher() {
+        let handle = handle_with_ephemeral_bind().await.with_capabilities(HostCapabilities {
+            cpu_cores: 4,
+            svt_version: None,
+            svt_error: Some("not installed".into()),
+        });
+        let r = router(handle.clone());
+
+        for invalid in [
+            json!({ "source": "synthetic", "stream_config": { "width": 1282, "height": 720 } }),
+            json!({ "source": "synthetic", "stream_config": { "width": 1280, "height": 721 } }),
+            json!({ "source": "synthetic", "stream_config": { "fps": 0 } }),
+            json!({ "source": "synthetic", "stream_config": { "profile": "high_performance" } }),
+            json!({ "source": "synthetic", "stream_config": { "encoder": "svt_av1" } }),
+            json!({ "source": "synthetic", "stream_config": { "preset": 99 } }),
+            json!({ "source": "synthetic", "stream_config": { "quality": 300 } }),
+            json!({ "source": "synthetic", "stream_config": { "keyframe_interval_ms": 500, "keyframe_interval_frames": 10 } }),
+            json!({ "source": "synthetic", "stream_config": { "in_flight": 2 } }),
+            json!({ "source": "bogus_source" }),
+        ] {
+            let resp = post(&r, "/api/share", invalid.clone()).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {invalid}"
+            );
+            // Publisher must still be Ready with zero effective config / reservation.
+            let state = json_body(get(&r, "/api/state").await).await;
+            assert_eq!(state["state"], "ready", "state mutated on {invalid}");
+            assert!(handle.effective_stream_config().is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configured_share_exposes_effective_config_in_state_and_diagnostics_and_clears_on_stop() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = handle_with_ephemeral_bind().await;
+        let r = router(handle.clone());
+
+        let resp = post(
+            &r,
+            "/api/share",
+            json!({
+                "source": "synthetic",
+                "title": "Low BW Test",
+                "stream_config": {
+                    "profile": "low_bandwidth",
+                    "encoder": "rav1e",
+                    "preset": 9,
+                    "quality": 70,
+                    "keyframe_interval_ms": 1000
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["state"], "sharing");
+        let eff = &body["share"]["effective_config"];
+        assert_eq!(eff["profile"], "low_bandwidth");
+        assert_eq!(eff["width"], 640);
+        assert_eq!(eff["height"], 360);
+        assert_eq!(eff["fps"], 15);
+        assert_eq!(eff["encoder"], "rav1e");
+        assert_eq!(eff["preset"], 9);
+        assert_eq!(eff["quality_mode"], "quantizer");
+        assert_eq!(eff["quality_value"], 70);
+        assert_eq!(eff["keyframe_interval_frames"], 15);
+        assert_eq!(eff["keyframe_interval_ms"], 1000);
+        assert_eq!(eff["exploratory"], false);
+
+        // Visible in GET /api/state and GET /api/diagnostics.
+        let state = json_body(get(&r, "/api/state").await).await;
+        assert_eq!(state["share"]["effective_config"], *eff);
+        let diag = json_body(get(&r, "/api/diagnostics").await).await;
+        assert_eq!(diag["effective_config"], *eff);
+
+        // Cleared cleanly after stop.
+        let stopped = post(&r, "/api/share/stop", json!({})).await;
+        assert_eq!(stopped.status(), StatusCode::OK);
+        let state_after = json_body(get(&r, "/api/state").await).await;
+        assert_eq!(state_after["state"], "ready");
+        let diag_after = json_body(get(&r, "/api/diagnostics").await).await;
+        assert!(diag_after["effective_config"].is_null());
     }
 }

@@ -36,6 +36,6 @@ pub use decoder::{
 pub use procstat::{cpu_count, cpu_percent, sample as process_sample, ProcSample};
 pub use source::{
     synthetic_luma, unix_us, Av1Config, Av1Source, EncoderKind, EncoderStats, ObjectTiming,
-    QueuePolicy, StatsSnapshot, VideoControl, DEFAULT_MAX_THREADS, DEFAULT_TILES,
-    MAX_FRAME_DIVISOR,
+    QueuePolicy, StatsSnapshot, VideoControl, DEFAULT_MAX_THREADS, DEFAULT_RAV1E_SPEED_PRESET,
+    DEFAULT_TILES, MAX_FRAME_DIVISOR, MAX_RAV1E_SPEED_PRESET,
 };

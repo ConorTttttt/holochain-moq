@@ -500,6 +500,75 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_variable_rate_input_is_capped_across_profiles() {
+        for element in [
+            "videotestsrc",
+            "capssetter",
+            "videoconvert",
+            "videoscale",
+            "videorate",
+            "fdsink",
+        ] {
+            if !Command::new("gst-inspect-1.0")
+                .arg(element)
+                .output()
+                .is_ok_and(|output| output.status.success())
+            {
+                eprintln!("skipping multi-rate GStreamer test: {element} unavailable");
+                return;
+            }
+        }
+        // Verify 60 FPS variable-rate compositor input is capped to 15 FPS (1/4) and 30 FPS (1/2)
+        // without repeating frames or renegotiating above the configured target.
+        for (target_fps, input_fps, num_buffers, expected_frames) in [
+            (15u32, 60u32, 120u32, 30usize),
+            (30u32, 60u32, 120u32, 60usize),
+        ] {
+            let config = ScreenConfig {
+                width: 320,
+                height: 240,
+                fps: target_fps,
+                display: None,
+            };
+            let frame_len = 320 * 240 * 3 / 2;
+            let mut args = [
+                "-q",
+                "videotestsrc",
+                &format!("num-buffers={num_buffers}"),
+                "pattern=ball",
+                "!",
+            ]
+            .map(String::from)
+            .to_vec();
+            args.push(format!(
+                "video/x-raw,format=BGRA,width=640,height=480,framerate={input_fps}/1"
+            ));
+            args.extend(
+                [
+                    "!",
+                    "capssetter",
+                    "caps=video/x-raw,framerate=0/1,max-framerate=60/1",
+                ]
+                .map(String::from),
+            );
+            config.convert_args(&mut args, true);
+
+            let output = Command::new("gst-launch-1.0").args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                output.stdout.len(),
+                expected_frames * frame_len,
+                "target={target_fps}fps input={input_fps}fps"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn frames_are_read_as_i420_in_order_then_the_end_is_an_error() {
         // 16x8 I420 = 192 bytes per frame; the child writes exactly 3 frames, faster
