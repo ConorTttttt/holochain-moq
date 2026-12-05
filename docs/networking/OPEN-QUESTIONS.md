@@ -25,3 +25,5 @@
 | OQ-13 | Can the high-level publisher API set object extension headers? | NF-5 spike |
 | OQ-14 | Are AUTHORIZATION_TOKEN bytes exposed to application code in 0.16.2? | NF-4 spike |
 | OQ-15 | Sprint 2.5 branch carries the same F-01 defect (owner-reported, not inspected here) | confirm when rebasing |
+| OQ-16 | Raw-QUIC close-code surfacing, rustls disabled-resumption constructor, `local_agent` equals zome agent, MoQ setup within pre-admission stream limits | NF-1/NF-2 tests |
+| OQ-17 (answered) | Does a resumed connection run the pin verifier? | **No** (runtime-verified, F-11) |

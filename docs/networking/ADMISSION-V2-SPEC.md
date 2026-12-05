@@ -1,4 +1,104 @@
-# Admission v2 Specification (and D-1 relay capabilities)
+# Admission v2 Specification
+
+## REVISION 2 (AUTHORITATIVE; 2026-12-05, after owner decisions OD-1..OD-7)
+Where this revision conflicts with the original text further below (§1-§14, retained for history), **Revision 2 governs**. Labels: **[SV]** source-verified; **[UV]** unverified; **[P]** proposed; **[DEF]** engineering default pending benchmark (not a measurement). Paths are relative to the implementation worktree (Sprint 2.5 convergence base `e169df2`) unless prefixed `REG/` (cargo registry).
+
+### R0 Owner decisions applied
+OD-1 owned QUIC endpoint wrapper approved (same quinn/rustls/web-transport/moq-transport stack, no new transport). OD-2 **no legacy v1 anywhere in production**: no flag, no rollback path, no migration window, no silent downgrade; mixed-version private connections fail closed with an actionable error. OD-3 deferred: **original §11 (relay issuer certificates) is withdrawn from this scope**; no relay issuer signing through the admission-labelled function; no coordinator/DNA change. OD-4/OD-5: no relay revocation or capability refresh implementation. OD-6: standards-first for any later token format (CAT evaluation), no permanent custom relay capability format. OD-7: dependency upgrades are investigation only.
+
+### R1 Scope and invariants
+Direct viewer→publisher admission only. `crates/protocol`, the DNA, the zome `sign_admission_proof` and `HolochainPeerDirectory::sign_admission_proof` are unchanged: the zome signs `ADMISSION_CONTEXT_v1 ‖ session_id(16) ‖ challenge(32) ‖ agent_raw(32)` [SV `dna/coordinator/src/lib.rs:334-350`, `crates/protocol/src/admission.rs:43,176-187`]; v2 changes only what the 32-byte challenge contains. All v2 code lives in `crates/realtime` (no Holochain dependency, rule 13). The owned wrapper **replaces** every use of `moq_native_ietf::{quic,tls}` in `crates/realtime/src/{live,subscribe,publish}.rs` in the same change, so there is exactly one realtime transport (rule 17). Public sessions behave exactly as today.
+
+### R2 One QUIC connection, exactly one WebTransport session
+Pinned web-transport-quinn accepts one CONNECT per connection (`connect.rs:42-56`); `SessionAccept::decode_bi` ignores a bidirectional stream whose first frame is not WEBTRANSPORT and rejects other session ids with `UnknownSession` (`session.rs:697-704,765-784`) [SV, REG/web-transport-quinn-0.11.12]. **Decision:** enforce one session per connection in the wrapper and bind the exporter to the connection plus transport mode. The wrapper (a) runs at most one `accept`/`respond` per connection; (b) builds `ChannelBinding` from the same `quinn::Connection` it wraps into the session, returning both together so no API can pair an exporter with another session; (c) uses `Session::raw` for raw-QUIC mode; (d) bounds extra streams by R10. Exporter context = one mode byte (`0x01` WebTransport/ALPN h3, `0x02` raw QUIC/ALPN moqt-16); a mode mismatch yields different exporters and fails closed.
+
+### R3 TLS requirements
+- TLS 1.3 only; every connection performs a fresh authenticated handshake against the pinned certificate; the exporter is read only after the handshake completed and an error means refuse. Never `into_0rtt`. Proofs travel on 1-RTT streams.
+- quinn's own defaults enable early data (`REG/quinn-proto-0.11.14/src/crypto/rustls.rs:306,351,487` [SV]); the wrapper therefore builds its own rustls configs and converts with `TryFrom`.
+- Server: `max_early_data_size = 0`, `send_tls13_tickets = 0`, `session_storage = NoServerSessionStorage`, ticketer `NeverProducesTickets`, default no-op key logger. Client: `enable_early_data = false`, resumption disabled (exact constructor name [UV]), default no-op key logger, existing `PinnedFingerprintVerifier`.
+- Resumption is forbidden: a resumed handshake presents no certificate, so the pinned verifier might not run [UV rustls behaviour]; v2 requires fresh pin verification per connection (matches `crates/node/src/reconnect.rs:4-7` [SV]).
+- No client authentication; viewer identity comes only from the proof.
+
+### R4 Constants, versions, byte layout
+`BINDING_LABEL_V2 = "holochain-moq/admission-binding/v2"` (34 bytes); `EXPORTER_LABEL_V2 = "EXPORTER-holochain-moq-admission-v2"` with context `[mode]`, 32 bytes; `ROLE_DIRECT = 0x01` (0x02, 0x03 reserved, refused now); `FRESHNESS_EXPORTER = 0x01` (all other values refused; the nonce design is dropped); `WIRE_VERSION_V2 = 2`; `KIND_ADMISSION_PROOF_V2 = 3` (kind 1 stays keyframe request [SV `crates/realtime/src/admission.rs:70`]; kind 2 retired and refused).
+```
+binding = SHA-256( BINDING_LABEL_V2 ‖ 0x00 ‖ role(1) ‖ freshness_mode(1) ‖ verifier_fp(32) ‖ exporter(32) ‖ session_id(16) ‖ agent_raw(32) )
+challenge := binding          signed bytes (unchanged zome) = ADMISSION_CONTEXT_v1 ‖ session_id ‖ binding ‖ agent_raw
+wire (153 bytes, group 0, first object on the reverse control track):
+  0 version=2 | 1 kind=3 | 2 role=0x01 | 3 freshness_mode=0x01 | 4..57 agent (ASCII AgentPubKeyB64, 53) | 57..89 verifier_fp (32) | 89..153 signature (64)
+```
+Decoder: byte 0 == 1 → `UnsupportedVersion{legacy_v1:true}`; byte 0 ∉ {1,2} → `UnsupportedVersion{legacy_v1:false}`; version 2 with wrong length/kind → `Malformed`. No fallback, no negotiation. v1/v2 challenge disjointness: v1 hashes a connection-id string, v2's hash input starts with the 34-byte label [P; hex-ness of the v1 string UV].
+
+### R5 Viewer algorithm (identity checked before signing)
+`HolochainPeerDirectory::local()` returns `caller.local_agent()` [SV `crates/hdk-bridge/src/lib.rs:253-255`] and already verifies the signer-returned agent after signing (`:283-292`). Add a host-side accessor `local_agent()` (no zome or signing change) [P]. New type `AdmissionIdentity { agent, signer }` replaces the `(AppSessionId, AdmissionSigner)` pair of `with_admission_proof`. Steps: (1) require a `PinnedConnection`, else `AdmissionSetupError::Unpinned`, nothing sent; (2) parse own agent to raw key with the existing public `agent_verifying_key`; (3) verifier_fp = fingerprint of the certificate actually presented (`quinn::Connection::peer_identity()`), must equal the pin else `PinMismatch`; (4) take the exporter from the binding struct and compute the binding; (5) call the signer; (6) returned agent must equal `identity.agent` else `IdentityMismatch` (terminal, nothing sent); (7) self-verify with unchanged `verify_proof`, failure → `SelfVerifyFailed` (terminal, nothing sent); (8) write the 153-byte object as group 0 and announce the control namespace concurrently, preserving the existing deadlock-avoiding order (`subscribe.rs:217-258` in the pre-convergence base; re-read the converged file).
+
+### R6 Pinning in the type system
+Client built only with `ClientEndpoint::new_pinned(expected)`; the unpinned constructor (`disable_verify`, `subscribe.rs:75`) moves behind `#[cfg(any(test, feature = "test-insecure"))]`. `PinnedConnection { verified_peer: VerifiedPeer, … }` where `VerifiedPeer` has a private constructor used only by the wrapper after checking the presented certificate. Proof presentation takes `&PinnedConnection`: an unpinned connection cannot produce a proof by construction.
+
+### R7 Publisher algorithm (fail closed)
+States: `ACCEPTED(permit, deadline) → HANDSHAKE → MOQ_SETUP → (Public) register PublicViewer → SERVING | (Private) AWAIT_PROOF → VERIFY → REGISTER(Admitted) → SERVING`; any failure/deadline → `REFUSED → CLOSED`; `SERVING → REVOKED/POLICY_CHANGED → CLOSED`. VERIFY, in order and all before any `publish_namespace` or `serve_control`: exactly one control object within `ADMISSION_DEADLINE`, ≤153 bytes; decode; role and mode 0x01; `verifier_fp == own fingerprint` else `WrongVerifier` and a redacted `possible_forwarding` log; compute binding from the **server's** exporter and fingerprint; unchanged `verify_proof`; then REGISTER (R8). Existing v1 gating that nothing is reachable before admission is preserved (`live.rs:329-376`). After admission `serve_control` rejects any kind-2 or kind-3 object.
+
+### R8 Registry, races, revocation, policy transitions
+`SessionAccess` (pull closure read once per connection, `live.rs:68-73,331`) cannot revoke connected viewers and is replaced by `AccessControl` (`std::sync::Mutex<RegistryState>`, never held across `.await`): `epoch`, `policy: Public | Private(BTreeSet<AgentPubKeyB64>)`, `self_agent` always allowed, `sessions: HashMap<ConnSeq, Entry{kind: PublicViewer|Admitted{agent}, epoch, closer}>`. Discipline: cryptographic verification runs **outside** the lock; `register` takes the lock, re-checks membership against the **current** policy, inserts with the current epoch, releases, and only then does `publish_namespace` run; `set_policy` takes the lock, swaps policy, increments epoch, collects failing entries, releases, then closes each (synchronous `close`). **Guarantee:** for any concurrent `register`/`set_policy`, either registration saw the new policy or `set_policy` saw the entry and closes it; no session stays admitted from a stale snapshot.
+| From → To | Effect on connected sessions | Close code |
+|---|---|---|
+| Public → Private | close every PublicViewer | 0x4147 `ACCESS_POLICY_CHANGED` (retryable; the viewer reconnects and runs v2 if it has an identity, otherwise gets 0x4144) |
+| Private → Private, agent removed | close removed agents | 0x4144 `hm-admission/revoked` (terminal) |
+| Private → Public | admitted sessions kept | none |
+| Same set | no-op, epoch still increments | none |
+Acceptance bound [DEF]: closes are issued before `set_policy` returns; the revoked viewer receives no objects after the revocation mark beyond those in flight (one loopback RTT) and none 1 s after return. `Sharer::set_allowed` (`crates/screenshare/src/lib.rs:244` [SV]) calls `set_policy`.
+
+### R9 Errors, close codes, reconnect classification
+| Code | Name | Class | Fixed reason tokens (never echo peer data) |
+|---|---|---|---|
+| 0x4144 | ADMISSION_REFUSED (existing, `admission.rs:92` [SV]) | terminal | `hm-admission/{not-allowed,invalid-proof,wrong-verifier,v1-unsupported,version-unsupported,revoked}` |
+| 0x4145 | ADMISSION_EXPIRED | reserved, unused here | n/a |
+| 0x4146 | PREADMISSION_OVERLOAD | retryable | `hm-admission/{overload,deadline}` |
+| 0x4147 | ACCESS_POLICY_CHANGED | retryable | `hm-admission/policy-changed` |
+Viewer classification: extend `is_refusal_close` (`subscribe.rs:574-583`) to read code and reason in both WebTransport and raw-QUIC modes (raw-QUIC surfacing of the code is UV; test both). 0x4144 → `AdmissionRefused{reason}` (keep `is_admission_refused()`); 0x4146/0x4147 → `TransportLost` with typed `RetryableAdmission{code}` (reconnect.rs reconnects only when `is_transport_lost`, `:362`); local `AdmissionSetupError` variants (Unpinned, PinMismatch, IdentityMismatch, SelfVerifyFailed, MalformedOwnAgent, ExporterUnavailable) are not `TransportLost` and are terminal (`ReconnectError::Subscription`, `:370-374`); signer/conductor failures stay retryable as today. No structural change to `reconnect.rs`; `RetryPolicy` has no jitter (`:85-95`), left as a follow-up.
+User-facing text (v2 viewer): 0x4144 without an `hm-admission/` token (an old publisher sends "admission refused", `crates/realtime/src/admission.rs:93`) → "Admission refused. The publisher may be running an older version without secure admission (v2). Ask them to upgrade."; `not-allowed` → "You are not on this session's allowed list."; `revoked` → "Your access to this session was removed by the publisher."; `invalid-proof`/`wrong-verifier` → "Admission failed: secure identity check did not match this publisher." An old v1 viewer against a v2 publisher sees only its generic refusal text and stops retrying (code 0x4144).
+
+### R10 Bounded pre-admission resources (all [DEF], engineering defaults, not measurements)
+| Parameter | Default | Where |
+|---|---|---|
+| `MAX_PENDING_HANDSHAKES` | 256 | owned accept loop, counted when `Endpoint::accept()` yields `Incoming`, before `Incoming::accept()`; over limit → `Incoming::refuse()` |
+| `RETRY_THRESHOLD` | 64 pending | when reached and the address is not validated → `Incoming::retry()` |
+| quinn `max_incoming`, `incoming_buffer_size(_total)` | 256, 16 KiB / 4 MiB | `ServerConfig` |
+| `HANDSHAKE_DEADLINE` | 3 s | QUIC + TLS + WebTransport CONNECT |
+| `ADMISSION_DEADLINE` | 5 s from `Incoming` to REGISTER | replaces `AUTH_TIMEOUT` (`admission.rs:81`); also covers `Session::accept`, which has no timeout today (`live.rs:312-315`) |
+| `MAX_PREADMISSION_SESSIONS` | 128 | separate pool; public viewers also pass through it until MoQ setup completes |
+| per-source | 8 per IPv4, 8 per IPv6 /64 | from the `Incoming` remote address |
+| `MAX_ADMITTED_SESSIONS` | 1024 (existing, `live.rs:513`) | exhaustion → 0x4146 |
+| receive windows (publisher) | 256 KiB / 64 KiB per stream | quinn defaults [UV]; viewer→publisher traffic is control only |
+| pre-admission stream limits | bidi 4, uni 8, raised after REGISTER | MoQ setup fit is [UV]; tune by test |
+| `MAX_PROOF_OBJECT_BYTES` / control objects before admission | 153 / 1 | |
+A RAII `PreAdmissionPermit` holds the aggregate and per-source slots, converts to `AdmittedPermit` at REGISTER, and releases on drop.
+
+### R11 TLS key logging
+moq-native-ietf sets `KeyLogFile::new()` unconditionally (`REG/moq-native-ietf-0.10.0/src/quic.rs:315,621` [SV]); rustls writes keys whenever `SSLKEYLOGFILE` is set (`REG/rustls-0.23.45/src/key_log_file.rs:80-96` [SV]). The owned wrapper builds its own configs and never installs `KeyLogFile` in any build. Development key logging may exist only as an explicit, documented opt-in (a Cargo feature that is off by default and absent from release profiles; never an environment variable alone). Release builds additionally refuse to start if `SSLKEYLOGFILE` is set. No reliance on process-wide `remove_var` as the permanent solution.
+
+### R12 Replay
+Delete `RECENT_CHALLENGES_CAP`, `seen_challenges`, `claim_challenge` (`live.rs:76,87,91-101,662`). Replay protection = exporter + verifier-fingerprint binding + per-connection `proof_consumed` flag. No global replay state.
+
+### R13 Removing v1 from production
+Delete `challenge_from_connection_id`, v1 `encode_proof`/`decode_proof` (and their re-exports, `lib.rs:21-22`), the `connection_id` plumbing in `subscribe.rs`, the v1 `admit`/`read_one_proof` paths in `live.rs:649-677`, and the `AUTH_TIMEOUT` export. Keep `AdmissionRefused`, `is_admission_refused`, `ADMISSION_REFUSED_CODE` and the protocol-crate `ADMISSION_CONTEXT`, `signing_payload`, `verify_proof`. A v1 encoder may exist only under `#[cfg(test)]`/`tests/support` to prove rejection. Existing tests in `crates/realtime/tests/admission.rs` are **ported** to v2, never deleted or weakened.
+
+### R14 Diagnostic redaction
+`Exporter`, `Binding`, `ProofBytes`, `Signature` are newtypes whose `Debug` is `"<redacted>"`, with no `Display`/`Serialize`. Errors carry enums or fixed tokens, never bytes; no peer bytes in anyhow contexts. Logs may include `ConnSeq`, remote address, refusal token, first 8 hex chars of a fingerprint, and the agent key at `debug` only. Never log exporter, binding, signature, proof, key material, or the full allowlist at info or above. Close reasons use only fixed tokens. qlog/mlog stay disabled; the wrapper exposes no qlog directory.
+
+### R15 Interface split (one transport owner, one admission owner)
+Transport wrapper (only code touching quinn/rustls/web-transport-quinn): `crates/realtime/src/quic_transport.rs` exposing `TransportMode`, `Exporter`, `ChannelBinding`, `VerifiedPeer`, `PreAdmissionLimits`, `SessionCloser`, `PreAdmissionPermit/AdmittedPermit`, `AcceptedSession`, `ServerEndpoint::{bind,local_addr,identity,accept}`, `PinnedConnection`, `ClientEndpoint::{new_pinned,connect}` (full signatures in the sprint worktree interface notes). Admission owner (`admission.rs`, `live.rs`/`subscribe.rs` call sites; consumes only the wrapper API; never builds quinn/rustls objects): `AdmissionIdentity`, `binding_v2`, `encode_proof_v2`, `decode_proof_v2`, `present_proof`, `admit_v2`, `Refusal`, `RefusalReason`, `AccessControl`/`AccessPolicy`, `RegisteredSession`; downstream: `MoqLivePublication::bind_with_access_control`, `MoqSubscribeNode::with_admission_proof(session_id, AdmissionIdentity)`, `Sharer::set_allowed → set_policy`, host signer builders pass `local_agent()`.
+
+### R16 Adversarial and regression tests (loopback, synthetic media, real pinned stack where possible)
+`forwarded_proof_rejected`; `wrong_exporter_rejected`; `wrong_verifier_fp_rejected`; `v1_proof_refused_with_token`; `unknown_version_refused`; `v2_viewer_vs_v1_publisher_shows_upgrade_hint`; `unpinned_cannot_present` (compile-fail/doc test plus runtime); `identity_mismatch_terminal_no_send`; `self_verify_failure_terminal`; `single_proof_per_connection`; `keyframe_before_proof_refused`; `no_0rtt_no_resumption`; `keylog_refused` / `keylog_disabled_by_default`; `second_connect_ignored`; `mode_mismatch_fails_closed`; `preadmission_pool_isolated`; `per_ip_and_v6_64_caps`; `pending_handshake_cap_and_retry`; `deadline_covers_setup` (0x4146); `register_vs_set_policy_race` (1000 interleavings, no admitted-but-revoked survivor); `revoke_active_viewer_no_media_after_1s`; `public_to_private_closes_public_viewers_0x4147`; `private_to_public_keeps_admitted`; `close_code_classified_both_modes`; `public_session_zero_overhead`; AV1/Opus delivery, recovery and reconnect regressions; `zero_holochain_calls_after_admission`; `redaction_debug_and_logs`; `dna_hash_unchanged`. Unit tests are not described as transport verification.
+
+### R17 Contradictions corrected in this revision
+Original §3 "Design 2 nonce", §7 `LEGACY_V1_ACCEPT`, §9 `MAX_ADMISSION_AGE`/0x4145 (reserved), test 5 (`v1_accept_flag_logged`, deleted), §11 relay capabilities (deferred under OD-3/4/5/6; the format sketch is NOT a commitment and the relay will use a standards-first token evaluation), and the exporter context "empty" (now the mode byte) are superseded. Remaining unverified: raw-QUIC close-code surfacing; rustls disabled-resumption constructor name and whether resumption skips the verifier; whether rustls refuses export during the handshake; `local_agent` vs `agent_initial_pubkey` equality; hex-ness of the v1 connection-id string; MoQ setup within pre-admission stream limits; quinn default windows; exact moq-transport `Transport` type path; whether quinn abandons unsent data on close.
+
+---
+# ORIGINAL TEXT (superseded where it conflicts with Revision 2)
+
+# Admission v2 Specification (original, and D-1 relay capabilities)
 
 **Status: PROPOSED specification. Nothing is implemented in this branch. Nothing was built, run or exploited.**
 Labels: **[SV]** source-verified (file:line read); **[UV]** unverified; **[P]** proposed design. Parameters marked **TBD-B** are to be set from benchmarks; no values are invented here.
@@ -124,3 +224,12 @@ OD-1 approve the owned QUIC endpoint wrapper (quinn becomes a direct realtime de
 
 ## 14. Unverified items
 CID string is hex; uni-stream ordering in WebTransport mode; multiple tracks per namespace; `call_remote` caller authentication; coordinator-only change leaves DNA hash unchanged; dead-code elimination of protocol admission code in integrity wasm; how the viewer obtains its own agent key before signing; QUIC Retry configured today; exporter runtime behaviour; whether Sprint 2.5 has the identical code (owner-reported).
+
+---
+## NF-0 runtime findings feeding Revision 2 (RUNTIME-VERIFIED in the implementation worktree, test `nf0_transport_evidence`)
+- `https://` dial: ALPN h3 + WebTransport CONNECT protocol `moqt-16` on both ends; raw `moqt://` dial: raw QUIC ALPN `moqt-16`; unsupported ALPNs (`moqt-15`, `hq-29`, `moq-00`) rejected with TLS alert 120. The client-chosen initial DCID equals the server's `ConnInfo.id` (the old code comment was wrong).
+- Exporter: both ends of one connection agree; independent connections differ; different label/context differ; unavailable before handshake completion. Unreachable through moq-native's public path (`web_transport::Session` hides the connection).
+- **Resumption (new finding, F-11):** the repo's current client uses rustls's default in-memory resumption cache and the server issues 2 tickets; the second connection resumed and the `PinnedFingerprintVerifier` was NOT invoked on it. A reconnect to the same server name with a different expected pin can therefore resume without a pin check. 0-RTT never happens (server `max_early_data_size=0`). Revision 2 R3 (resumption disabled on client and server) closes this; a regression test must prove the verifier runs on every connection.
+- One WebTransport session per QUIC connection: SOURCE-VERIFIED only (no runtime test; would need `web-transport-quinn` as a dev-dependency).
+- No Retry, `max_incoming` default 1<<16, idle timeout 10 s, keep-alive 4 s, BBR, 100 bidi + 100 uni streams, no rate limiting, key log unconditional.
+- Wrapper feasibility: own `quinn::Endpoint`, `web_transport_quinn::Request::accept`/`Session::raw`, convert with `web_transport::Session::from`, hand to `moq_transport::session::Session::{connect,accept}_with_session_id`. Requires `web-transport-quinn` as a direct dependency (already in Cargo.lock at 0.11.12, must match moq-native's version).

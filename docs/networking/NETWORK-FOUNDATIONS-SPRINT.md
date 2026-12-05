@@ -4,6 +4,16 @@ Status: PROPOSED specification. **Implementation of production relay infrastruct
 
 Evidence labels used throughout: **[SV]** source-verified, **[F]** fetched from a primary source, **[UV]** unverified, **[P]** proposed, **[E]** estimate. No measured scalability or NAT-traversal figures exist.
 
+## Status (Stage A, authorised scope NF-0, NF-1, NF-2 only)
+| Package | Status |
+|---|---|
+| NF-0 | complete: runtime evidence in implementation worktree (commit 55d9866) |
+| NF-1 | in progress (owned endpoint wrapper, TLS hardening) |
+| NF-2 | pending (after NF-1) |
+| Gate G1 | pending independent review |
+| NF-3..NF-7 | deferred, not authorised |
+Owner decisions: OD-1 approved; OD-2 approved (no legacy v1); OD-3 deferred; OD-4/5 conditionally approved, not implemented; OD-6 standards-first; OD-7 investigation only.
+
 ## 0. Sequencing and gates
 ```
 NF-0 ──┬─> NF-1 ──┐

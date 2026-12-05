@@ -37,3 +37,13 @@ _(populated from Gate B onward)_
 - AD-16 Before building a relay, existing implementations were evaluated (MOQ-RELAY-ARCHITECTURE.md §7); build on pinned crates for NF-4, treat third-party relays as interop targets.
 - AD-17 F-01 is P0. Admission v2 uses the existing 32-byte challenge slot with a versioned binding hash, requires no zome or DNA change if `crates/protocol` is untouched, and (recommended) requires an owned endpoint wrapper to reach the TLS exporter (OD-1).
 - AD-18 Work is organised as NF-0..NF-7 with gates G1-G3 (NETWORK-FOUNDATIONS-SPRINT.md).
+
+## Stage A owner decisions (2026-12-05) — ADOPTED
+- AD-19 OD-1 approved: owned QUIC endpoint wrapper on the existing quinn/rustls/web-transport-quinn/moq-transport stack; no new QUIC stack or second transport. Requires `web-transport-quinn` as a direct dependency of `crates/realtime` (already in Cargo.lock at 0.11.12).
+- AD-20 OD-2: Admission v2 replaces v1. No production legacy acceptance, flag, rollback or silent downgrade; mixed-version private connections fail closed with an actionable error.
+- AD-21 OD-3 deferred: no relay issuer certificate signing through the admission-labelled function; no coordinator/DNA change. ADMISSION-V2-SPEC original §11 withdrawn from scope.
+- AD-22 OD-4/OD-5 conditionally approved in principle (opaque signed ephemeral transport authorisation/revocation over MoQ; background control-plane refresh through Holochain); nothing implemented in Stage A.
+- AD-23 OD-6 standards-first (evaluate CAT draft-ietf-moq-c4m and other IETF authorisation work; keep token encoding independent of the authorisation interface; no permanent custom relay capability format).
+- AD-24 OD-7 dependency upgrades are investigation only; upgrade table in the implementation worktree's NF0-VERIFICATION.md.
+- AD-25 Admission v2 Revision 2 (ADMISSION-V2-SPEC.md) is authoritative: one WebTransport session per QUIC connection, exporter context = transport-mode byte, resumption and 0-RTT disabled, pinned verifier runs on every connection, access registry with epoch for races/revocation, typed close codes 0x4144/0x4146/0x4147, no global replay cache.
+- AD-26 Parent branch for implementation: `integration/sprint25-alpha2-convergence` (e169df2), because it carries the converged `subscribe.rs`/admission tests and reports Gate C approval; CI results were not available at selection time.
