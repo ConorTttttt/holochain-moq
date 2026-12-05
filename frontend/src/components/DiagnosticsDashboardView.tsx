@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -23,7 +23,8 @@ import {
 import { PipelineSnapshot } from '../engine/simulation';
 import { SocialPlaneState } from '../engine/socialPlane';
 import { WebCodecsRuntimeState } from '../engine/webcodecs';
-import { AppStateView } from '../api/types';
+import { AppStateView, DiagnosticsResponse } from '../api/types';
+import { RealBackendClient } from '../api/realBackendClient';
 
 interface DiagnosticsDashboardViewProps {
   backendMode: RuntimeBackendMode;
@@ -69,6 +70,32 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
   const [urlDraft, setUrlDraft] = useState(backendUrl);
   const [copiedJson, setCopiedJson] = useState(false);
   const [showJsonPreview, setShowJsonPreview] = useState(false);
+  const [realDiagnostics, setRealDiagnostics] = useState<DiagnosticsResponse | null>(null);
+
+  useEffect(() => {
+    if (backendMode !== 'real_backend') {
+      setRealDiagnostics(null);
+      return;
+    }
+    let cancelled = false;
+    const client = new RealBackendClient(backendUrl);
+    const poll = async () => {
+      try {
+        const d = await client.getDiagnostics();
+        if (!cancelled) setRealDiagnostics(d);
+      } catch {
+        if (!cancelled) setRealDiagnostics(null);
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => {
+      void poll();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [backendMode, backendUrl]);
 
   const diagnosticSnapshot = useMemo(
     () =>
@@ -79,8 +106,9 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
         social,
         mediaState,
         realAppState,
+        realDiagnostics,
       }),
-    [backendMode, healthProbe, pipeline, social, mediaState, realAppState]
+    [backendMode, healthProbe, pipeline, social, mediaState, realAppState, realDiagnostics]
   );
 
   const sanitizedReport = useMemo(

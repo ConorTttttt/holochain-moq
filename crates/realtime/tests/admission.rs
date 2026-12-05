@@ -418,3 +418,203 @@ async fn an_admitted_viewer_whose_publisher_dies_sees_transport_lost_not_a_refus
         "an ordinary loss must never be reported as a refusal: {err:#}"
     );
 }
+
+#[tokio::test]
+async fn empty_allowlist_denies_all_non_publisher_viewers_with_zero_media_objects() {
+    let (pub_key, pub_agent) = keypair(10);
+    let (viewer_key, viewer_agent) = keypair(11);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+
+    // Empty allowlist: private session where ONLY the publisher itself is allowed.
+    let mut srv = bind_private("empty-allowlist", session_id, &pub_agent, vec![]);
+    let addr = srv.addr;
+    let identity = srv.identity;
+
+    let send_task = tokio::spawn(async move {
+        for i in 0..40u64 {
+            let _ = srv
+                .publication
+                .send(bytes::Bytes::from(format!("secret-{i}")))
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        srv
+    });
+
+    // External viewer with a valid Ed25519 proof for its own identity is refused with 0 objects.
+    let joined = try_join(
+        addr,
+        identity,
+        session_id,
+        Some(signer(viewer_key, viewer_agent)),
+    )
+    .await;
+    let err = refusal_of(joined).await;
+    assert!(
+        is_admission_refused(&err),
+        "empty allowlist must refuse non-publisher definitively: {err:#}"
+    );
+
+    // Publisher itself is still admitted.
+    let mut self_sub = try_join(addr, identity, session_id, Some(signer(pub_key, pub_agent)))
+        .await
+        .expect("publisher itself must still be admitted on empty allowlist");
+    let first = timeout(T, self_sub.recv())
+        .await
+        .expect("timed out")
+        .expect("recv failed")
+        .expect("expected object");
+    assert!(first.starts_with(b"secret-"));
+    drop(self_sub);
+
+    let srv = send_task.await.unwrap();
+    srv.publication.finish(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn forged_identity_and_revoked_allowlist_on_reconnect_deliver_zero_objects() {
+    let (_pub_key, pub_agent) = keypair(20);
+    let (bob_key, bob_agent) = keypair(21);
+    let (mallory_key, _mallory_agent) = keypair(22);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+
+    let allowlist = Arc::new(std::sync::Mutex::new(vec![bob_agent.clone()]));
+    let access_list = allowlist.clone();
+    let dir = std::env::temp_dir().join(format!(
+        "moq-admission-revoke-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&dir).unwrap();
+    let mut publication = MoqLivePublication::bind_with_access_control(
+        "127.0.0.1:0".parse().unwrap(),
+        &cert,
+        &key,
+        "alice",
+        "t",
+        Default::default(),
+        session_id,
+        pub_agent,
+        Arc::new(move || Some(access_list.lock().unwrap().clone())),
+    )
+    .unwrap();
+    let addr = publication.local_addr();
+
+    let send_task = tokio::spawn(async move {
+        for i in 0..80u64 {
+            let _ = publication
+                .send(bytes::Bytes::from(format!("frame-{i}")))
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        publication
+    });
+
+    // 1. Forged identity: Mallory signs with her own key while claiming Bob's allowed agent ID.
+    let forged_signer: holochain_moq_realtime::AdmissionSigner = {
+        let mallory_key = mallory_key.clone();
+        let claimed_bob = bob_agent.clone();
+        Arc::new(move |sid: SessionId, challenge: Challenge| {
+            let (mk, claimed) = (mallory_key.clone(), claimed_bob.clone());
+            Box::pin(async move {
+                let payload = signing_payload(sid, &challenge, &mk.verifying_key());
+                let sig = mk.sign(&payload).to_bytes();
+                Ok((claimed, sig))
+            })
+        })
+    };
+    let forged_err =
+        refusal_of(try_join(addr, identity, session_id, Some(forged_signer)).await).await;
+    assert!(
+        is_admission_refused(&forged_err),
+        "forged identity claim must be refused: {forged_err:#}"
+    );
+
+    // 2. Bob connects while allowed -> receives media.
+    let mut bob_sub = try_join(
+        addr,
+        identity,
+        session_id,
+        Some(signer(bob_key.clone(), bob_agent.clone())),
+    )
+    .await
+    .expect("bob must be admitted while on allowlist");
+    let obj = timeout(T, bob_sub.recv())
+        .await
+        .expect("timed out")
+        .expect("recv failed")
+        .expect("expected object");
+    assert!(obj.starts_with(b"frame-"));
+    drop(bob_sub);
+
+    // 3. Revoke Bob from allowlist -> reconnect attempt with fresh valid proof is refused with 0 objects.
+    allowlist.lock().unwrap().clear();
+    let revoked_err = refusal_of(
+        try_join(addr, identity, session_id, Some(signer(bob_key, bob_agent))).await,
+    )
+    .await;
+    assert!(
+        is_admission_refused(&revoked_err),
+        "revoked viewer must be refused on reconnect: {revoked_err:#}"
+    );
+
+    let publication = send_task.await.unwrap();
+    publication.finish(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn multi_subscriber_isolation_allowed_viewer_unaffected_by_rejected_attackers() {
+    let (_pub_key, pub_agent) = keypair(30);
+    let (alice_key, alice_agent) = keypair(31);
+    let (eve_key, eve_agent) = keypair(32);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+
+    let mut srv = bind_private("isolation", session_id, &pub_agent, vec![alice_agent.clone()]);
+    let addr = srv.addr;
+    let identity = srv.identity;
+
+    let send_task = tokio::spawn(async move {
+        for i in 0..80u64 {
+            let _ = srv
+                .publication
+                .send(bytes::Bytes::from(format!("media-{i}")))
+                .await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        srv
+    });
+
+    // Allowed subscriber Alice starts receiving.
+    let mut alice_sub = try_join(addr, identity, session_id, Some(signer(alice_key, alice_agent)))
+        .await
+        .expect("alice must be admitted");
+    let first = timeout(T, alice_sub.recv()).await.unwrap().unwrap().unwrap();
+    assert!(first.starts_with(b"media-"));
+
+    // Concurrent unauthorised attackers (wrong agent + no proof) are rejected with 0 objects.
+    let (eve_res, anon_res) = tokio::join!(
+        refusal_of(try_join(addr, identity, session_id, Some(signer(eve_key, eve_agent))).await),
+        refusal_of(try_join(addr, identity, session_id, None).await),
+    );
+    assert!(is_admission_refused(&eve_res));
+    assert!(is_admission_refused(&anon_res));
+
+    // Alice continues receiving uninterrupted media objects.
+    let mut received = 0usize;
+    while received < 5 {
+        if let Some(obj) = timeout(T, alice_sub.recv()).await.unwrap().unwrap() {
+            assert!(obj.starts_with(b"media-"));
+            received += 1;
+        } else {
+            break;
+        }
+    }
+    assert!(
+        received >= 5,
+        "allowed subscriber must continue uninterrupted"
+    );
+    drop(alice_sub);
+
+    let srv = send_task.await.unwrap();
+    srv.publication.finish(Duration::from_millis(50)).await;
+}

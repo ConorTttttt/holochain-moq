@@ -38,6 +38,8 @@ pub struct Av1Config {
     pub fps: u32,
     /// Forced keyframe (and new group) every this many *encoded* frames.
     pub keyframe_interval: u64,
+    /// rav1e speed preset (0 slowest/best ..= 10 fastest; default 10). Ignored by SVT-AV1.
+    pub speed_preset: u8,
     /// rav1e base quantizer (0-255, lower = better quality).
     pub quantizer: usize,
     /// Raw frames buffered between capture and the encoder worker.
@@ -142,12 +144,64 @@ pub const DEFAULT_TILES: usize = 4;
 /// The most threads the default asks for. Beyond four, measurements showed diminishing returns
 /// (8 threads: ~10% more throughput for ~60% more CPU).
 pub const DEFAULT_MAX_THREADS: usize = 4;
+/// Default rav1e speed preset (0 slowest ..= 10 fastest).
+pub const DEFAULT_RAV1E_SPEED_PRESET: u8 = 10;
+/// Maximum rav1e speed preset.
+pub const MAX_RAV1E_SPEED_PRESET: u8 = 10;
 
 fn default_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, DEFAULT_MAX_THREADS)
+}
+
+impl Av1Config {
+    /// Validate encoder parameters before starting capture or encoder threads.
+    pub fn validate(&self) -> Result<()> {
+        if self.fps == 0 {
+            bail!("fps must be > 0");
+        }
+        if self.keyframe_interval == 0 || self.raw_queue_capacity == 0 {
+            bail!("keyframe_interval and raw_queue_capacity must be > 0");
+        }
+        if self.speed_preset > MAX_RAV1E_SPEED_PRESET {
+            bail!(
+                "rav1e speed_preset {} is outside 0..={MAX_RAV1E_SPEED_PRESET}",
+                self.speed_preset
+            );
+        }
+        if self.quantizer > 255 {
+            bail!("rav1e quantizer {} is outside 0..=255", self.quantizer);
+        }
+        if self.threads == 0 {
+            bail!("threads must be > 0");
+        }
+        if self.tiles == 0 {
+            bail!("tiles must be > 0");
+        }
+        if let EncoderKind::SvtAv1 {
+            preset,
+            crf,
+            in_flight,
+            ..
+        } = self.encoder
+        {
+            if !(0..=13).contains(&preset) {
+                bail!("SVT-AV1 preset {preset} is outside 0..=13");
+            }
+            if !(1..=63).contains(&crf) {
+                bail!("SVT-AV1 CRF {crf} is outside 1..=63");
+            }
+            if !(1..=crate::svt::MAX_IN_FLIGHT).contains(&in_flight) {
+                bail!(
+                    "SVT-AV1 in_flight {in_flight} is outside 1..={}",
+                    crate::svt::MAX_IN_FLIGHT
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for Av1Config {
@@ -157,6 +211,7 @@ impl Default for Av1Config {
             height: 32,
             fps: 30,
             keyframe_interval: 5,
+            speed_preset: DEFAULT_RAV1E_SPEED_PRESET,
             frames: 30,
             quantizer: 60,
             pace: true,
@@ -726,16 +781,8 @@ impl Av1Source {
         source: Box<dyn VideoFrameSource>,
         policy: QueuePolicy,
     ) -> Result<Self> {
-        if cfg.keyframe_interval == 0 || cfg.raw_queue_capacity == 0 {
-            bail!("keyframe_interval and raw_queue_capacity must be > 0");
-        }
-        if let EncoderKind::SvtAv1 { in_flight, .. } = cfg.encoder {
-            if !(1..=crate::svt::MAX_IN_FLIGHT).contains(&in_flight) {
-                bail!(
-                    "SVT-AV1 in_flight {in_flight} is outside 1..={}",
-                    crate::svt::MAX_IN_FLIGHT
-                );
-            }
+        cfg.validate()?;
+        if matches!(cfg.encoder, EncoderKind::SvtAv1 { .. }) {
             SvtLibrary::load().context("SVT-AV1 was selected as the encoder but is unavailable")?;
         }
         let cfg_keyframe_interval = cfg.keyframe_interval;
@@ -1055,7 +1102,7 @@ fn svt_packet(p: crate::svt::SvtPacket) -> Packet {
 }
 
 fn build_encoder(cfg: &Av1Config, width: usize, height: usize) -> Result<rav1e::Context<u8>> {
-    let mut enc = EncoderConfig::with_speed_preset(10);
+    let mut enc = EncoderConfig::with_speed_preset(cfg.speed_preset);
     enc.width = width;
     enc.height = height;
     enc.bit_depth = 8;

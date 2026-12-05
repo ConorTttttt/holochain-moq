@@ -29,8 +29,9 @@ use holochain_moq_av_reconnect::{AvReconnectError, EncodedVideoHalf, EncodedVide
 use holochain_moq_codec_av1::{Av1Config, Av1Source, QueuePolicy};
 use holochain_moq_media_timeline::MediaTimeline;
 use holochain_moq_node::{
-    Admission, AdmissionProof, Clock, ConnectionState, DirectoryError, NodeError, RealtimeNode,
-    ReconnectError, RetryPolicy, SessionDirectory,
+    retry_discovery, Admission, AdmissionProof, Clock, ConnectionState, DirectoryError,
+    DiscoveryRetryError, DiscoveryRetryPolicy, NodeError, RealtimeNode, ReconnectError,
+    RetryPolicy, SessionDirectory,
 };
 use holochain_moq_playback::VideoSink;
 use holochain_moq_protocol::{
@@ -50,7 +51,12 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod lease;
 pub use holochain_moq_av_reconnect::PlayEnd;
+pub use lease::{
+    no_lease_hook, LeaseEventHook, LeaseHandle, LeasePolicy, LeasePolicyError, LeaseRenewalTask,
+    LeaseState, LeaseStatus,
+};
 
 /// Stage 15.4: an observer told, by name, each time a Watch crosses a lifecycle boundary
 /// (`watch.discovery_started`, `watch.session_found`, `watch.connect_started`, ...) with an
@@ -266,9 +272,20 @@ impl Sharer {
         endpoint: Endpoint,
         title: Option<String>,
     ) -> Result<Session, NodeError> {
+        self.announce_at(node, endpoint, title, now_ms()).await
+    }
+
+    /// Like [`Self::announce`], using an explicit `created_at` timestamp (ms since Unix
+    /// epoch) so deterministic tests can inject a controlled clock.
+    pub async fn announce_at<D: SessionDirectory>(
+        &self,
+        node: &RealtimeNode<D>,
+        endpoint: Endpoint,
+        title: Option<String>,
+        created_at: i64,
+    ) -> Result<Session, NodeError> {
         let publisher = node.directory().local_identity().await?;
         node.publish_endpoint(endpoint).await?;
-        let created_at = now_ms();
         let ttl_ms = i64::try_from(self.session_ttl.as_millis()).unwrap_or(i64::MAX);
         let mut session = Session::new(
             self.session_id,
@@ -485,6 +502,24 @@ pub enum WatchError {
     Session(#[from] AvReconnectError),
 }
 
+impl WatchError {
+    /// True when this discovery failure may be caused by transient DHT
+    /// propagation lag or temporary directory unavailability, and is safe to
+    /// retry under a bounded policy. Terminal session states (`Ended`,
+    /// `Expired`) and publisher admission refusals (`Unauthorized`) are never
+    /// retried.
+    pub fn is_retryable_discovery(&self) -> bool {
+        match self {
+            WatchError::SessionNotFound(_) => true,
+            WatchError::Discovery(err) => err.is_retryable_discovery(),
+            WatchError::SessionNotLive { .. }
+            | WatchError::SessionExpired { .. }
+            | WatchError::Unauthorized
+            | WatchError::Session(_) => false,
+        }
+    }
+}
+
 /// The sessions a viewer can join at `now_ms`: screen and video-file sessions that are live **and not
 /// expired** (`now_ms < expires_at`; at exactly `expires_at` a session is expired) **and**
 /// whose publisher has at least one endpoint advertisement that is live by the Stage 13
@@ -501,14 +536,13 @@ pub async fn joinable_sessions<D: SessionDirectory>(
         .await
         .map_err(NodeError::from)?
     {
-        if matches!(s.source, StreamKind::Screen | StreamKind::Video)
-            && s.is_joinable_at(now_ms)
-            && node
-                .discover_live_endpoints(&s.publisher, now_ms)
-                .await
-                .is_ok()
-        {
-            joinable.push(s);
+        if matches!(s.source, StreamKind::Screen | StreamKind::Video) && s.is_joinable_at(now_ms) {
+            match node.discover_live_endpoints(&s.publisher, now_ms).await {
+                Ok(_) => joinable.push(s),
+                Err(NodeError::PeerNotFound(_) | NodeError::EndpointNotFound { .. }) => {}
+                Err(e) if e.is_retryable_discovery() => return Err(WatchError::Discovery(e)),
+                Err(_) => {}
+            }
         }
     }
     Ok(joinable)
@@ -558,6 +592,41 @@ pub async fn find_joinable_session_probed<D: SessionDirectory>(
         .await?;
     probe("watch.endpoints_found", None);
     Ok(session)
+}
+
+/// Bounded, cancellable wrapper around [`find_joinable_session_probed`].
+/// Retries only transient discovery failures (e.g. DHT propagation lag or
+/// temporary directory unavailability) per `policy`; terminal outcomes
+/// (`Ended`, `Expired`, `Unauthorized`) return immediately without retrying.
+/// Returns `Ok(None)` if `cancel` resolves before discovery completes.
+pub async fn find_joinable_session_with_retry<D: SessionDirectory>(
+    node: &RealtimeNode<D>,
+    id: &SessionId,
+    clock: &Clock,
+    policy: DiscoveryRetryPolicy,
+    probe: &WatchProbe,
+    cancel: impl Future<Output = ()>,
+) -> Result<Option<Session>, WatchError> {
+    match retry_discovery(
+        policy,
+        cancel,
+        WatchError::is_retryable_discovery,
+        |attempt| {
+            let now = clock();
+            if attempt > 1 {
+                probe("watch.discovery_retry", Some(format!("attempt {attempt}")));
+            }
+            find_joinable_session_probed(node, id, now, probe)
+        },
+    )
+    .await
+    {
+        Ok(session) => Ok(Some(session)),
+        Err(DiscoveryRetryError::Cancelled) => Ok(None),
+        Err(DiscoveryRetryError::Terminal(e) | DiscoveryRetryError::Exhausted { last: e, .. }) => {
+            Err(e)
+        }
+    }
 }
 
 /// The transport-facing description of a session: the names the existing subscriber
@@ -662,6 +731,16 @@ async fn prepare_watch<D: SessionDirectory + 'static>(
     probe: &WatchProbe,
 ) -> Result<(AgentPubKeyB64, Stream, Admission, Arc<AtomicBool>, bool), WatchError> {
     let session = find_joinable_session_probed(node, id, clock(), probe).await?;
+    Ok(build_watch_plan(node, id, clock, probe, session))
+}
+
+fn build_watch_plan<D: SessionDirectory + 'static>(
+    node: &Arc<RealtimeNode<D>>,
+    id: &SessionId,
+    clock: &Clock,
+    probe: &WatchProbe,
+    session: Session,
+) -> (AgentPubKeyB64, Stream, Admission, Arc<AtomicBool>, bool) {
     let is_private = session.allowed.is_some();
     let stream = session_stream(&session);
     let session_ended = Arc::new(AtomicBool::new(false));
@@ -691,30 +770,39 @@ async fn prepare_watch<D: SessionDirectory + 'static>(
                         Ok(())
                     }
                     Err(e) => {
-                        probe("watch.admission_refused", None);
-                        session_ended.store(
-                            matches!(
-                                e,
-                                WatchError::SessionNotLive {
-                                    state: SessionState::Ended,
-                                    ..
-                                }
-                            ),
-                            Ordering::SeqCst,
+                        let ended = matches!(
+                            e,
+                            WatchError::SessionNotLive {
+                                state: SessionState::Ended,
+                                ..
+                            }
                         );
-                        Err(NodeError::AdmissionRefused(Box::new(e)))
+                        session_ended.store(ended, Ordering::SeqCst);
+                        if e.is_retryable_discovery() {
+                            probe("watch.admission_retryable", Some(e.to_string()));
+                            match e {
+                                WatchError::Discovery(node_err) => Err(node_err),
+                                other => Err(NodeError::Directory(DirectoryError::ZomeCallFailed {
+                                    call: "get_session",
+                                    source: Box::new(other),
+                                })),
+                            }
+                        } else {
+                            probe("watch.admission_refused", None);
+                            Err(NodeError::AdmissionRefused(Box::new(e)))
+                        }
                     }
                 }
             })
         })
     };
-    Ok((
+    (
         session.publisher,
         stream,
         admission,
         session_ended,
         is_private,
-    ))
+    )
 }
 
 /// Reclassifies a `play_*` result exactly as `watch_with_status` always has: a reconnect
@@ -830,9 +918,22 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
     stop: impl Future<Output = ()>,
     probe: WatchProbe,
 ) -> Result<PlayEnd, WatchError> {
+    tokio::pin!(stop);
     probe("watch.discovery_started", None);
+    let Some(session) = find_joinable_session_with_retry(
+        &node,
+        id,
+        &clock,
+        DiscoveryRetryPolicy::default(),
+        &probe,
+        &mut stop,
+    )
+    .await?
+    else {
+        return Ok(PlayEnd::Stopped);
+    };
     let (publisher, stream, admission, session_ended, is_private) =
-        prepare_watch(&node, id, &clock, &probe).await?;
+        build_watch_plan(&node, id, &clock, &probe, session);
     probe(
         "watch.session_selected",
         Some(if is_private { "private" } else { "public" }.to_string()),
@@ -844,16 +945,22 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
     let admission_proof = if is_private { admission_proof } else { None };
     let result: Result<PlayEnd, AvReconnectError> = async {
         probe("watch.connect_started", None);
-        let mut half = EncodedVideoHalf::connect_live_admitted_with_proof(
-            node,
-            publisher,
-            stream,
-            policy,
-            clock,
-            admission,
-            admission_proof,
-        )
-        .await?;
+        let half_opt = tokio::select! {
+            biased;
+            _ = &mut stop => None,
+            connected = EncodedVideoHalf::connect_live_admitted_with_proof(
+                node,
+                publisher,
+                stream,
+                policy,
+                clock,
+                admission,
+                admission_proof,
+            ) => Some(connected?),
+        };
+        let Some(mut half) = half_opt else {
+            return Ok(PlayEnd::Stopped);
+        };
         on_connected(half.state_watch());
         Ok(half.play_encoded(sink, stop).await?)
     }

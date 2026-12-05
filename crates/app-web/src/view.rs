@@ -64,12 +64,14 @@ pub struct AppStateView {
 /// | `publisher_unavailable` | `Discovery` (no usable endpoint or peer for the publisher) |
 /// | `connection_failed` | `Session` (the connection could not be (re-)established) |
 pub fn error_kind(err: &anyhow::Error) -> Option<&'static str> {
+    use holochain_moq_node::NodeError;
     use holochain_moq_screenshare::WatchError as W;
     Some(match err.downcast_ref::<W>()? {
         W::Unauthorized => "unauthorized",
         W::SessionExpired { .. } => "expired",
         W::SessionNotLive { .. } => "ended",
         W::SessionNotFound(_) => "not_found",
+        W::Discovery(NodeError::Directory(d)) if d.is_retryable() => "directory_unavailable",
         W::Discovery(_) => "publisher_unavailable",
         W::Session(_) => "connection_failed",
     })
@@ -118,6 +120,23 @@ impl AppStateView {
         self
     }
 
+    /// Populate `WatchView` dimensions and decoded picture progress from authenticated browser
+    /// telemetry when the watch is decode-free (`App::watch_progress()` is `None`).
+    pub fn with_browser_telemetry(
+        mut self,
+        telemetry: Option<&crate::telemetry::BrowserTelemetryView>,
+    ) -> Self {
+        if let (Some(w), Some(t)) = (self.watch.as_mut(), telemetry) {
+            if w.pictures == 0 && w.width == 0 && w.height == 0 {
+                w.pictures = t.frames_decoded;
+                w.epoch = t.epoch;
+                w.width = t.width as usize;
+                w.height = t.height as usize;
+            }
+        }
+        self
+    }
+
     pub fn with_watch_token(mut self, token: crate::ownership::WatchToken) -> Self {
         self.watch_token = Some(token);
         self
@@ -140,6 +159,17 @@ impl AppStateView {
 
     pub fn with_last_error(mut self, message: impl Into<String>) -> Self {
         self.last_error = Some(message.into());
+        self
+    }
+
+    /// Attach the active share's effective streaming configuration, if any.
+    pub fn with_effective_config(
+        mut self,
+        config: Option<crate::stream_config::EffectiveStreamConfigView>,
+    ) -> Self {
+        if let Some(share) = self.share.as_mut() {
+            share.effective_config = config;
+        }
         self
     }
 }
@@ -172,6 +202,8 @@ pub struct ShareView {
     pub objects_published: Option<u64>,
     pub viewers: Option<usize>,
     pub finished: bool,
+    /// Effective streaming quality & encoder configuration for this share (additive).
+    pub effective_config: Option<crate::stream_config::EffectiveStreamConfigView>,
 }
 
 impl ShareView {
@@ -190,7 +222,7 @@ impl ShareView {
             session_id: app.share_session().map(|s| s.session_id.to_string()),
             title: app.share_session().and_then(|s| s.title.clone()),
             created_at: app.share_session().map(|s| s.created_at),
-            expires_at: app.share_session().map(|s| s.expires_at),
+            expires_at: app.share_session_current().map(|s| s.expires_at),
             access: app.share_session().map(|s| {
                 if s.allowed.is_some() {
                     "allowed"
@@ -202,6 +234,7 @@ impl ShareView {
             objects_published: stats.as_ref().map(|s| s.objects_published()),
             viewers: stats.as_ref().map(|s| s.session_count()),
             finished,
+            effective_config: None,
         }
     }
 }
@@ -342,6 +375,12 @@ mod tests {
         assert_eq!(
             kind(WatchError::Discovery(NodeError::PeerNotFound("x".into()))),
             Some("publisher_unavailable")
+        );
+        assert_eq!(
+            kind(WatchError::Discovery(NodeError::Directory(
+                holochain_moq_node::DirectoryError::BackendConnectionFailed("down".into())
+            ))),
+            Some("directory_unavailable")
         );
         // A plain error with no typed cause is never guessed at from its text.
         assert_eq!(error_kind(&anyhow::anyhow!("not authorized")), None);

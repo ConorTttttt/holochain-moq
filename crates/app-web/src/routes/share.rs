@@ -7,6 +7,7 @@
 
 use super::{detached, detached_op, ensure_ready, ApiError, AppHandle, PublisherControl};
 use crate::config::{build_video_source, share_config};
+use crate::stream_config::{resolve_stream_config, StreamConfigRequest};
 use crate::view::AppStateView;
 use axum::extract::State;
 use axum::Json;
@@ -33,6 +34,10 @@ pub struct ShareRequest {
     /// field. Blank = none.
     #[serde(default)]
     pub title: Option<String>,
+    /// Optional validated streaming quality & encoder configuration (Sprint 2 Agent 4).
+    /// Omitted = existing 720p15 rav1e default.
+    #[serde(default)]
+    pub stream_config: Option<StreamConfigRequest>,
 }
 
 /// Trim, treat blank as "no title", and reject what the session model itself would reject
@@ -63,18 +68,28 @@ pub async fn post_share<D: SessionDirectory + Send + Sync + 'static>(
     State(handle): State<AppHandle<D>>,
     Json(req): Json<ShareRequest>,
 ) -> Result<Json<AppStateView>, ApiError> {
+    // Validate streaming configuration and source BEFORE beginning/reserving any share
+    // operation or acquiring the app lock: invalid settings fail cleanly with HTTP 400
+    // without touching publisher state or launching the system screen picker.
+    let resolved = resolve_stream_config(
+        &req.source,
+        req.stream_config.as_ref(),
+        handle.synthetic_profile,
+        &handle.capabilities,
+    )
+    .map_err(ApiError::bad_request)?;
+
     // The operation begins here, BEFORE the app lock is awaited, so a request stuck behind a long
     // operation is visible as `share.requested` with no `http.lock_acquired`.
     let lifecycle = handle.lifecycle.clone();
     let op = lifecycle.begin(OpKind::Share, "POST /api/share");
-    let source = req.source.clone();
-    let profile = handle.synthetic_profile;
+    let capture_cfg = resolved.clone();
     detached_op(
         lifecycle,
         op.clone(),
         "share.failed",
         share_inner(handle, req, op, async move {
-            build_video_source(&source, profile).await
+            build_video_source(&capture_cfg).await
         }),
     )
     .await
@@ -104,6 +119,13 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     };
 
     let title = validate_title(req.title)?;
+    let resolved = resolve_stream_config(
+        &req.source,
+        req.stream_config.as_ref(),
+        handle.synthetic_profile,
+        &handle.capabilities,
+    )
+    .map_err(ApiError::bad_request)?;
 
     let waited = std::time::Instant::now();
     let mut app = handle.app.lock().await;
@@ -138,6 +160,9 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     };
 
     let result = if let Some(mut cancelled) = cancelled {
+        handle
+            .lifecycle
+            .event(&op, "share.permission_requested", None);
         // Keep the app reservation while waiting for permission. Stop and shutdown
         // can cancel the picker before obtaining the app lock.
         let stopped = || ApiError::bad_request("screen capture setup stopped");
@@ -154,6 +179,11 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
             .take()
             .is_some()
         {
+            if result.is_ok() {
+                handle
+                    .lifecycle
+                    .event(&op, "share.permission_accepted", None);
+            }
             result
         } else {
             Err(stopped())
@@ -163,7 +193,12 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     };
 
     let (source, video) = match result {
-        Ok(v) => v,
+        Ok(v) => {
+            handle
+                .lifecycle
+                .event(&op, "share.capture_established", None);
+            v
+        }
         Err(e) => {
             handle.publisher_control.lock().unwrap().release(&op);
             ensure_ready(&mut app).await;
@@ -172,13 +207,18 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     };
 
     app.adopt_op(op.clone());
-    let config = share_config(title, handle.media_bind);
+    let config = share_config(title, handle.media_bind, &resolved);
     let advertise = handle.media_advertise.map(|address| address.to_string());
     match app
         .start_share(config, advertise, source, video, access)
         .await
     {
         Ok(()) => {
+            handle
+                .publisher_control
+                .lock()
+                .unwrap()
+                .set_effective_config(&op, resolved.effective.clone());
             let completed = app
                 .share_completion()
                 .expect("started publisher has a completion signal");
@@ -194,7 +234,9 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
                     }
                 }
             });
-            Ok(Json(AppStateView::from_app(&app)))
+            Ok(Json(
+                AppStateView::from_app(&app).with_effective_config(Some(resolved.effective)),
+            ))
         }
         Err(e) => {
             handle.publisher_control.lock().unwrap().release(&op);

@@ -17,7 +17,7 @@ import {
   MetricProvenance,
   RuntimeBackendMode,
 } from '../services/backendContracts';
-import { AppStateView } from '../api/types';
+import { AppStateView, DiagnosticsResponse } from '../api/types';
 import { PipelineSnapshot, VIDEO_RENDITIONS } from './simulation';
 import { SocialPlaneState } from './socialPlane';
 import { WebCodecsRuntimeState } from './webcodecs';
@@ -97,6 +97,7 @@ export function collectDiagnosticSnapshot(params: {
   social: SocialPlaneState;
   mediaState: WebCodecsRuntimeState;
   realAppState?: AppStateView | null;
+  realDiagnostics?: DiagnosticsResponse | null;
   memoryReading?: BrowserMemoryReading | null;
   hardwareConcurrency?: number | null;
 }): DiagnosticSnapshot {
@@ -107,6 +108,7 @@ export function collectDiagnosticSnapshot(params: {
     social,
     mediaState,
     realAppState = null,
+    realDiagnostics = null,
     memoryReading = readBrowserMemory(),
     hardwareConcurrency =
       typeof navigator !== 'undefined' &&
@@ -280,17 +282,25 @@ export function collectDiagnosticSnapshot(params: {
       group: 'Media & WebCodecs',
       label: 'Media Bitrate (Video)',
       value: isReal
-        ? 'Unavailable'
+        ? realDiagnostics?.media.publisher
+          ? `${(realDiagnostics.media.publisher.bitrate_bps / 1e6).toFixed(2)} Mbps (rolling ${(realDiagnostics.media.publisher.rolling_bitrate_bps / 1e6).toFixed(2)} Mbps)`
+          : realDiagnostics?.media.viewer
+          ? `${(realDiagnostics.media.viewer.bitrate_bps / 1e6).toFixed(2)} Mbps`
+          : 'Unavailable'
         : mediaState.supported && mediaState.encodedRealChunks > 0
         ? `${estimatedSimBitrateKbps} kbps`
         : `${rendition.targetBitrateKbps} kbps`,
       provenance: isReal
-        ? 'unavailable'
+        ? realDiagnostics?.media.publisher || realDiagnostics?.media.viewer
+          ? 'measured'
+          : 'unavailable'
         : mediaState.supported && mediaState.encodedRealChunks > 0
         ? 'estimated'
         : 'simulated',
       detail: isReal
-        ? 'Real AV1 bitrate is not exported by app-web /api/state.'
+        ? realDiagnostics?.media.publisher || realDiagnostics?.media.viewer
+          ? 'Measured from real backend GET /api/diagnostics payload bytes (excluding framing).'
+          : 'No active publisher or viewer media stream on backend.'
         : mediaState.supported && mediaState.activeCodec
         ? `Estimated from browser WebCodecs ${mediaState.activeCodec} chunk size (${mediaState.lastChunkBytes} B).`
         : `Simulated rendition target (${rendition.label}).`,
@@ -300,49 +310,87 @@ export function collectDiagnosticSnapshot(params: {
       group: 'Media & WebCodecs',
       label: 'Frame Rate & Resolution',
       value: isReal
-        ? realAppState?.watch && realAppState.watch.width > 0
+        ? realDiagnostics?.media.publisher
+          ? `Cap ${realDiagnostics.media.publisher.capture_fps.toFixed(1)} · Enc ${realDiagnostics.media.publisher.encode_fps.toFixed(1)} · Pub ${realDiagnostics.media.publisher.output_fps.toFixed(1)} fps`
+          : realDiagnostics?.media.browser && realDiagnostics.media.browser.width > 0
+          ? `${realDiagnostics.media.browser.width}×${realDiagnostics.media.browser.height} · Dec ${realDiagnostics.media.browser.decode_fps?.toFixed(1) ?? '—'} · Ren ${realDiagnostics.media.browser.render_fps?.toFixed(1) ?? '—'} fps (${realDiagnostics.media.browser.frames_decoded} dec / ${realDiagnostics.media.browser.frames_rendered} ren)`
+          : realAppState?.watch && realAppState.watch.width > 0
           ? `${realAppState.watch.width}×${realAppState.watch.height} (${realAppState.watch.pictures} pictures)`
           : 'Unavailable'
         : `${pipeline.config.fps} fps · ${mediaState.captureWidth}×${mediaState.captureHeight}`,
       provenance: isReal
-        ? realAppState?.watch && realAppState.watch.width > 0
+        ? realDiagnostics?.media.publisher ||
+          (realDiagnostics?.media.browser && realDiagnostics.media.browser.width > 0) ||
+          (realAppState?.watch && realAppState.watch.width > 0)
           ? 'measured'
           : 'unavailable'
         : 'simulated',
       detail: isReal
-        ? 'Measured from real decoded WatchView dimensions when watching.'
+        ? realDiagnostics?.media.browser
+          ? realDiagnostics.media.browser.rendering_measurement_note
+          : 'Measured from real backend publisher/browser telemetry.'
         : `Workbench simulation cadence (${pipeline.config.fps} fps) with local WebCodecs capture.`,
     },
     {
       id: 'dropped_frames',
       group: 'Media & WebCodecs',
-      label: 'Dropped Frames (Raw + Subscriber)',
-      value: isReal ? 'Unavailable' : `${droppedVideoFrames}`,
-      provenance: isReal ? 'unavailable' : 'simulated',
+      label: 'Dropped / Discarded Frames & Reasons',
+      value: isReal
+        ? realDiagnostics?.media.publisher
+          ? `Src ${realDiagnostics.media.publisher.source_dropped} · EncQ ${realDiagnostics.media.publisher.encoder_queue_dropped} · Skip ${realDiagnostics.media.publisher.skipped_frames}`
+          : realDiagnostics?.media.viewer
+          ? `${realDiagnostics.media.viewer.discards.total} total (Q ${realDiagnostics.media.viewer.discards.queue_overflow}, detached ${realDiagnostics.media.viewer.discards.detached_socket}, waitKF ${realDiagnostics.media.viewer.discards.waiting_for_keyframe}, abort ${realDiagnostics.media.viewer.discards.send_aborted})`
+          : 'Unavailable'
+        : `${droppedVideoFrames}`,
+      provenance: isReal
+        ? realDiagnostics?.media.publisher || realDiagnostics?.media.viewer
+          ? 'measured'
+          : 'unavailable'
+        : 'simulated',
       detail: isReal
-        ? 'Rust pipeline drop counters are not exposed on /api/state.'
+        ? realDiagnostics?.media.viewer
+          ? `Received ${realDiagnostics.media.viewer.objects_received} · Forwarded ${realDiagnostics.media.viewer.objects_forwarded} · Reattach clear ${realDiagnostics.media.viewer.discards.reattach_clear} · Detach clear ${realDiagnostics.media.viewer.discards.detach_clear}`
+          : 'Measured from real backend /api/diagnostics discard accounting.'
         : `Simulated raw drops: ${pipeline.droppedRawFrames} · Simulated subscriber drops: ${droppedVideoFrames - pipeline.droppedRawFrames}`,
     },
     {
       id: 'queue_depth',
       group: 'Media & WebCodecs',
-      label: 'Encoder / Decoder Queue Depth',
+      label: 'Encoder / Subscriber Queue Depth',
       value: isReal
-        ? 'Unavailable'
+        ? realDiagnostics?.media.publisher
+          ? `Raw ${realDiagnostics.media.publisher.raw_queue_depth}/${realDiagnostics.media.publisher.raw_queue_capacity} · Avg wait ${realDiagnostics.media.publisher.queue_wait_avg_ms.toFixed(1)} ms`
+          : realDiagnostics?.media.viewer
+          ? `Sub ${realDiagnostics.media.viewer.queue_depth}/${realDiagnostics.media.viewer.queue_capacity}`
+          : 'Unavailable'
         : `Enc ${pipeline.rawQueueDepth}/${pipeline.config.rawQueueCapacity} · Sub ${primarySub?.queueDepth ?? 0}/${primarySub?.queueCapacity ?? 0}`,
-      provenance: isReal ? 'unavailable' : 'simulated',
+      provenance: isReal
+        ? realDiagnostics?.media.publisher || realDiagnostics?.media.viewer
+          ? 'measured'
+          : 'unavailable'
+        : 'simulated',
       detail: isReal
-        ? 'Rust bounded queue depths are not exposed on /api/state.'
+        ? 'Measured from real backend bounded queues via /api/diagnostics.'
         : 'Simulated bounded queue occupancy.',
     },
     {
       id: 'keyframe_recovery',
       group: 'Media & WebCodecs',
-      label: 'Keyframe Recovery Count',
-      value: isReal ? 'Unavailable' : `${pipeline.forcedKeyframes} forced keys`,
-      provenance: isReal ? 'unavailable' : 'simulated',
+      label: 'Keyframes & Browser Decode Health',
+      value: isReal
+        ? realDiagnostics?.media.publisher
+          ? `${realDiagnostics.media.publisher.keyframes} KF (${realDiagnostics.media.publisher.keyframe_interval_ms.toFixed(0)} ms)`
+          : realDiagnostics?.media.browser
+          ? `${realDiagnostics.media.viewer?.keyframes_received ?? 0} KF · Err ${realDiagnostics.media.browser.decoder_errors} · Backlog ${realDiagnostics.media.browser.render_backlog}`
+          : 'Unavailable'
+        : `${pipeline.forcedKeyframes} forced keys`,
+      provenance: isReal
+        ? realDiagnostics?.media.publisher || realDiagnostics?.media.browser
+          ? 'measured'
+          : 'unavailable'
+        : 'simulated',
       detail: isReal
-        ? 'Reverse keyframe recovery count is internal to Rust publisher hub.'
+        ? 'Measured from real encoder keyframes and browser WebCodecs decoder telemetry.'
         : `Simulated reverse control requests honored: ${pipeline.forcedKeyframes} · Coalesced: ${pipeline.hubStats.coalesced}`,
     },
     {
@@ -359,6 +407,60 @@ export function collectDiagnosticSnapshot(params: {
     },
 
     // Host Runtime
+    {
+      id: 'backend_process',
+      group: 'Host Runtime',
+      label: 'Backend Process CPU, Memory & Uptime',
+      value: isReal
+        ? realDiagnostics?.media.process
+          ? `${realDiagnostics.media.process.cpu_percent_total !== null ? `${realDiagnostics.media.process.cpu_percent_total.toFixed(1)}% total` : 'warming up'} (${realDiagnostics.media.process.cpu_percent_since_last.toFixed(1)}% 1-core) · ${realDiagnostics.media.process.rss_mb.toFixed(1)} MB · ${realDiagnostics.media.process.threads} thr`
+          : 'Unavailable'
+        : 'Simulated',
+      provenance: isReal
+        ? realDiagnostics?.media.process
+          ? 'measured'
+          : 'unavailable'
+        : 'simulated',
+      detail: isReal
+        ? realDiagnostics?.media.process
+          ? `Uptime ${realDiagnostics.media.process.uptime_seconds.toFixed(0)}s · ${realDiagnostics.media.process.cpu_cores} cores.${realDiagnostics.media.capture_subprocess ? ` Capture subprocess PID ${realDiagnostics.media.capture_subprocess.pid}: ${realDiagnostics.media.capture_subprocess.rss_mb.toFixed(1)} MB.` : ''} ${realDiagnostics.media.process.cpu_percent_semantics}`
+          : 'Backend process counters unavailable.'
+        : 'Only measured in Real Backend Mode.',
+    },
+    {
+      id: 'build_revision',
+      group: 'Host Runtime',
+      label: 'Running Binary Build Revision',
+      value: isReal
+        ? realDiagnostics?.build
+          ? `v${realDiagnostics.build.version} · ${realDiagnostics.build.git_short_sha}${realDiagnostics.build.dirty ? '-dirty' : ''} (${realDiagnostics.build.profile})`
+          : 'Unavailable'
+        : 'Browser Simulation',
+      provenance: isReal
+        ? realDiagnostics?.build
+          ? 'measured'
+          : 'unavailable'
+        : 'simulated',
+      detail: isReal && realDiagnostics?.build
+        ? `Target ${realDiagnostics.build.target} (${realDiagnostics.build.os}/${realDiagnostics.build.arch}) · SHA ${realDiagnostics.build.git_sha}`
+        : 'Compile-time build provenance from GET /api/diagnostics.',
+    },
+    {
+      id: 'lifecycle_timing',
+      group: 'Host Runtime',
+      label: 'Lifecycle & Finalisation Timing',
+      value: isReal
+        ? realDiagnostics?.current_share || realDiagnostics?.current_watch
+          ? `${(realDiagnostics.current_share ?? realDiagnostics.current_watch)!.phase} (${(realDiagnostics.current_share ?? realDiagnostics.current_watch)!.phase_age_ms} ms)`
+          : realDiagnostics?.recent?.[0]
+          ? `${realDiagnostics.recent[0].kind}:${realDiagnostics.recent[0].phase}${realDiagnostics.recent[0].finalisation_duration_ms !== null ? ` · finalise ${realDiagnostics.recent[0].finalisation_duration_ms}ms` : ''}`
+          : 'Idle'
+        : 'Simulated',
+      provenance: isReal ? (realDiagnostics ? 'measured' : 'unavailable') : 'simulated',
+      detail: isReal && realDiagnostics?.recent?.[0]
+        ? `Last op ${realDiagnostics.recent[0].id} · finalisation attempts: ${realDiagnostics.recent[0].finalisation_attempts} · duplicate: ${realDiagnostics.recent[0].duplicate_finalisation}`
+        : 'Monotonic lifecycle phase and publisher finalisation timing from /api/diagnostics.',
+    },
     {
       id: 'host_cpu_mem',
       group: 'Host Runtime',

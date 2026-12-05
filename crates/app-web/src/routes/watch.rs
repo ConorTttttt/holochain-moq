@@ -101,7 +101,11 @@ async fn watch_inner<D: SessionDirectory + Send + Sync + 'static>(
     // and, after `POST /api/watch/stop`, the real error text).
     app.adopt_op(op);
     match app
-        .start_watch_encoded(session_id, RetryPolicy::default(), ENCODED_QUEUE_CAPACITY)
+        .start_watch_encoded(
+            session_id,
+            RetryPolicy::live_recovery(),
+            ENCODED_QUEUE_CAPACITY,
+        )
         .await
     {
         Ok(queue) => {
@@ -149,6 +153,7 @@ pub(crate) fn end_current_watch<D: SessionDirectory + Send + Sync + 'static>(
             .with_last_error(format!("{e:#}"))
             .with_error_kind(error_kind(&e)),
     };
+    handle.telemetry().clear();
     handle
         .registry()
         .end_current(serde_json::to_value(&view).unwrap_or(serde_json::Value::Null));

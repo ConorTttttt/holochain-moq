@@ -47,7 +47,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use holochain_moq_protocol::{verify_proof, AgentPubKeyB64, SessionId};
+use holochain_moq_protocol::{verify_proof, AgentPubKeyB64, Challenge, SessionId};
 use moq_native_ietf::{quic, tls};
 use moq_transport::{
     coding::TrackNamespace,
@@ -55,11 +55,12 @@ use moq_transport::{
     session::{Session, Subscriber},
 };
 use std::{
+    collections::VecDeque,
     net::SocketAddr,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 use tokio::{sync::oneshot, task::JoinHandle, task::JoinSet};
@@ -71,6 +72,9 @@ use tokio::{sync::oneshot, task::JoinHandle, task::JoinSet};
 /// below is skipped entirely, byte-for-byte the pre-Stage-14F behaviour.
 pub type SessionAccess = Arc<dyn Fn() -> Option<Vec<AgentPubKeyB64>> + Send + Sync>;
 
+/// Bounded replay-detection window for single-use admission challenges.
+const RECENT_CHALLENGES_CAP: usize = 4096;
+
 /// The one piece of session identity the admission proof is bound to, plus who is
 /// currently allowed and the publisher's own agent (always allowed). Absent entirely
 /// for a publication that never needs access control (every `bind*` constructor but
@@ -80,6 +84,21 @@ struct Access {
     session_id: SessionId,
     self_agent: AgentPubKeyB64,
     current: SessionAccess,
+    seen_challenges: Arc<Mutex<VecDeque<Challenge>>>,
+}
+
+impl Access {
+    fn claim_challenge(&self, challenge: Challenge) -> Result<()> {
+        let mut seen = self.seen_challenges.lock().unwrap();
+        if seen.contains(&challenge) {
+            bail!("admission challenge has already been used");
+        }
+        if seen.len() >= RECENT_CHALLENGES_CAP {
+            seen.pop_front();
+        }
+        seen.push_back(challenge);
+        Ok(())
+    }
 }
 
 pub struct MoqLivePublication {
@@ -154,6 +173,7 @@ impl MoqLivePublication {
                 session_id,
                 self_agent,
                 current: access,
+                seen_challenges: Arc::new(Mutex::new(VecDeque::new())),
             }),
         )
     }
@@ -315,8 +335,7 @@ impl MoqLivePublication {
                                                 if let Err(refusal) = admit(
                                                     subscriber.as_mut(),
                                                     &connection_id,
-                                                    access.session_id,
-                                                    &access.self_agent,
+                                                    access,
                                                     &allowed,
                                                 )
                                                 .await
@@ -630,22 +649,25 @@ const CONTROL_SUBSCRIBE_RETRY: std::time::Duration = std::time::Duration::from_m
 async fn admit(
     subscriber: Option<&mut Subscriber>,
     connection_id: &str,
-    session_id: SessionId,
-    self_agent: &AgentPubKeyB64,
+    access: &Access,
     allowed: &[AgentPubKeyB64],
 ) -> Result<()> {
     let Some(subscriber) = subscriber else {
         bail!("no subscriber role offered: cannot present an admission proof");
     };
+    if connection_id.is_empty() {
+        bail!("empty QUIC connection id: cannot derive admission challenge");
+    }
     let challenge = challenge_from_connection_id(connection_id);
+    access.claim_challenge(challenge)?;
 
     tokio::select! {
         biased;
         proof = read_one_proof(subscriber) => proof.and_then(|(claimed_agent, signature)| {
-            if claimed_agent != *self_agent && !allowed.contains(&claimed_agent) {
+            if claimed_agent != access.self_agent && !allowed.contains(&claimed_agent) {
                 bail!("agent {claimed_agent} is not on the allowlist");
             }
-            verify_proof(session_id, &challenge, &claimed_agent, &signature)
+            verify_proof(access.session_id, &challenge, &claimed_agent, &signature)
                 .with_context(|| format!("proof for {claimed_agent} did not verify"))
         }),
         _ = tokio::time::sleep(crate::admission::AUTH_TIMEOUT) => {

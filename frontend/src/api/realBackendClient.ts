@@ -9,6 +9,8 @@ import {
   ApiErrorBody,
   AppStateView,
   BackendErrorCategory,
+  BrowserTelemetryReport,
+  DiagnosticsResponse,
   DurableChannelProfile,
   PublishProfileRequest,
   RealBackendError,
@@ -16,6 +18,7 @@ import {
   ShareRequest,
   SocialFollowLists,
   SocialModerationLists,
+  StreamCapabilitiesView,
   WatchRequest,
 } from './types';
 import { BackendHealthProbe } from '../services/backendContracts';
@@ -272,10 +275,33 @@ export class RealBackendClient {
     return validateAppStateView(raw);
   }
 
-  getDiagnostics(): Promise<Record<string, unknown>> {
-    return this.requestJson<Record<string, unknown>>('/api/diagnostics', {
+  getDiagnostics(): Promise<DiagnosticsResponse> {
+    return this.requestJson<DiagnosticsResponse>('/api/diagnostics', {
       method: 'GET',
     });
+  }
+
+  getCapabilities(): Promise<StreamCapabilitiesView> {
+    return this.requestJson<StreamCapabilitiesView>('/api/capabilities', {
+      method: 'GET',
+    });
+  }
+
+  postWatchTelemetry(
+    watchId: string,
+    watchToken: string,
+    report: BrowserTelemetryReport
+  ): Promise<void> {
+    return this.requestJson<void>(
+      `/api/watch/${encodeURIComponent(watchId)}/telemetry`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${watchToken}`,
+        },
+        body: JSON.stringify(report),
+      }
+    );
   }
 
   getMediaTimings(): Promise<Record<string, unknown>> {

@@ -3,6 +3,7 @@
 //! the same Share behavior, not a second implementation of it.
 
 use crate::routes::ApiError;
+use crate::stream_config::ResolvedStreamConfig;
 use holochain_moq_app::ShareSource;
 #[cfg(test)]
 use holochain_moq_playback::MemoryVideoSink;
@@ -18,10 +19,6 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::time::Duration;
 
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 720;
-const FPS: u32 = 15;
-
 #[derive(Clone, Copy, Default, clap::ValueEnum)]
 pub enum SyntheticProfile {
     #[default]
@@ -36,42 +33,43 @@ pub const DEFAULT_MEDIA_BIND: SocketAddr = SocketAddr::new(
 );
 
 /// Same cert-dir default as the CLI. The media socket is independent of the HTTP listener.
-pub fn share_config(title: Option<String>, bind: SocketAddr) -> ShareConfig {
+pub fn share_config(
+    title: Option<String>,
+    bind: SocketAddr,
+    resolved: &ResolvedStreamConfig,
+) -> ShareConfig {
     ShareConfig {
         bind,
         cert_dir: PathBuf::from("dev/certs"),
-        av1: holochain_moq_codec_av1::Av1Config {
-            fps: FPS,
-            ..Default::default()
-        },
+        av1: resolved.av1.clone(),
         title,
         session_ttl: DEFAULT_SESSION_TTL,
     }
 }
 
-/// `"screen"` / `"synthetic"` -> the matching existing `VideoFrameSource`, exactly as
-/// `crates/app/src/main.rs`'s own `run_share` already constructs them. Any other string
-/// is a client error, not a state to invent.
+/// `"screen"` / `"synthetic"` -> the matching existing `VideoFrameSource`, configured with
+/// the validated `ResolvedStreamConfig`.
 pub async fn build_video_source(
-    source: &str,
-    synthetic_profile: SyntheticProfile,
+    resolved: &ResolvedStreamConfig,
 ) -> Result<(ShareSource, Box<dyn VideoFrameSource>), ApiError> {
-    match source {
-        "synthetic" => {
-            let (width, height) = match synthetic_profile {
-                SyntheticProfile::Standard => (WIDTH as usize, HEIGHT as usize),
-                SyntheticProfile::Compact => (320, 180),
-            };
-            Ok((
-                ShareSource::Synthetic,
-                Box::new(SyntheticVideoFrameSource::new(width, height, FPS, u64::MAX).paced()),
-            ))
-        }
+    match resolved.source {
+        "synthetic" => Ok((
+            ShareSource::Synthetic,
+            Box::new(
+                SyntheticVideoFrameSource::new(
+                    resolved.width as usize,
+                    resolved.height as usize,
+                    resolved.fps,
+                    u64::MAX,
+                )
+                .paced(),
+            ),
+        )),
         "screen" => {
             let capture = ScreenSource::open(ScreenConfig {
-                width: WIDTH,
-                height: HEIGHT,
-                fps: FPS,
+                width: resolved.width,
+                height: resolved.height,
+                fps: resolved.fps,
                 display: None,
             })
             .await
