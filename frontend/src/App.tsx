@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LivePipelineEngine,
   MediaObject,
@@ -50,6 +50,7 @@ import {
 import { SimulationBackendAdapter } from './services/simulationAdapter';
 import { RealBackendClient } from './api/realBackendClient';
 import { AppStateView } from './api/types';
+import { activeIdentity, RealIdentityState } from './services/activeIdentity';
 import { ActiveTab, AppMode, AppView, TopBar } from './components/TopBar';
 import { LivePipelineView } from './components/LivePipelineView';
 import { DiscoveryTlsView } from './components/DiscoveryTlsView';
@@ -63,6 +64,8 @@ import { DiagnosticsDashboardView } from './components/DiagnosticsDashboardView'
 import { FutureLabsView } from './components/FutureLabsView';
 import { ChannelProfileModal } from './components/ChannelProfileModal';
 import { RealBackendPanel } from './components/RealBackendPanel';
+import { SettingsView } from './components/SettingsView';
+import { AppShell } from './components/ui/AppShell';
 
 function createInitialEngine(): LivePipelineEngine {
   const engine = new LivePipelineEngine({
@@ -110,6 +113,21 @@ function getInitialRouteState(): {
         channelKey: decodeURIComponent(profileMatch[1]),
       };
     }
+    if (window.location.pathname === '/following') {
+      return { mode: 'app', appView: 'following', channelKey: ALICE_AGENT_KEY };
+    }
+    if (window.location.pathname === '/browse') {
+      return { mode: 'app', appView: 'directory', channelKey: ALICE_AGENT_KEY };
+    }
+    if (window.location.pathname === '/categories') {
+      return { mode: 'app', appView: 'categories', channelKey: ALICE_AGENT_KEY };
+    }
+    if (window.location.pathname === '/search') {
+      return { mode: 'app', appView: 'search', channelKey: ALICE_AGENT_KEY };
+    }
+    if (window.location.pathname === '/settings') {
+      return { mode: 'app', appView: 'settings', channelKey: ALICE_AGENT_KEY };
+    }
     if (window.location.pathname === '/studio') {
       return { mode: 'app', appView: 'studio', channelKey: ALICE_AGENT_KEY };
     }
@@ -147,6 +165,8 @@ export default function App() {
     initialRoute.channelKey
   );
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [theatreModeDefault, setTheatreModeDefault] = useState(false);
 
   const [backendMode, setBackendMode] = useState<RuntimeBackendMode>(() => {
     if (typeof window !== 'undefined') {
@@ -166,7 +186,23 @@ export default function App() {
       return '';
     }
   });
-  const realClientRef = useRef<RealBackendClient>(new RealBackendClient(backendUrl));
+  const realClient = useMemo(() => new RealBackendClient(backendUrl), [backendUrl]);
+  const [realIdentity, setRealIdentity] = useState<(RealIdentityState & { client: RealBackendClient }) | null>(null);
+  const receiveRealIdentity = useCallback((identity: RealIdentityState) => {
+    setRealIdentity({ ...identity, client: realClient });
+    setRealAppState(identity.appState);
+  }, [realClient]);
+  const changeBackendMode = useCallback((next: RuntimeBackendMode) => {
+    setProfileModalOpen(false);
+    setRealIdentity(null);
+    setRealAppState(null);
+    setBackendMode(next);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('backend', next === 'real_backend' ? 'real' : 'simulation');
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, []);
   const [realAppState, setRealAppState] = useState<AppStateView | null>(null);
   const [probingHealth, setProbingHealth] = useState(false);
 
@@ -207,7 +243,7 @@ export default function App() {
   const [wireSeedHeader, setWireSeedHeader] =
     useState<MediaObjectHeader | null>(null);
 
-  const [healthProbe, setHealthProbe] = useState<BackendHealthProbe>(() => ({
+  const [healthProbeResult, setHealthProbe] = useState<BackendHealthProbe>(() => ({
     mode: 'simulation',
     conductorConnected: true,
     directoryDnaAvailable: true,
@@ -220,32 +256,24 @@ export default function App() {
     checkedAtMs: Date.now(),
   }));
 
+  const healthProbe: BackendHealthProbe = healthProbeResult.mode === backendMode ? healthProbeResult : {
+    mode: backendMode, conductorConnected: false, directoryDnaAvailable: false,
+    socialDnaAvailable: false, moqGatewayReachable: false, localAgentPubKey: null,
+    provenance: 'unavailable', detail: 'Checking backend connection…', checkedAtMs: Date.now(),
+  };
+  const probeGeneration = useRef(0);
+
   const runHealthProbe = useCallback(
     async (targetMode: RuntimeBackendMode, targetUrl: string) => {
+      const generation = ++probeGeneration.current;
       setProbingHealth(true);
       try {
-        if (targetMode === 'real_backend') {
-          const client = new RealBackendClient(targetUrl);
-          realClientRef.current = client;
-          const result = await client.probeHealth();
-          setHealthProbe(result);
-          if (result.conductorConnected) {
-            try {
-              setRealAppState(await client.getState());
-            } catch {
-              setRealAppState(null);
-            }
-          } else {
-            setRealAppState(null);
-          }
-        } else {
-          setRealAppState(null);
-          const adapter = new SimulationBackendAdapter(() => socialRef.current);
-          const result = await adapter.probeHealth();
-          setHealthProbe(result);
-        }
+        const result = targetMode === 'real_backend'
+          ? await new RealBackendClient(targetUrl).probeHealth()
+          : await new SimulationBackendAdapter(() => socialRef.current).probeHealth();
+        if (generation === probeGeneration.current) setHealthProbe(result);
       } finally {
-        setProbingHealth(false);
+        if (generation === probeGeneration.current) setProbingHealth(false);
       }
     },
     []
@@ -253,6 +281,13 @@ export default function App() {
 
   useEffect(() => {
     void runHealthProbe(backendMode, backendUrl);
+    const interval = backendMode === 'real_backend'
+      ? window.setInterval(() => void runHealthProbe(backendMode, backendUrl), 5000)
+      : null;
+    return () => {
+      if (interval !== null) window.clearInterval(interval);
+      probeGeneration.current++;
+    };
   }, [backendMode, backendUrl, runHealthProbe]);
 
   const syncSnapshot = useCallback(() => {
@@ -291,9 +326,19 @@ export default function App() {
     if (mode === 'workbench') {
       targetPath = '/workbench';
     } else if (appView === 'watch') {
-      targetPath = `/channel/${encodeURIComponent(selectedChannelKey)}`;
+      targetPath = backendMode === 'real_backend' ? '/channel/current' : `/channel/${encodeURIComponent(selectedChannelKey)}`;
     } else if (appView === 'profile') {
-      targetPath = `/profile/${encodeURIComponent(selectedChannelKey)}`;
+      targetPath = `/profile/${encodeURIComponent(backendMode === 'real_backend' ? (realIdentity?.appState?.agent ?? 'self') : selectedChannelKey)}`;
+    } else if (appView === 'following') {
+      targetPath = '/following';
+    } else if (appView === 'directory') {
+      targetPath = '/browse';
+    } else if (appView === 'categories') {
+      targetPath = '/categories';
+    } else if (appView === 'search') {
+      targetPath = '/search';
+    } else if (appView === 'settings') {
+      targetPath = '/settings';
     } else if (appView === 'studio') {
       targetPath = '/studio';
     } else if (appView === 'diagnostics') {
@@ -308,7 +353,7 @@ export default function App() {
         // Ignore history restrictions inside sandboxed iframes
       }
     }
-  }, [mode, appView, selectedChannelKey]);
+  }, [mode, appView, selectedChannelKey, backendMode, realIdentity?.appState?.agent]);
 
   const handleToggleMode = useCallback(() => {
     setMode((prev) => (prev === 'app' ? 'workbench' : 'app'));
@@ -685,29 +730,245 @@ export default function App() {
     social.channels.find((c) => c.agentPubKey === selectedChannelKey) ??
     localChannel;
 
+  const identity = activeIdentity(backendMode, {
+    name: localChannel.profile.displayName,
+    avatar: localChannel.profile.avatarUrl,
+    agent: localChannel.agentPubKey,
+    live: localChannel.status === 'Active',
+  }, realIdentity?.client === realClient ? realIdentity : { appState: null, profile: null });
+
   const isAppMode = mode === 'app';
 
+  const discoverySection =
+    appView === 'following'
+      ? 'following'
+      : appView === 'directory'
+        ? 'browse'
+        : appView === 'categories'
+          ? 'categories'
+          : appView === 'search'
+            ? 'search'
+            : 'home';
+
+  const isDiscoveryView =
+    appView === 'browse' ||
+    appView === 'following' ||
+    appView === 'directory' ||
+    appView === 'categories' ||
+    appView === 'search';
+
+  const appMainContent =
+    appView === 'settings' ? (
+      <SettingsView
+        backendMode={backendMode}
+        backendUrl={backendUrl}
+        healthProbe={healthProbe}
+        theatreModeDefault={theatreModeDefault}
+        onChangeBackendMode={changeBackendMode}
+        onChangeBackendUrl={setBackendUrl}
+        onChangeTheatreModeDefault={setTheatreModeDefault}
+        onOpenProfileModal={() => backendMode === 'real_backend' ? setAppView('profile') : setProfileModalOpen(true)}
+        onOpenDiagnostics={() => setAppView('diagnostics')}
+        onOpenLabs={() => setAppView('labs')}
+        onOpenWorkbench={() => {
+          setMode('workbench');
+          setActiveTab('pipeline');
+        }}
+      />
+    ) : backendMode === 'real_backend' &&
+      appView !== 'diagnostics' &&
+      appView !== 'labs' ? (
+      null
+    ) : (
+      <>
+        {isDiscoveryView && (
+          <BrowseDirectoryView
+            section={discoverySection}
+            initialSearchQuery={searchQuery}
+            onSearchQueryChange={setSearchQuery}
+            social={social}
+            pipeline={snapshot}
+            backendMode={backendMode}
+            healthProbe={healthProbe}
+            onOpenChannel={handleOpenChannel}
+            onOpenChannelProfile={handleOpenChannelProfile}
+            onOpenStudio={() => setAppView('studio')}
+            onOpenDiagnostics={() => setAppView('diagnostics')}
+            onExpireStaleHeartbeats={handleExpireStaleHeartbeats}
+            onRefreshHeartbeats={handleRefreshHeartbeats}
+            onSwitchToSimulation={() => setBackendMode('simulation')}
+          />
+        )}
+
+        {appView === 'profile' && (
+          <ChannelProfileView
+            channel={activeChannel}
+            social={social}
+            backendMode={backendMode}
+            onBackToHome={() => setAppView('browse')}
+            onWatchChannel={handleOpenChannel}
+            onToggleFollow={handleToggleFollow}
+            onEditOwnProfile={() => setProfileModalOpen(true)}
+            onOpenStudio={() => setAppView('studio')}
+          />
+        )}
+
+        {appView === 'watch' && (
+          <WatchChannelView
+            channel={activeChannel}
+            social={social}
+            pipeline={snapshot}
+            mediaController={mediaController}
+            mediaState={mediaState}
+            backendMode={backendMode}
+            healthProbe={healthProbe}
+            theatreModeDefault={theatreModeDefault}
+            onBackToBrowse={() => setAppView('browse')}
+            onOpenChannelProfile={handleOpenChannelProfile}
+            onOpenWorkbench={() => {
+              setMode('workbench');
+              setActiveTab('pipeline');
+            }}
+            onToggleFollow={handleToggleFollow}
+            onAttemptUnlock={handleAttemptUnlock}
+            onSendChat={handleSendChat}
+            onSimulatePeerSignal={handleSimulatePeerSignal}
+            onModerationAction={handleModerationAction}
+            onUpdateLocalChatFilters={handleUpdateLocalChatFilters}
+            onTogglePauseStream={handleTogglePause}
+            onUpdatePipelineConfig={handleUpdateConfig}
+          />
+        )}
+
+        {appView === 'studio' && (
+          <BroadcasterStudioView
+            social={social}
+            pipeline={snapshot}
+            mediaController={mediaController}
+            mediaState={mediaState}
+            backendMode={backendMode}
+            healthProbe={healthProbe}
+            onSelectCaptureSource={handleSelectCaptureSource}
+            onToggleMicrophone={handleToggleMicrophone}
+            onSetMicMuted={handleSetMicMuted}
+            onSetCameraEnabled={handleSetCameraEnabled}
+            onDismissMediaMessage={handleDismissMediaMessage}
+            onGoLiveToggle={handleStudioGoLiveToggle}
+            onUpdateStreamConfig={handleUpdateBroadcasterConfig}
+            onUpdatePipelineConfig={handleUpdateConfig}
+            onSendChat={(chKey, txt) => {
+              handleSendChat(chKey, txt);
+            }}
+            onModerationAction={handleModerationAction}
+            onSetSlowMode={handleSetChannelSlowMode}
+            onUpdateChannelRules={handleUpdateChannelRules}
+            onOpenWatchOwnChannel={() =>
+              handleOpenChannel(localChannel.agentPubKey)
+            }
+            onOpenOwnProfile={() =>
+              handleOpenChannelProfile(localChannel.agentPubKey)
+            }
+            onOpenProfileModal={() => backendMode === 'real_backend' ? setAppView('profile') : setProfileModalOpen(true)}
+            onOpenWorkbench={() => {
+              setMode('workbench');
+              setActiveTab('pipeline');
+            }}
+          />
+        )}
+
+        {appView === 'diagnostics' && (
+          <DiagnosticsDashboardView
+            backendMode={backendMode}
+            backendUrl={backendUrl}
+            healthProbe={healthProbe}
+            probingHealth={probingHealth}
+            pipeline={snapshot}
+            social={social}
+            mediaState={mediaState}
+            realAppState={realAppState}
+            onChangeBackendMode={changeBackendMode}
+            onChangeBackendUrl={setBackendUrl}
+            onRefreshHealthProbe={() =>
+              void runHealthProbe(backendMode, backendUrl)
+            }
+          />
+        )}
+
+        {appView === 'labs' && <FutureLabsView />}
+      </>
+    );
+
+  const appUi = (
+      <div id="top">
+        <AppShell
+          mode={mode}
+          onToggleMode={handleToggleMode}
+          backendMode={backendMode === 'real_backend' ? 'real' : 'simulation'}
+          onToggleBackendMode={() =>
+            changeBackendMode(backendMode === 'simulation' ? 'real_backend' : 'simulation')
+          }
+          appView={appView}
+          onSelectAppView={handleSelectAppView}
+          searchQuery={searchQuery}
+          onSearchQueryChange={setSearchQuery}
+          onSubmitSearch={(q) => {
+            setSearchQuery(q);
+            setAppView('search');
+          }}
+          localProfileName={identity.name}
+          localAvatarUrl={identity.avatar}
+          onOpenOwnProfile={() =>
+            backendMode === 'real_backend' ? setAppView('profile') : handleOpenChannelProfile(identity.agent)
+          }
+          isLiveBroadcasting={identity.live}
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+        >
+          {appMainContent}
+          {backendMode === 'real_backend' && (
+            <div hidden={appView === 'settings' || appView === 'diagnostics' || appView === 'labs'}>
+              <RealBackendPanel
+                key={realClient.videoWebSocketUrl()}
+                client={realClient}
+                appView={appView}
+                searchQuery={searchQuery}
+                onSearchQueryChange={setSearchQuery}
+                theatreModeDefault={theatreModeDefault}
+                onSelectAppView={setAppView}
+                onIdentityChange={receiveRealIdentity}
+                onSwitchToSimulation={() => changeBackendMode('simulation')}
+              />
+            </div>
+          )}
+        </AppShell>
+
+        {isAppMode && profileModalOpen && backendMode === 'simulation' && (
+          <ChannelProfileModal
+            profile={localChannel.profile}
+            onSave={handleSaveProfile}
+            onClose={() => setProfileModalOpen(false)}
+          />
+        )}
+      </div>
+    );
+
   return (
-    <div
+    <>
+    <div hidden={!isAppMode}>{appUi}</div>
+    {!isAppMode && (<div
       id="top"
-      className={`min-h-screen flex flex-col transition-colors ${
-        isAppMode
-          ? 'bg-[#0B0E14] text-slate-100'
-          : 'bg-slate-50 text-slate-900'
-      }`}
+      className="min-h-screen flex flex-col transition-colors bg-slate-50 text-slate-900"
     >
       <TopBar
         mode={mode}
         onToggleMode={handleToggleMode}
         backendMode={backendMode === 'real_backend' ? 'real' : 'simulation'}
         onToggleBackendMode={() =>
-          setBackendMode((prev) =>
-            prev === 'simulation' ? 'real_backend' : 'simulation'
-          )
+          changeBackendMode(backendMode === 'simulation' ? 'real_backend' : 'simulation')
         }
         appView={appView}
         onSelectAppView={handleSelectAppView}
-        onOpenProfile={() => setProfileModalOpen(true)}
+        onOpenProfile={() => backendMode === 'real_backend' ? (setMode('app'), setAppView('profile')) : setProfileModalOpen(true)}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
       />
@@ -716,133 +977,10 @@ export default function App() {
         id="main-content"
         className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 py-5 sm:py-6"
       >
-        {isAppMode ? (
-          backendMode === 'real_backend' &&
-          appView !== 'diagnostics' &&
-          appView !== 'labs' ? (
-            <RealBackendPanel
-              key={realClientRef.current.videoWebSocketUrl()}
-              client={realClientRef.current}
-              appView={appView}
-              onSelectAppView={setAppView}
-              onSwitchToSimulation={() => setBackendMode('simulation')}
-            />
-          ) : (
-          <>
-            {appView === 'browse' && (
-              <BrowseDirectoryView
-                social={social}
-                pipeline={snapshot}
-                backendMode={backendMode}
-                healthProbe={healthProbe}
-                onOpenChannel={handleOpenChannel}
-                onOpenChannelProfile={handleOpenChannelProfile}
-                onOpenStudio={() => setAppView('studio')}
-                onOpenDiagnostics={() => setAppView('diagnostics')}
-                onExpireStaleHeartbeats={handleExpireStaleHeartbeats}
-                onRefreshHeartbeats={handleRefreshHeartbeats}
-                onSwitchToSimulation={() => setBackendMode('simulation')}
-              />
-            )}
-
-            {appView === 'profile' && (
-              <ChannelProfileView
-                channel={activeChannel}
-                social={social}
-                backendMode={backendMode}
-                onBackToHome={() => setAppView('browse')}
-                onWatchChannel={handleOpenChannel}
-                onToggleFollow={handleToggleFollow}
-                onEditOwnProfile={() => setProfileModalOpen(true)}
-                onOpenStudio={() => setAppView('studio')}
-              />
-            )}
-
-            {appView === 'watch' && (
-              <WatchChannelView
-                channel={activeChannel}
-                social={social}
-                pipeline={snapshot}
-                mediaController={mediaController}
-                mediaState={mediaState}
-                backendMode={backendMode}
-                healthProbe={healthProbe}
-                onBackToBrowse={() => setAppView('browse')}
-                onOpenChannelProfile={handleOpenChannelProfile}
-                onOpenWorkbench={() => {
-                  setMode('workbench');
-                  setActiveTab('pipeline');
-                }}
-                onToggleFollow={handleToggleFollow}
-                onAttemptUnlock={handleAttemptUnlock}
-                onSendChat={handleSendChat}
-                onSimulatePeerSignal={handleSimulatePeerSignal}
-                onModerationAction={handleModerationAction}
-                onUpdateLocalChatFilters={handleUpdateLocalChatFilters}
-                onTogglePauseStream={handleTogglePause}
-                onUpdatePipelineConfig={handleUpdateConfig}
-              />
-            )}
-
-            {appView === 'studio' && (
-              <BroadcasterStudioView
-                social={social}
-                pipeline={snapshot}
-                mediaController={mediaController}
-                mediaState={mediaState}
-                backendMode={backendMode}
-                healthProbe={healthProbe}
-                onSelectCaptureSource={handleSelectCaptureSource}
-                onToggleMicrophone={handleToggleMicrophone}
-                onSetMicMuted={handleSetMicMuted}
-                onSetCameraEnabled={handleSetCameraEnabled}
-                onDismissMediaMessage={handleDismissMediaMessage}
-                onGoLiveToggle={handleStudioGoLiveToggle}
-                onUpdateStreamConfig={handleUpdateBroadcasterConfig}
-                onUpdatePipelineConfig={handleUpdateConfig}
-                onSendChat={(chKey, txt) => {
-                  handleSendChat(chKey, txt);
-                }}
-                onModerationAction={handleModerationAction}
-                onSetSlowMode={handleSetChannelSlowMode}
-                onUpdateChannelRules={handleUpdateChannelRules}
-                onOpenWatchOwnChannel={() =>
-                  handleOpenChannel(localChannel.agentPubKey)
-                }
-                onOpenOwnProfile={() =>
-                  handleOpenChannelProfile(localChannel.agentPubKey)
-                }
-                onOpenProfileModal={() => setProfileModalOpen(true)}
-                onOpenWorkbench={() => {
-                  setMode('workbench');
-                  setActiveTab('pipeline');
-                }}
-              />
-            )}
-
-            {appView === 'diagnostics' && (
-              <DiagnosticsDashboardView
-                backendMode={backendMode}
-                backendUrl={backendUrl}
-                healthProbe={healthProbe}
-                probingHealth={probingHealth}
-                pipeline={snapshot}
-                social={social}
-                mediaState={mediaState}
-                realAppState={realAppState}
-                onChangeBackendMode={setBackendMode}
-                onChangeBackendUrl={setBackendUrl}
-                onRefreshHealthProbe={() =>
-                  void runHealthProbe(backendMode, backendUrl)
-                }
-              />
-            )}
-
-            {appView === 'labs' && <FutureLabsView />}
-          </>
-          )
-        ) : (
-          <>
+        <>
+            <p role="status" className="mb-4 rounded-lg bg-amber-100 p-3 text-sm text-amber-950">
+              Developer Workbench — simulation and local technical tests. Identities, social relationships and pipeline telemetry here are simulated.
+            </p>
             {activeTab === 'pipeline' && (
               <LivePipelineView
                 snapshot={snapshot}
@@ -885,7 +1023,6 @@ export default function App() {
               <PhasesDnaView snapshot={snapshot} social={social} />
             )}
           </>
-        )}
       </main>
 
       <footer
@@ -924,13 +1061,14 @@ export default function App() {
         </div>
       </footer>
 
-      {profileModalOpen && (
+      {profileModalOpen && backendMode === 'simulation' && (
         <ChannelProfileModal
           profile={localChannel.profile}
           onSave={handleSaveProfile}
           onClose={() => setProfileModalOpen(false)}
         />
       )}
-    </div>
+    </div>)}
+    </>
   );
 }
