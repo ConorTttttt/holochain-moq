@@ -10,6 +10,7 @@ moq-transport = { workspace = true }
 moq-native-ietf = { workspace = true }
 # Stage 15.2: to read/write the application close code that marks a refused admission.
 web-transport = { workspace = true }
+web-transport-quinn = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
 rcgen = { workspace = true }
@@ -26,7 +27,15 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+[features]
+# TEST ONLY: exposes the unpinned (blanket-trust) client constructor. Never enable in production.
+test-insecure = []
+# DEV ONLY: optional TLS key log, only when env HM_DEV_TLS_KEYLOG_FILE is set. Off by default and in no default set.
+dev-tls-keylog = []
+
 [dev-dependencies]
+# Integration tests under tests/ need the test-only unpinned constructor.
+holochain-moq-realtime = { path = ".", features = ["test-insecure"] }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 holochain-moq-protocol = { workspace = true }

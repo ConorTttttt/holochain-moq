@@ -12,6 +12,7 @@ pub mod live;
 pub mod media;
 pub mod path;
 pub mod publish;
+pub mod quic_transport;
 pub mod recovery;
 pub mod stats;
 pub mod subscribe;

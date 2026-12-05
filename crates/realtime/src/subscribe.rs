@@ -2,12 +2,12 @@
 //! client* side of the connection: it dials a publishing node directly (no
 //! relay).
 
+use crate::quic_transport::ClientEndpoint;
 use crate::{
     admission::{
         challenge_from_connection_id, encode_proof, is_admission_refused, AdmissionRefused,
         ADMISSION_REFUSED_CODE,
     },
-    identity::PinnedFingerprintVerifier,
     recovery::{
         encode_request, KeyframeRequester, RecoveryError, CONTROL_NAMESPACE, CONTROL_TRACK,
     },
@@ -21,7 +21,6 @@ use futures::future::BoxFuture;
 use holochain_moq_protocol::{
     AgentPubKeyB64, Challenge, SessionId as AppSessionId, TransportIdentity,
 };
-use moq_native_ietf::{quic, tls};
 use moq_transport::{
     coding::TrackNamespace,
     serve::{
@@ -57,7 +56,7 @@ pub type AdmissionSigner = Arc<
 
 /// A subscribing node: dials a publishing node's QUIC/MoQ endpoint directly.
 pub struct MoqSubscribeNode {
-    client: quic::Client,
+    client: ClientEndpoint,
     url: Url,
     namespace: String,
     active: Option<(Session, Publisher, Subscriber)>,
@@ -66,77 +65,42 @@ pub struct MoqSubscribeNode {
 }
 
 impl MoqSubscribeNode {
-    /// `url` is the publisher's address, e.g. `https://127.0.0.1:4443`.
-    /// `trust_localhost_cert` should be `true` when connecting to a node
-    /// using [`crate::certs::generate_localhost_cert`] (a self-signed
-    /// certificate with no CA chain to verify against).
+    /// TEST ONLY (compiled under `cfg(any(test, feature = "test-insecure"))`): `url` is the
+    /// publisher's address, e.g. `https://127.0.0.1:4443`, and `trust_localhost_cert` must be `true`
+    /// (blanket-trust of a self-signed certificate). Production code uses
+    /// [`Self::new_with_pinned_identity`]; there is no unpinned production constructor.
+    #[cfg(any(test, feature = "test-insecure"))]
     pub fn new(url: Url, namespace: &str, trust_localhost_cert: bool) -> Result<Self> {
-        let tls_args = tls::Args {
-            disable_verify: trust_localhost_cert,
-            ..Default::default()
-        };
-        let tls = tls_args.load().context("loading TLS client config")?;
-        Self::from_tls_config(url, namespace, tls)
+        if !trust_localhost_cert {
+            bail!("unpinned connections are test-only; use new_with_pinned_identity");
+        }
+        let client = ClientEndpoint::new_unpinned_for_tests().context("creating QUIC endpoint")?;
+        Ok(Self::with_client(client, url, namespace))
     }
 
-    /// Like [`Self::new`], but instead of blanket-trusting (or
-    /// blanket-refusing) the peer's certificate, accept the connection only
-    /// if the peer presents exactly the certificate fingerprint in
-    /// `expected` - obtained out of band, e.g. from a Holochain
-    /// `PeerEndpoint` record (see `holochain_moq_protocol::endpoint` and
-    /// PROTOCOL.md "Phase 2: identity binding"). This is the verification
-    /// step brief section 24 asks for: no `disable_verify`, no silent
-    /// trust-on-first-use.
+    /// Accept the connection only if the peer presents exactly the certificate fingerprint in
+    /// `expected` - obtained out of band, e.g. from a Holochain `PeerEndpoint` record (see
+    /// `holochain_moq_protocol::endpoint` and PROTOCOL.md "Phase 2: identity binding"). No
+    /// `disable_verify`, no trust-on-first-use, and TLS resumption is disabled so the pin is
+    /// checked on every connection.
     pub fn new_with_pinned_identity(
         url: Url,
         namespace: &str,
         expected: TransportIdentity,
     ) -> Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let roots = rustls::RootCertStore::empty();
-        let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .context("selecting TLS 1.3")?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        client
-            .dangerous()
-            .set_certificate_verifier(Arc::new(PinnedFingerprintVerifier::new(expected, provider)));
-
-        let tls = tls::Config {
-            client,
-            server: None,
-            fingerprints: Vec::new(),
-        };
-        Self::from_tls_config(url, namespace, tls)
+        let client = ClientEndpoint::new_pinned(expected).context("creating QUIC endpoint")?;
+        Ok(Self::with_client(client, url, namespace))
     }
 
-    fn from_tls_config(url: Url, namespace: &str, tls: tls::Config) -> Result<Self> {
-        // Prefer IPv6 (dual-stack) but fall back to IPv4-only when the
-        // sandbox/container has no IPv6 support at all (this mirrors the
-        // fallback `moq_native_ietf::quic::Args::load` does for `--bind`).
-        let ipv6: std::net::SocketAddr = "[::]:0".parse().unwrap();
-        let ipv4: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
-        let endpoint =
-            match quic::Config::new(ipv6, None, tls.clone()).and_then(quic::Endpoint::new) {
-                Ok(endpoint) => endpoint,
-                Err(err) => {
-                    tracing::warn!(%err, "IPv6 client bind failed, falling back to IPv4");
-                    quic::Endpoint::new(
-                        quic::Config::new(ipv4, None, tls).context("building QUIC config")?,
-                    )
-                    .context("creating QUIC endpoint")?
-                }
-            };
-
-        Ok(Self {
-            client: endpoint.client,
+    fn with_client(client: ClientEndpoint, url: Url, namespace: &str) -> Self {
+        Self {
+            client,
             url,
             namespace: namespace.to_string(),
             active: None,
             connection_id: None,
             admission: None,
-        })
+        }
     }
 
     /// Configure this node to prove `session_id`'s admission (Stage 14F) using `sign`
@@ -158,11 +122,14 @@ impl SubscribeTransport for MoqSubscribeNode {
     type Subscription = MoqSubscription;
 
     async fn connect(&mut self) -> Result<()> {
-        let (session, connection_id, transport) = self
+        let pinned = self
             .client
-            .connect(&self.url, None)
+            .connect(&self.url)
             .await
             .context("QUIC connect failed")?;
+        // INTERIM (v1 admission; NF-2 removes): the initial destination connection id.
+        let connection_id = pinned.legacy_conn_id.clone();
+        let (session, transport) = (pinned.session, pinned.transport.moq());
         tracing::info!(url = %self.url, "connected to publisher");
 
         // A MoQT session is bidirectional: besides the Subscriber role we keep the

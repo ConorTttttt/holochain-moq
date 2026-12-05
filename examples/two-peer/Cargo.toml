@@ -15,7 +15,7 @@ name = "hello-subscriber"
 path = "src/bin/hello_subscriber.rs"
 
 [dependencies]
-holochain-moq-realtime = { workspace = true }
+holochain-moq-realtime = { workspace = true, features = ["test-insecure"] }
 
 tokio = { workspace = true }
 anyhow = { workspace = true }

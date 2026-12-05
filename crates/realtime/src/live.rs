@@ -40,6 +40,7 @@
 use crate::{
     admission::{challenge_from_connection_id, decode_proof},
     media::{MediaObject, MediaPublication},
+    quic_transport::{self, PreAdmissionLimits, ServerEndpoint},
     recovery::{decode_request, KeyframeRequests, CONTROL_NAMESPACE, CONTROL_TRACK},
     stats::{PublicationStats, PublishCounters},
     transport::Publication,
@@ -48,7 +49,6 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use holochain_moq_protocol::{verify_proof, AgentPubKeyB64, Challenge, SessionId};
-use moq_native_ietf::{quic, tls};
 use moq_transport::{
     coding::TrackNamespace,
     serve::{self, Subgroup, SubgroupWriter, SubgroupsWriter, TracksReader, TracksWriter},
@@ -234,21 +234,14 @@ impl MoqLivePublication {
         max_sessions: usize,
         access: Option<Access>,
     ) -> Result<Self> {
-        let tls_args = tls::Args {
-            cert: vec![cert_path.to_path_buf()],
-            key: vec![key_path.to_path_buf()],
-            ..Default::default()
+        // The admitted pool mirrors this publication's own session ceiling.
+        let limits = PreAdmissionLimits {
+            max_admitted_sessions: max_sessions,
+            ..PreAdmissionLimits::default()
         };
-        let tls = tls_args.load().context("loading TLS server config")?;
-        let config = quic::Config::new(addr, None, tls).context("building QUIC config")?;
-        let endpoint = quic::Endpoint::new(config).context("creating QUIC endpoint")?;
-        let local_addr = endpoint
-            .client
-            .local_addr()
-            .context("reading local address")?;
-        let mut server = endpoint
-            .server
-            .context("no server TLS config was set up (cert/key missing)")?;
+        let mut server = ServerEndpoint::bind(addr, cert_path, key_path, limits)
+            .context("creating QUIC endpoint")?;
+        let local_addr = server.local_addr();
 
         let (mut tracks_writer, _tracks_request, tracks_reader) = serve::Tracks {
             namespace: TrackNamespace::from_utf8_path(namespace),
@@ -281,7 +274,16 @@ impl MoqLivePublication {
                         break; // handle dropped: graceful wind-down
                     }
                     accepted = server.accept() => {
-                        let Some((session, conn_info)) = accepted else { break };
+                        let Some(accepted) = accepted else { break };
+                        let quic_transport::AcceptedSession {
+                            session,
+                            transport,
+                            remote,
+                            closer: wire_closer,
+                            permit,
+                            legacy_conn_id,
+                            ..
+                        } = accepted;
                         // A session costs a task and its buffers for as long as it
                         // lasts: past the ceiling a new connection is closed at once
                         // (the peer sees a failed connection), and a slot is free again
@@ -289,11 +291,12 @@ impl MoqLivePublication {
                         if accept_sessions.load(Ordering::SeqCst) >= max_sessions {
                             // `debug`, not `warn`: a peer can trigger this as often as it can connect, and it must
                             // not be able to grow the log without bound.
-                            tracing::debug!(peer = %conn_info.remote_address, max_sessions, "session limit reached; refusing a connection");
+                            tracing::debug!(peer = %remote, max_sessions, "session limit reached; refusing a connection");
+                            wire_closer.close(quic_transport::OVERLOAD_CODE, quic_transport::OVERLOAD_REASON);
                             drop(session);
                             continue;
                         }
-                        tracing::info!(peer = %conn_info.remote_address, "accepted QUIC connection");
+                        tracing::info!(peer = %remote, "accepted QUIC connection");
                         let reader = accept_reader.clone();
                         let hub = hub.clone();
                         let access = access.clone();
@@ -310,11 +313,23 @@ impl MoqLivePublication {
                                 // a handle copy of the same connection.
                                 let closer = session.clone();
                                 let (session, publisher, subscriber) =
-                                    Session::accept(session, None, conn_info.transport)
+                                    Session::accept(session, None, transport.moq())
                                         .await
                                         .context("MoQT session handshake failed")?;
+                                // MoQ setup completed: leave the pre-admission pool and lift the
+                                // small pre-admission stream limits. INTERIM: NF-2 moves this to
+                                // after REGISTER (v2 admission) for private sessions.
+                                let _admitted = match permit.admit() {
+                                    Ok(p) => p,
+                                    Err(quic_transport::Overload) => {
+                                        wire_closer.close(quic_transport::OVERLOAD_CODE, quic_transport::OVERLOAD_REASON);
+                                        bail!("admitted pool exhausted");
+                                    }
+                                };
+                                wire_closer.raise_stream_limits(quic_transport::ADMITTED_STREAMS, quic_transport::ADMITTED_STREAMS);
                                 let mut publisher = publisher.context("no publisher role")?;
-                                let connection_id = conn_info.id.clone();
+                                // INTERIM (v1 admission; NF-2 removes): the initial destination connection id.
+                                let connection_id = legacy_conn_id;
 
                                 // Stage 14F: for a private session, admit the connection
                                 // BEFORE the media namespace or the keyframe-request hub
