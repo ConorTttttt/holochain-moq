@@ -39,6 +39,7 @@ pub use recovery::{
 pub use stats::{PublicationStats, QuicPathStats, Stat, SubscriptionStats};
 pub use subscribe::{
     is_transport_lost, AdmissionSigner, MoqKeyframeRequester, MoqSubscribeNode, MoqSubscription,
-    TransportLost, SUBSCRIPTION_QUEUE_CAPACITY, SUBSCRIPTION_QUEUE_MAX_BYTES,
+    TransportLost, SUBSCRIPTION_QUEUE_AGE, SUBSCRIPTION_QUEUE_CAPACITY,
+    SUBSCRIPTION_QUEUE_MAX_BYTES,
 };
 pub use transport::{Publication, PublishTransport, SubscribeTransport, Subscription};

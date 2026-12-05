@@ -37,8 +37,9 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
+    time::Duration,
 };
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 use url::Url;
 
 /// Stage 14F: proves possession of a Holochain agent key over a publisher-issued
@@ -423,11 +424,14 @@ async fn forward_subgroups(
     Ok(())
 }
 
-/// Objects a subscription buffers for its application. When the application
-/// falls further behind than this, the *oldest* buffered objects are dropped
-/// (never the newest, never blocking the reader), so a slow subscriber's
-/// data is at most this many objects stale and its memory is fixed.
+/// Maximum number of objects waiting for the application.
 pub const SUBSCRIPTION_QUEUE_CAPACITY: usize = 256;
+
+/// Maximum retained ingress-time span of the application queue during live
+/// delivery once the reader is active or the initial backlog overflows. Keeps
+/// the existing initial buffer for short streams. This budget does not include
+/// source or network age.
+pub const SUBSCRIPTION_QUEUE_AGE: Duration = Duration::from_millis(500);
 
 /// The most bytes a subscription's queue retains. The object COUNT is bounded by
 /// [`SUBSCRIPTION_QUEUE_CAPACITY`], but objects are arbitrary in size, so without a
@@ -450,11 +454,13 @@ struct ObjectQueue {
 }
 
 struct QueueState {
-    items: VecDeque<Bytes>,
+    items: VecDeque<(Instant, Bytes)>,
     /// Bytes currently queued (the sum of `items`' lengths).
     bytes: usize,
     closed: bool,
+    has_read: bool,
     dropped: u64,
+    stale_dropped: u64,
 }
 
 impl ObjectQueue {
@@ -470,7 +476,9 @@ impl ObjectQueue {
                 items: VecDeque::with_capacity(capacity),
                 bytes: 0,
                 closed: false,
+                has_read: false,
                 dropped: 0,
+                stale_dropped: 0,
             }),
             notify: Notify::new(),
             received: AtomicU64::new(0),
@@ -485,17 +493,25 @@ impl ObjectQueue {
         {
             let mut st = self.state.lock().unwrap();
             let len = object.len();
-            while !st.items.is_empty()
-                && (st.items.len() >= self.capacity
-                    || st.bytes.saturating_add(len) > self.max_bytes)
-            {
-                if let Some(old) = st.items.pop_front() {
+            let now = Instant::now();
+            while let Some((received, _)) = st.items.front() {
+                let over_capacity = st.items.len() >= self.capacity
+                    || st.bytes.saturating_add(len) > self.max_bytes;
+                let stale = (st.has_read || st.dropped > 0)
+                    && now.duration_since(*received) > SUBSCRIPTION_QUEUE_AGE;
+                if !over_capacity && !stale {
+                    break;
+                }
+                if let Some((_, old)) = st.items.pop_front() {
                     st.bytes -= old.len();
                 }
                 st.dropped += 1;
+                if stale && !over_capacity {
+                    st.stale_dropped += 1;
+                }
             }
             st.bytes += len;
-            st.items.push_back(object);
+            st.items.push_back((now, object));
         }
         self.notify.notify_one();
     }
@@ -510,8 +526,9 @@ impl ObjectQueue {
         loop {
             {
                 let mut st = self.state.lock().unwrap();
-                if let Some(object) = st.items.pop_front() {
+                if let Some((_, object)) = st.items.pop_front() {
                     st.bytes -= object.len();
+                    st.has_read = true;
                     return Some(object);
                 }
                 if st.closed {
@@ -629,10 +646,23 @@ impl MoqSubscription {
         }
     }
 
+    /// Bytes currently retained by the application queue for this subscription.
+    pub fn queue_bytes(&self) -> usize {
+        self.queue.state.lock().unwrap().bytes
+    }
+
     /// How many objects this subscription has discarded because the
-    /// application read them too slowly (see [`SUBSCRIPTION_QUEUE_CAPACITY`]).
+    /// application read them too slowly (count, byte, or live age bound; see
+    /// [`SUBSCRIPTION_QUEUE_CAPACITY`] and [`SUBSCRIPTION_QUEUE_AGE`]).
     pub fn overflow_dropped(&self) -> u64 {
         self.queue.state.lock().unwrap().dropped
+    }
+
+    /// Subset of [`Self::overflow_dropped`] evicted specifically because their
+    /// retained ingress age exceeded [`SUBSCRIPTION_QUEUE_AGE`] while count and
+    /// byte limits were not exceeded.
+    pub fn stale_dropped(&self) -> u64 {
+        self.queue.state.lock().unwrap().stale_dropped
     }
 }
 
@@ -795,8 +825,71 @@ mod queue_tests {
         let (n, bytes, dropped) = retained(&q);
         assert_eq!((n, bytes, dropped), (2, 80, 3));
         let st = q.state.lock().unwrap();
-        assert_eq!(st.items.back().unwrap()[0], 4, "the newest is kept");
-        assert_eq!(st.items.front().unwrap()[0], 3);
+        assert_eq!(st.items.back().unwrap().1[0], 4, "the newest is kept");
+        assert_eq!(st.items.front().unwrap().1[0], 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arrivals_discard_stale_backlog_even_below_count_and_byte_limits() {
+        let q = ObjectQueue::with_budget(10, 100);
+        q.push(obj(1, 0));
+        tokio::time::advance(SUBSCRIPTION_QUEUE_AGE).await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        q.push(obj(1, 1));
+        // Initial buffering preserves a short stream until reading starts.
+        assert_eq!(q.pop().await.unwrap()[0], 0);
+        tokio::time::advance(SUBSCRIPTION_QUEUE_AGE).await;
+        q.push(obj(1, 2));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        q.push(obj(1, 3));
+        assert_eq!(retained(&q), (2, 2, 1));
+        assert_eq!(q.state.lock().unwrap().stale_dropped, 1);
+        assert_eq!(q.pop().await.unwrap()[0], 2);
+        q.close();
+        assert_eq!(q.pop().await.unwrap()[0], 3);
+        assert!(q.pop().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_accounting_conserves_received_objects_across_capacity_byte_and_age_evictions() {
+        let q = ObjectQueue::with_budget(4, 20);
+        let mut popped = 0u64;
+
+        // 1. Byte eviction (2 x 12 > 20 -> 1 evicted) + initial read activates age bound.
+        q.push(obj(12, 0));
+        q.push(obj(12, 1));
+        assert_eq!(q.pop().await.unwrap()[0], 1);
+        popped += 1;
+
+        // 2. Age eviction below count and byte bounds.
+        q.push(obj(4, 2));
+        tokio::time::advance(SUBSCRIPTION_QUEUE_AGE + Duration::from_millis(10)).await;
+        q.push(obj(4, 3));
+
+        // 3. Count eviction (capacity 4 -> 5th item evicts oldest).
+        for fill in 4..8u8 {
+            q.push(obj(2, fill));
+        }
+
+        let (depth, bytes, dropped) = retained(&q);
+        let stale = q.state.lock().unwrap().stale_dropped;
+        let received = q.received.load(Ordering::Relaxed);
+        assert!(depth <= 4);
+        assert!(bytes <= 20);
+        assert!(stale >= 1 && stale <= dropped);
+        assert_eq!(
+            received,
+            popped + dropped + depth as u64,
+            "every received object must be popped, dropped, or still queued"
+        );
+
+        q.close();
+        while q.pop().await.is_some() {
+            popped += 1;
+        }
+        let (final_depth, final_bytes, final_dropped) = retained(&q);
+        assert_eq!((final_depth, final_bytes), (0, 0));
+        assert_eq!(received, popped + final_dropped);
     }
 
     #[test]

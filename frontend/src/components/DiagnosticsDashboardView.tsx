@@ -11,7 +11,6 @@ import {
 } from 'lucide-react';
 import {
   BackendHealthProbe,
-  MetricProvenance,
   OPERATION_CONTRACT_REGISTRY,
   OperationOrigin,
   RuntimeBackendMode,
@@ -25,6 +24,7 @@ import { SocialPlaneState } from '../engine/socialPlane';
 import { WebCodecsRuntimeState } from '../engine/webcodecs';
 import { AppStateView, DiagnosticsResponse } from '../api/types';
 import { RealBackendClient } from '../api/realBackendClient';
+import { ProvenanceBadge } from './ui/StatusBadge';
 
 interface DiagnosticsDashboardViewProps {
   backendMode: RuntimeBackendMode;
@@ -39,13 +39,6 @@ interface DiagnosticsDashboardViewProps {
   onChangeBackendUrl: (url: string) => void;
   onRefreshHealthProbe: () => void;
 }
-
-const PROVENANCE_STYLES: Record<MetricProvenance, string> = {
-  measured: 'text-emerald-400',
-  estimated: 'text-blue-400',
-  simulated: 'text-amber-300',
-  unavailable: 'text-slate-500',
-};
 
 const ORIGIN_LABELS: Record<OperationOrigin, { label: string; tone: string }> = {
   existing_real_backend: { label: 'Existing Real Backend', tone: 'text-emerald-400' },
@@ -115,17 +108,20 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
     () =>
       buildSanitizedDiagnosticReport({
         snapshot: diagnosticSnapshot,
-        dhtMediaFrameCalls: pipeline.holochainFrameCalls,
-        dhtChatWrites: social.dhtChatWrites,
-        extraContext: {
-          activeCaptureSource: mediaState.sourceMode,
-          webCodecsSupported: mediaState.supported,
-          activeCodec: mediaState.activeCodec ?? 'none',
-          topology: pipeline.config.topology,
-          channelCount: social.channels.length,
-        },
+        dhtMediaFrameCalls: backendMode === 'simulation' ? pipeline.holochainFrameCalls : null,
+        dhtChatWrites: backendMode === 'simulation' ? social.dhtChatWrites : null,
+        extraContext: backendMode === 'real_backend'
+          ? { appState: realAppState?.state ?? 'unavailable' }
+          : {
+              activeCaptureSource: mediaState.sourceMode,
+              webCodecsSupported: mediaState.supported,
+              activeCodec: mediaState.activeCodec ?? 'none',
+              topology: pipeline.config.topology,
+              channelCount: social.channels.length,
+            },
       }),
     [
+      backendMode,
       diagnosticSnapshot,
       pipeline.holochainFrameCalls,
       pipeline.config.topology,
@@ -134,6 +130,7 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
       mediaState.sourceMode,
       mediaState.supported,
       mediaState.activeCodec,
+      realAppState?.state,
     ]
   );
 
@@ -246,7 +243,7 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
               data-testid="backend-mode-real"
               className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                 backendMode === 'real_backend'
-                  ? 'bg-amber-600 text-white'
+                  ? 'bg-amber-800 text-white'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -313,61 +310,53 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
       </section>
 
       {/* Provenance Legend */}
-      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-400 px-1">
-        <span className="font-medium text-slate-300">Metric Provenance Legend:</span>
-        <span>
-          <strong className="font-mono text-emerald-400">Measured</strong> — real browser/backend reading
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-300 px-1">
+        <span className="font-medium text-white">Provenance:</span>
+        <span className="inline-flex items-center gap-1.5">
+          <ProvenanceBadge provenance="measured" />
+          <span className="text-slate-400">real reading</span>
         </span>
-        <span>
-          <strong className="font-mono text-blue-400">Estimated</strong> — derived from active session chunks/model
+        <span className="inline-flex items-center gap-1.5">
+          <ProvenanceBadge provenance="estimated" />
+          <span className="text-slate-400">derived</span>
         </span>
-        <span>
-          <strong className="font-mono text-amber-300">Simulated</strong> — workbench simulator value
+        <span className="inline-flex items-center gap-1.5">
+          <ProvenanceBadge provenance="simulated" />
+          <span className="text-slate-400">workbench sim</span>
         </span>
-        <span>
-          <strong className="font-mono text-slate-500">Unavailable</strong> — not exposed or backend disconnected
+        <span className="inline-flex items-center gap-1.5">
+          <ProvenanceBadge provenance="unavailable" />
+          <span className="text-slate-400">not exposed</span>
         </span>
       </div>
 
-      {/* 4 Telemetry Groups Covering All 15 Requested Diagnostics */}
+      {/* 4 Telemetry Groups Covering All Requested Diagnostics */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         {groups.map((group) => {
           const items = diagnosticSnapshot.metrics.filter((m) => m.group === group);
           return (
             <section
               key={group}
-              className="bg-[#121721] border border-white/10 rounded-xl p-5 space-y-3"
+              className="bg-[#13161F] border border-white/[0.08] rounded-2xl p-5 space-y-3"
             >
-              <h2 className="font-display text-sm font-semibold text-white flex items-center gap-2 pb-2 border-b border-white/10">
+              <h2 className="font-display text-sm font-semibold text-white flex items-center gap-2 pb-2 border-b border-white/[0.08]">
                 <Activity className="w-4 h-4 text-blue-400" aria-hidden="true" />
                 <span>{group}</span>
               </h2>
-              <dl className="divide-y divide-white/5">
+              <dl className="divide-y divide-white/[0.06]">
                 {items.map((metric) => (
                   <div
                     key={metric.id}
                     className="py-3 first:pt-1 last:pb-0 space-y-1"
                   >
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <dt className="text-xs font-medium text-slate-200">
-                        {metric.label}
-                      </dt>
-                      <div className="flex items-center gap-2.5 shrink-0">
-                        <dd className="font-mono text-xs font-semibold text-white tabular-nums">
-                          {metric.value}
-                        </dd>
-                        <span
-                          className={`font-mono text-[10px] uppercase tracking-wider ${
-                            PROVENANCE_STYLES[metric.provenance]
-                          }`}
-                        >
-                          [{metric.provenance}]
-                        </span>
+                    <dt className="text-xs font-medium text-slate-200">{metric.label}</dt>
+                    <dd className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="font-mono text-xs font-semibold text-white tabular-nums">{metric.value}</span>
+                        <ProvenanceBadge provenance={metric.provenance} />
                       </div>
-                    </div>
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
-                      {metric.detail}
-                    </p>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">{metric.detail}</p>
+                    </dd>
                   </div>
                 ))}
               </dl>
@@ -400,6 +389,8 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
         {showJsonPreview && (
           <pre
             data-testid="sanitized-json-preview"
+            tabIndex={0}
+            aria-label="Sanitized JSON preview"
             className="p-4 rounded-lg bg-[#0B0E14] border border-white/10 font-mono text-[11px] text-slate-300 overflow-x-auto max-h-80"
           >
             {serializedJson}
@@ -418,7 +409,7 @@ export const DiagnosticsDashboardView: React.FC<DiagnosticsDashboardViewProps> =
           </p>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Frontend integration contracts">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-white/10 text-slate-400 font-mono text-[11px]">
