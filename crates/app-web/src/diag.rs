@@ -28,6 +28,11 @@ pub struct OpView {
     pub phase_age_ms: u64,
     pub terminal: Option<&'static str>,
     pub failure_kind: Option<&'static str>,
+    pub finalisation_started_ms: Option<u64>,
+    pub finalisation_completed_ms: Option<u64>,
+    pub finalisation_duration_ms: Option<u64>,
+    pub finalisation_attempts: u32,
+    pub duplicate_finalisation: bool,
     pub events: Vec<EventView>,
 }
 
@@ -42,6 +47,11 @@ impl From<&OpSnapshot> for OpView {
             phase_age_ms: s.phase_age.as_millis() as u64,
             terminal: s.terminal,
             failure_kind: s.failure_kind,
+            finalisation_started_ms: s.finalisation_started.map(|d| d.as_millis() as u64),
+            finalisation_completed_ms: s.finalisation_completed.map(|d| d.as_millis() as u64),
+            finalisation_duration_ms: s.finalisation_duration.map(|d| d.as_millis() as u64),
+            finalisation_attempts: s.finalisation_attempts,
+            duplicate_finalisation: s.duplicate_finalisation,
             events: s
                 .events
                 .iter()
@@ -72,6 +82,8 @@ pub struct LivenessView {
     pub last_page_contact_age_ms: u64,
     pub last_owner_contact_age_ms: Option<u64>,
     pub video_sockets_open: usize,
+    pub video_socket_generation: u64,
+    pub stale_telemetry_rejected: u64,
 }
 
 /// Stage 15.5: what this process currently holds, so tests (and a person debugging) can see
@@ -98,18 +110,35 @@ pub struct ResourceView {
 #[derive(Debug, Serialize, PartialEq)]
 pub struct MediaView {
     pub process: Option<ProcessView>,
+    pub capture_subprocess: Option<SubprocessView>,
     pub publisher: Option<PublisherMediaView>,
     pub viewer: Option<ViewerMediaView>,
+    pub browser: Option<crate::telemetry::BrowserTelemetryView>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct ProcessView {
     /// Cumulative user+system CPU seconds of every thread.
     pub cpu_seconds: f64,
-    /// CPU since the previous `/api/diagnostics` request, as a percentage of ONE core (400 = four
-    /// cores busy); 0 on the first request.
+    /// CPU since the previous sampling window, as a percentage of ONE logical core
+    /// (`100.0` = 1 core fully busy; multi-threaded encoding can exceed 100%).
     pub cpu_percent_since_last: f64,
+    /// CPU normalized to total logical CPU capacity (`0.0..=100.0`); `null` on the first sample.
+    pub cpu_percent_total: Option<f64>,
+    pub cpu_percent_semantics: &'static str,
     pub cpu_cores: usize,
+    /// Resident memory (Linux VmRSS) or Working Set (Windows WorkingSetSize), MiB.
+    pub rss_mb: f64,
+    pub threads: u32,
+    pub uptime_seconds: f64,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct SubprocessView {
+    pub pid: u32,
+    pub cpu_seconds: f64,
+    pub cpu_percent_since_last: Option<f64>,
+    pub cpu_percent_total: Option<f64>,
     pub rss_mb: f64,
     pub threads: u32,
 }
@@ -144,6 +173,22 @@ pub struct PublisherMediaView {
     pub first_keyframe_ms: Option<f64>,
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ViewerDiscardView {
+    pub detached_socket: u64,
+    pub initial_buffer_overflow: u64,
+    pub waiting_for_keyframe: u64,
+    pub stale_generation: u64,
+    pub reattach_clear: u64,
+    pub detach_clear: u64,
+    pub queue_overflow: u64,
+    pub send_aborted: u64,
+    pub duplicate_objects: u64,
+    pub invalid_media: u64,
+    pub explicit_cancel: u64,
+    pub total: u64,
+}
+
 #[derive(Debug, Serialize, PartialEq)]
 pub struct ViewerMediaView {
     pub objects_received: u64,
@@ -154,23 +199,108 @@ pub struct ViewerMediaView {
     pub queue_dropped: u64,
     pub queue_depth: usize,
     pub queue_capacity: usize,
+    pub discards: ViewerDiscardView,
     pub bitrate_bps: f64,
     pub media_time_ms: u64,
 }
 
-/// The previous process reading, for `cpu_percent_since_last`.
-static LAST_PROCESS: std::sync::Mutex<Option<holochain_moq_codec_av1::ProcSample>> =
-    std::sync::Mutex::new(None);
+/// Minimum interval between CPU% baseline updates so rapid concurrent polls stay stable.
+const MIN_CPU_WINDOW_US: u64 = 250_000;
+
+struct CpuWindow {
+    last_sample: holochain_moq_codec_av1::ProcSample,
+    last_single_core_pct: Option<f64>,
+    last_total_pct: Option<f64>,
+}
+
+/// The previous process reading, for `cpu_percent_since_last` / `cpu_percent_total`.
+static LAST_PROCESS: std::sync::Mutex<Option<CpuWindow>> = std::sync::Mutex::new(None);
+/// Previous capture subprocess reading, keyed by PID.
+static LAST_SUBPROCESS: std::sync::Mutex<Option<(u32, CpuWindow)>> = std::sync::Mutex::new(None);
+
+fn advance_cpu_window(
+    slot: &mut Option<CpuWindow>,
+    now: holochain_moq_codec_av1::ProcSample,
+    cores: usize,
+) -> (Option<f64>, Option<f64>) {
+    match slot {
+        None => {
+            *slot = Some(CpuWindow {
+                last_sample: now,
+                last_single_core_pct: None,
+                last_total_pct: None,
+            });
+            (None, None)
+        }
+        Some(win) => {
+            let elapsed = now
+                .at_monotonic_us
+                .saturating_sub(win.last_sample.at_monotonic_us);
+            if elapsed >= MIN_CPU_WINDOW_US {
+                let single = holochain_moq_codec_av1::cpu_percent_checked(&win.last_sample, &now);
+                let total =
+                    holochain_moq_codec_av1::cpu_percent_total(&win.last_sample, &now, cores);
+                win.last_sample = now;
+                win.last_single_core_pct = single;
+                win.last_total_pct = total;
+            }
+            (win.last_single_core_pct, win.last_total_pct)
+        }
+    }
+}
 
 fn process_view() -> Option<ProcessView> {
     let now = holochain_moq_codec_av1::process_sample()?;
-    let prev = LAST_PROCESS.lock().unwrap().replace(now);
+    let cores = holochain_moq_codec_av1::cpu_count();
+    let mut guard = LAST_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let (single_pct, total_pct) = advance_cpu_window(&mut guard, now, cores);
     Some(ProcessView {
         cpu_seconds: now.cpu_us as f64 / 1e6,
-        cpu_percent_since_last: prev
-            .map(|p| holochain_moq_codec_av1::cpu_percent(&p, &now))
-            .unwrap_or(0.0),
-        cpu_cores: holochain_moq_codec_av1::cpu_count(),
+        cpu_percent_since_last: single_pct.unwrap_or(0.0),
+        cpu_percent_total: total_pct,
+        cpu_percent_semantics: "cpu_percent_since_last is % of 1 logical core (can exceed 100%); cpu_percent_total is normalized 0..100% across all cpu_cores (null on first sample)",
+        cpu_cores: cores,
+        rss_mb: now.rss_bytes as f64 / 1_048_576.0,
+        threads: now.threads,
+        uptime_seconds: holochain_moq_codec_av1::process_uptime_seconds(),
+    })
+}
+
+fn subprocess_view(pid: Option<u32>) -> Option<SubprocessView> {
+    let pid = pid?;
+    let now = holochain_moq_codec_av1::process_sample_pid(pid)?;
+    let cores = holochain_moq_codec_av1::cpu_count();
+    let mut guard = LAST_SUBPROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let (single_pct, total_pct) = match guard.as_mut() {
+        Some((prev_pid, win)) if *prev_pid == pid => {
+            let mut opt = Some(CpuWindow {
+                last_sample: win.last_sample,
+                last_single_core_pct: win.last_single_core_pct,
+                last_total_pct: win.last_total_pct,
+            });
+            let res = advance_cpu_window(&mut opt, now, cores);
+            if let Some(updated) = opt {
+                *win = updated;
+            }
+            res
+        }
+        _ => {
+            *guard = Some((
+                pid,
+                CpuWindow {
+                    last_sample: now,
+                    last_single_core_pct: None,
+                    last_total_pct: None,
+                },
+            ));
+            (None, None)
+        }
+    };
+    Some(SubprocessView {
+        pid,
+        cpu_seconds: now.cpu_us as f64 / 1e6,
+        cpu_percent_since_last: single_pct,
+        cpu_percent_total: total_pct,
         rss_mb: now.rss_bytes as f64 / 1_048_576.0,
         threads: now.threads,
     })
@@ -181,6 +311,7 @@ fn ms(d: std::time::Duration) -> f64 {
 }
 
 fn media_view<D: SessionDirectory + Send + Sync + 'static>(
+    handle: &AppHandle<D>,
     app: &holochain_moq_app::App<D>,
 ) -> MediaView {
     let publisher = app.share_media().map(|s| PublisherMediaView {
@@ -226,14 +357,34 @@ fn media_view<D: SessionDirectory + Send + Sync + 'static>(
             queue_dropped: v.queue_dropped,
             queue_depth: v.queue_depth,
             queue_capacity: v.queue_capacity,
+            discards: ViewerDiscardView {
+                detached_socket: v.discards.detached_socket,
+                initial_buffer_overflow: v.discards.initial_buffer_overflow,
+                waiting_for_keyframe: v.discards.waiting_for_keyframe,
+                stale_generation: v.discards.stale_generation,
+                reattach_clear: v.discards.reattach_clear,
+                detach_clear: v.discards.detach_clear,
+                queue_overflow: v.discards.queue_overflow,
+                send_aborted: v.discards.send_aborted,
+                duplicate_objects: v.discards.duplicate_objects,
+                invalid_media: v.discards.invalid_media,
+                explicit_cancel: v.discards.explicit_cancel,
+                total: v.discards.total(),
+            },
             bitrate_bps: v.bitrate_bps,
             media_time_ms: v.media_time_ms,
         }
     });
+    let browser = {
+        let watch_id = handle.registry().current_watch_id().map(str::to_owned);
+        watch_id.and_then(|id| handle.telemetry().snapshot_for(&id))
+    };
     MediaView {
         process: process_view(),
+        capture_subprocess: subprocess_view(app.share_capture_pid()),
         publisher,
         viewer,
+        browser,
     }
 }
 
@@ -301,7 +452,54 @@ pub fn media_timings<D: SessionDirectory + Send + Sync + 'static>(
 }
 
 #[derive(Debug, Serialize, PartialEq)]
+pub struct LeaseStatusView {
+    pub state: &'static str,
+    pub session_id: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub remaining_ms: i64,
+    pub last_renewed_at_ms: Option<i64>,
+    pub renewal_count: u64,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+}
+
+fn lease_status_view<D: SessionDirectory + Send + Sync + 'static>(
+    app: &holochain_moq_app::App<D>,
+) -> Option<LeaseStatusView> {
+    let status = app.share_lease_status()?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let state = match status.state {
+        holochain_moq_app::LeaseState::Active => "active",
+        holochain_moq_app::LeaseState::Renewing => "renewing",
+        holochain_moq_app::LeaseState::Retrying => "retrying",
+        holochain_moq_app::LeaseState::Failed => "failed",
+        holochain_moq_app::LeaseState::Cancelled => "cancelled",
+        holochain_moq_app::LeaseState::Expired => "expired",
+    };
+    Some(LeaseStatusView {
+        state,
+        session_id: status.session_id.to_string(),
+        created_at_ms: status.created_at_ms,
+        expires_at_ms: status.expires_at_ms,
+        remaining_ms: status.remaining_ms(now_ms),
+        last_renewed_at_ms: status.last_renewed_at_ms,
+        renewal_count: status.renewal_count,
+        consecutive_failures: status.consecutive_failures,
+        last_error: status.last_error,
+    })
+}
+
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Diagnostics {
+    pub build: crate::build_info::BuildInfoView,
+    /// Active session lease renewal status (Agent 2), if sharing.
+    pub lease: Option<LeaseStatusView>,
+    /// Effective streaming quality & encoder configuration of the active share (Agent 4), if any.
+    pub effective_config: Option<crate::stream_config::EffectiveStreamConfigView>,
     pub media: MediaView,
     pub resources: ResourceView,
     pub app_state: &'static str,
@@ -309,8 +507,6 @@ pub struct Diagnostics {
     pub current_share: Option<OpView>,
     pub current_watch: Option<OpView>,
     pub recent: Vec<OpView>,
-    /// Effective streaming quality & encoder configuration of the active share, if any.
-    pub effective_config: Option<crate::stream_config::EffectiveStreamConfigView>,
 }
 
 pub fn diag_view<D: SessionDirectory + Send + Sync + 'static>(
@@ -341,7 +537,14 @@ pub fn diagnostics<D: SessionDirectory + Send + Sync + 'static>(
     let lc = &handle.lifecycle;
     let queue = app.encoded_video_queue();
     Diagnostics {
-        media: media_view(app),
+        build: crate::build_info::build_info(),
+        lease: lease_status_view(app),
+        effective_config: if app.share_op().is_some() {
+            handle.effective_stream_config()
+        } else {
+            None
+        },
+        media: media_view(handle, app),
         resources: ResourceView {
             active_shares: usize::from(app.share_op().is_some()),
             active_watches: usize::from(app.watch_op().is_some()),
@@ -362,15 +565,12 @@ pub fn diagnostics<D: SessionDirectory + Send + Sync + 'static>(
                 .owner_idle_for()
                 .map(|age| age.as_millis() as u64),
             video_sockets_open: handle.liveness.video_sockets_open(),
+            video_socket_generation: handle.liveness.current_video_socket_generation(),
+            stale_telemetry_rejected: handle.telemetry().stale_rejected(),
         },
         current_share: lc.current(OpKind::Share).as_ref().map(OpView::from),
         current_watch: lc.current(OpKind::Watch).as_ref().map(OpView::from),
         recent: lc.recent(16).iter().map(OpView::from).collect(),
-        effective_config: if app.share_op().is_some() {
-            handle.effective_stream_config()
-        } else {
-            None
-        },
     }
 }
 

@@ -169,10 +169,192 @@ export interface WatchView {
 }
 
 export interface DiagView {
-  op_id: string;
-  kind: string;
+  op: string;
   phase: string;
   phase_age_ms: number;
+  video_socket: string;
+}
+
+export interface BuildInfoView {
+  git_sha: string;
+  git_short_sha: string;
+  version: string;
+  profile: string;
+  target: string;
+  os: string;
+  arch: string;
+  features: string[];
+  dirty: boolean | null;
+}
+
+export interface ProcessView {
+  cpu_seconds: number;
+  cpu_percent_since_last: number;
+  cpu_percent_total: number | null;
+  cpu_percent_semantics: string;
+  cpu_cores: number;
+  rss_mb: number;
+  threads: number;
+  uptime_seconds: number;
+}
+
+export interface SubprocessView {
+  pid: number;
+  cpu_seconds: number;
+  cpu_percent_since_last: number | null;
+  cpu_percent_total: number | null;
+  rss_mb: number;
+  threads: number;
+}
+
+export interface PublisherMediaView {
+  frames_captured: number;
+  frames_encoded: number;
+  objects_published: number;
+  capture_fps: number;
+  encode_fps: number;
+  output_fps: number;
+  encode_avg_ms: number;
+  encode_p50_ms: number;
+  encode_p95_ms: number;
+  encode_max_ms: number;
+  queue_wait_avg_ms: number;
+  raw_queue_depth: number;
+  raw_queue_capacity: number;
+  source_dropped: number;
+  encoder_queue_dropped: number;
+  skipped_frames: number;
+  encoded_bytes: number;
+  bitrate_bps: number;
+  rolling_bitrate_bps: number;
+  bytes_per_frame: number;
+  keyframes: number;
+  keyframe_interval_ms: number;
+  avg_keyframe_bytes: number;
+  avg_interframe_bytes: number;
+  first_object_ms: number | null;
+  first_keyframe_ms: number | null;
+}
+
+export interface ViewerDiscardView {
+  detached_socket: number;
+  initial_buffer_overflow: number;
+  waiting_for_keyframe: number;
+  stale_generation: number;
+  reattach_clear: number;
+  detach_clear: number;
+  queue_overflow: number;
+  send_aborted: number;
+  duplicate_objects: number;
+  invalid_media: number;
+  explicit_cancel: number;
+  total: number;
+}
+
+export interface ViewerMediaView {
+  objects_received: number;
+  bytes_received: number;
+  keyframes_received: number;
+  objects_forwarded: number;
+  bytes_forwarded: number;
+  queue_dropped: number;
+  queue_depth: number;
+  queue_capacity: number;
+  discards: ViewerDiscardView;
+  bitrate_bps: number;
+  media_time_ms: number;
+}
+
+export interface BrowserTelemetryReport {
+  seq: number;
+  ws_generation: number | null;
+  epoch: number;
+  chunks_received: number;
+  decoder_inputs: number;
+  frames_decoded: number;
+  frames_rendered: number;
+  dropped_before_render: number;
+  decoder_errors: number;
+  waiting_for_keyframe: boolean;
+  discarded_waiting_for_keyframe: number;
+  discarded_old_epoch: number;
+  render_backlog: number;
+  width: number;
+  height: number;
+  decode_fps: number | null;
+  render_fps: number | null;
+  first_decoded_ms: number | null;
+  first_rendered_ms: number | null;
+  refresh_recovery_ms: number | null;
+  avg_decode_ms: number | null;
+  avg_render_delay_ms: number | null;
+  js_heap_used_mb: number | null;
+  js_heap_limit_mb: number | null;
+  hardware_concurrency: number | null;
+}
+
+export interface BrowserTelemetryView extends BrowserTelemetryReport {
+  watch_id: string;
+  ws_generation: number;
+  age_ms: number;
+  rendering_measurement_note: string;
+}
+
+export interface EventView {
+  name: string;
+  at_ms: number;
+  detail: string | null;
+}
+
+export interface OpView {
+  id: string;
+  kind: string;
+  session_id: string | null;
+  elapsed_ms: number;
+  phase: string;
+  phase_age_ms: number;
+  terminal: string | null;
+  failure_kind: string | null;
+  finalisation_started_ms: number | null;
+  finalisation_completed_ms: number | null;
+  finalisation_duration_ms: number | null;
+  finalisation_attempts: number;
+  duplicate_finalisation: boolean;
+  events: EventView[];
+}
+
+export interface DiagnosticsResponse {
+  build: BuildInfoView;
+  lease: Record<string, unknown> | null;
+  effective_config: Record<string, unknown> | null;
+  media: {
+    process: ProcessView | null;
+    capture_subprocess: SubprocessView | null;
+    publisher: PublisherMediaView | null;
+    viewer: ViewerMediaView | null;
+    browser: BrowserTelemetryView | null;
+  };
+  resources: {
+    active_shares: number;
+    active_watches: number;
+    video_sockets_open: number;
+    encoded_queue_depth: number;
+    encoded_queue_capacity: number;
+    encoded_queue_dropped: number;
+    operations_in_flight: number;
+    runtime_tasks: number;
+  };
+  app_state: OuterAppState;
+  liveness: {
+    last_page_contact_age_ms: number;
+    last_owner_contact_age_ms: number | null;
+    video_sockets_open: number;
+    video_socket_generation: number;
+    stale_telemetry_rejected: number;
+  };
+  current_share: OpView | null;
+  current_watch: OpView | null;
+  recent: OpView[];
 }
 
 export interface AppStateView {

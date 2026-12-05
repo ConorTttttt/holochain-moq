@@ -230,8 +230,11 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
         canvas.getContext('2d')?.drawImage(frame, 0, 0, canvas.width, canvas.height);
       },
       setStatus: setVideoStatus,
+      onTelemetry(report) {
+        void client.postWatchTelemetry(credential.id, credential.token, report).catch(() => {});
+      },
     });
-  }, [videoUrl, activeWatchId]);
+  }, [client, videoUrl, activeWatchId]);
 
   const handleStartShare = async (e: React.FormEvent) => {
     e.preventDefault();

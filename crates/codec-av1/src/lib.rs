@@ -33,7 +33,10 @@ pub use decoder::{
     validate_access_unit, DecodedFrame, Decoder, RecoveringDecoder, RecoveryEvent, RecoveryStage,
     MAX_FRAME_PIXELS, MAX_RECOVERY_EVENTS,
 };
-pub use procstat::{cpu_count, cpu_percent, sample as process_sample, ProcSample};
+pub use procstat::{
+    cpu_count, cpu_percent, cpu_percent_checked, cpu_percent_total, sample as process_sample,
+    sample_pid as process_sample_pid, uptime_seconds as process_uptime_seconds, ProcSample,
+};
 pub use source::{
     synthetic_luma, unix_us, Av1Config, Av1Source, EncoderKind, EncoderStats, ObjectTiming,
     QueuePolicy, StatsSnapshot, VideoControl, DEFAULT_MAX_THREADS, DEFAULT_RAV1E_SPEED_PRESET,

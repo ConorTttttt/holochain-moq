@@ -120,6 +120,23 @@ impl AppStateView {
         self
     }
 
+    /// Populate `WatchView` dimensions and decoded picture progress from authenticated browser
+    /// telemetry when the watch is decode-free (`App::watch_progress()` is `None`).
+    pub fn with_browser_telemetry(
+        mut self,
+        telemetry: Option<&crate::telemetry::BrowserTelemetryView>,
+    ) -> Self {
+        if let (Some(w), Some(t)) = (self.watch.as_mut(), telemetry) {
+            if w.pictures == 0 && w.width == 0 && w.height == 0 {
+                w.pictures = t.frames_decoded;
+                w.epoch = t.epoch;
+                w.width = t.width as usize;
+                w.height = t.height as usize;
+            }
+        }
+        self
+    }
+
     pub fn with_watch_token(mut self, token: crate::ownership::WatchToken) -> Self {
         self.watch_token = Some(token);
         self
@@ -205,7 +222,7 @@ impl ShareView {
             session_id: app.share_session().map(|s| s.session_id.to_string()),
             title: app.share_session().and_then(|s| s.title.clone()),
             created_at: app.share_session().map(|s| s.created_at),
-            expires_at: app.share_session().map(|s| s.expires_at),
+            expires_at: app.share_session_current().map(|s| s.expires_at),
             access: app.share_session().map(|s| {
                 if s.allowed.is_some() {
                     "allowed"

@@ -160,6 +160,9 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     };
 
     let result = if let Some(mut cancelled) = cancelled {
+        handle
+            .lifecycle
+            .event(&op, "share.permission_requested", None);
         // Keep the app reservation while waiting for permission. Stop and shutdown
         // can cancel the picker before obtaining the app lock.
         let stopped = || ApiError::bad_request("screen capture setup stopped");
@@ -176,6 +179,11 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
             .take()
             .is_some()
         {
+            if result.is_ok() {
+                handle
+                    .lifecycle
+                    .event(&op, "share.permission_accepted", None);
+            }
             result
         } else {
             Err(stopped())
@@ -185,7 +193,12 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     };
 
     let (source, video) = match result {
-        Ok(v) => v,
+        Ok(v) => {
+            handle
+                .lifecycle
+                .event(&op, "share.capture_established", None);
+            v
+        }
         Err(e) => {
             handle.publisher_control.lock().unwrap().release(&op);
             ensure_ready(&mut app).await;

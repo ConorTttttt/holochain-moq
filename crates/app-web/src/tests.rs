@@ -6079,3 +6079,198 @@ mod streaming_quality_config {
         assert!(diag_after["effective_config"].is_null());
     }
 }
+
+mod diagnostics_sprint2 {
+    use super::private_sessions::{keypair, publisher, viewer};
+    use super::*;
+    use holochain_moq_app::AccessConfig;
+
+    async fn post_telemetry(
+        router: &axum::Router,
+        watch_id: &str,
+        token: Option<&str>,
+        body: serde_json::Value,
+    ) -> axum::http::Response<axum::body::Body> {
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/watch/{watch_id}/telemetry"))
+            .header("content-type", "application/json")
+            .header("host", "127.0.0.1:4480")
+            .header("origin", "http://127.0.0.1:4480");
+        if let Some(tok) = token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        router
+            .clone()
+            .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_telemetry_is_owner_scoped_populates_watch_view_and_never_leaks_tokens() {
+        let (_ak, alice) = keypair(10);
+        let (bk, bob) = keypair(11);
+        let dir = InMemoryPeerDirectory::new(alice.clone());
+        let (mut publ, sid) = publisher(&dir, &alice, "diag-telem", AccessConfig::Public).await;
+        let v = viewer(&dir, bk, &bob).await;
+
+        let res = post(&v.router, "/api/watch", json!({ "session_id": sid.to_string() })).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let started = json_body(res).await;
+        let watch_id = started["watch"]["watch_id"].as_str().unwrap().to_string();
+        let token = started["watch_token"].as_str().unwrap().to_string();
+
+        let payload = json!({
+            "seq": 1,
+            "ws_generation": 1,
+            "epoch": 2,
+            "chunks_received": 42,
+            "decoder_inputs": 40,
+            "frames_decoded": 39,
+            "frames_rendered": 38,
+            "dropped_before_render": 1,
+            "decoder_errors": 0,
+            "waiting_for_keyframe": false,
+            "discarded_waiting_for_keyframe": 2,
+            "discarded_old_epoch": 0,
+            "render_backlog": 0,
+            "width": 1280,
+            "height": 720,
+            "decode_fps": 15.0,
+            "render_fps": 14.9,
+            "first_decoded_ms": 110.0,
+            "first_rendered_ms": 125.0
+        });
+
+        // Missing token -> 401; wrong token -> 403; unknown watch -> 404.
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, None, payload.clone()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, Some(&"0".repeat(64)), payload.clone())
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_telemetry(&v.router, "no-such-watch", Some(&token), payload.clone())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Valid owner telemetry -> 204 and populates /api/state WatchView + /api/diagnostics.
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, Some(&token), payload.clone())
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+
+        // Stale sequence (seq=1 repeated) -> 409 Conflict.
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, Some(&token), payload.clone())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        let st = json_body(get(&v.router, "/api/state").await).await;
+        assert_eq!(st["watch"]["pictures"], 39);
+        assert_eq!(st["watch"]["epoch"], 2);
+        assert_eq!(st["watch"]["width"], 1280);
+        assert_eq!(st["watch"]["height"], 720);
+
+        let diag = json_body(get(&v.router, "/api/diagnostics").await).await;
+        assert_eq!(diag["media"]["browser"]["frames_decoded"], 39);
+        assert_eq!(diag["media"]["browser"]["frames_rendered"], 38);
+        assert_eq!(diag["media"]["browser"]["width"], 1280);
+        assert_eq!(diag["media"]["browser"]["height"], 720);
+        assert!(diag["media"]["viewer"]["discards"].is_object());
+        assert_eq!(diag["liveness"]["stale_telemetry_rejected"], 1);
+        assert!(!diag["build"]["git_sha"].as_str().unwrap().is_empty());
+        assert!(!diag["build"]["version"].as_str().unwrap().is_empty());
+        assert!(
+            !diag.to_string().contains(&token),
+            "watch_token must never appear in /api/diagnostics"
+        );
+
+        // Stopping the watch clears telemetry and rejects subsequent posts (404).
+        let stop_res = v
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/watch/{watch_id}/stop"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("host", "127.0.0.1:4480")
+                    .header("origin", "http://127.0.0.1:4480")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_res.status(), StatusCode::OK);
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, Some(&token), json!({ "seq": 2 }))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        publ.request_stop();
+        publ.finish_share().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_stop_records_single_finalisation_timing_and_build_info() {
+        let dir = InMemoryPeerDirectory::new("alice-diag".to_string());
+        let mut app = App::starting(RealtimeNode::new(dir));
+        app.connect().await.unwrap();
+        let handle = AppHandle::new(app);
+        let r = router(handle);
+
+        let started = post(&r, "/api/share", json!({ "source": "synthetic" })).await;
+        assert_eq!(started.status(), StatusCode::OK);
+        let stopped = post(&r, "/api/share/stop", json!({})).await;
+        assert_eq!(stopped.status(), StatusCode::OK);
+
+        let diag = json_body(get(&r, "/api/diagnostics").await).await;
+        assert!(!diag["build"]["git_short_sha"].as_str().unwrap().is_empty());
+        assert!(diag["media"]["process"]["uptime_seconds"].as_f64().unwrap() >= 0.0);
+        let recent = diag["recent"].as_array().unwrap();
+        let share_op = recent
+            .iter()
+            .find(|op| op["kind"] == "share")
+            .expect("share operation recorded in recent");
+        assert_eq!(share_op["finalisation_attempts"], 1, "{share_op}");
+        assert_eq!(share_op["duplicate_finalisation"], false, "{share_op}");
+        assert!(
+            share_op["finalisation_duration_ms"].as_u64().is_some(),
+            "{share_op}"
+        );
+        let names: Vec<&str> = share_op["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        for expected in [
+            "share.capture_established",
+            "share.finalisation_started",
+            "share.directory_removed",
+            "share.transport_cleaned",
+            "share.capture_cleaned",
+            "share.finalisation_completed",
+            "share.ready",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing lifecycle event {expected} in {names:?}"
+            );
+        }
+    }
+}

@@ -228,7 +228,11 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                     .await;
                     break 'serve "watch_not_current";
                 }
-                for event in initial_epoch.take().into_iter().chain(queue.drain_browser(generation)) {
+                let mut events = initial_epoch
+                    .take()
+                    .into_iter()
+                    .chain(queue.drain_browser(generation));
+                while let Some(event) = events.next() {
                     let mut forwarded: Option<(u64, usize)> = None;
                     let (frame, is_media) = match event {
                         SinkEvent::EpochStarted(epoch) => {
@@ -239,6 +243,10 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                         }
                         SinkEvent::Item(object) => {
                             if waiting_keyframe && !object.random_access {
+                                queue.note_discard(
+                                    holochain_moq_app::ViewerDiscardReason::WaitingForKeyframe,
+                                    1,
+                                );
                                 continue;
                             }
                             waiting_keyframe = false;
@@ -249,6 +257,14 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                     if let Err(why) =
                         send_media(&mut cancelled, socket.send(Message::Binary(frame))).await
                     {
+                        let remaining_media = u64::from(is_media)
+                            + events
+                                .filter(|e| matches!(e, SinkEvent::Item(_)))
+                                .count() as u64;
+                        queue.note_discard(
+                            holochain_moq_app::ViewerDiscardReason::SendAborted,
+                            remaining_media,
+                        );
                         // The browser disconnected (tab closed, navigated away, network
                         // drop). The underlying watch is untouched - it keeps running
                         // until the existing `POST /api/watch/stop` lifecycle stops it (or

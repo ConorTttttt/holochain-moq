@@ -62,7 +62,26 @@ let videoActive = false;
 // Stage 17A: the browser-side media measurements (frames received/decoded/displayed and their
 // timings), for a person (the collapsed "Media stats" panel) and for automation. Read-only.
 window.HolochainMoqMedia = () => videoWatch.mediaStats();
+let telemetrySeq = 0;
+async function reportBrowserTelemetry() {
+  if (!videoActive || !watchCred) return;
+  const cred = watchCred;
+  const payload = videoWatch.telemetryPayload(++telemetrySeq, null);
+  try {
+    await fetch(`/api/watch/${encodeURIComponent(cred.id)}/telemetry`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cred.token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (_) {
+    // Telemetry is best-effort and never interrupts playback.
+  }
+}
 setInterval(() => {
+  if (videoActive && watchCred) void reportBrowserTelemetry();
   const box = el("media-details");
   if (!videoActive || !box.open) return;
   const m = videoWatch.mediaStats();

@@ -1,3 +1,6 @@
+import { WatchTelemetryCollector } from '../engine/watchTelemetry';
+import type { BrowserTelemetryReport } from './types';
+
 const AV1_CODEC = 'av01.0.08M.08';
 const RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000];
 // Includes app-web's ended, unavailable and superseded close codes.
@@ -9,10 +12,12 @@ interface WatchVideoOptions {
   ownsWatch: () => boolean;
   drawFrame: (frame: VideoFrame) => void;
   setStatus: (status: string) => void;
+  onTelemetry?: (report: BrowserTelemetryReport) => void;
+  isRefreshRecovery?: boolean;
 }
 
 export function playWatchVideo({
-  url, token, ownsWatch, drawFrame, setStatus,
+  url, token, ownsWatch, drawFrame, setStatus, onTelemetry, isRefreshRecovery,
 }: WatchVideoOptions): () => void {
   if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
     setStatus('WebCodecs VideoDecoder unavailable in this browser');
@@ -23,9 +28,21 @@ export function playWatchVideo({
   let socket: WebSocket | undefined;
   let decoder: VideoDecoder | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let telemetryTimer: ReturnType<typeof setInterval> | undefined;
   let retryCount = 0;
   let epoch = 0;
   let waitingForKey = true;
+  let emittedFirstFrame = false;
+  const telemetry = new WatchTelemetryCollector({ isRefreshRecovery });
+
+  function emitTelemetry() {
+    if (!active || !ownsWatch() || !onTelemetry) return;
+    onTelemetry(telemetry.buildReport(null));
+  }
+
+  if (onTelemetry) {
+    telemetryTimer = setInterval(emitTelemetry, 1000);
+  }
 
   function resetDecoder() {
     const previous = decoder;
@@ -37,6 +54,10 @@ export function playWatchVideo({
   function stop() {
     active = false;
     clearTimeout(retryTimer);
+    if (telemetryTimer !== undefined) {
+      clearInterval(telemetryTimer);
+      telemetryTimer = undefined;
+    }
     const previous = socket;
     socket = undefined;
     previous?.close();
@@ -54,27 +75,48 @@ export function playWatchVideo({
 
     if (opcode === 2 && data.byteLength >= 5) {
       epoch = view.getUint32(1, false);
+      telemetry.onEpochStarted(epoch);
       resetDecoder();
       return;
     }
-    if (opcode !== 1 || data.byteLength <= 14 || view.getUint32(2, false) !== epoch) return;
+    if (opcode !== 1 || data.byteLength <= 14) return;
+    const frameEpoch = view.getUint32(2, false);
+    const timestampMs = Number(view.getBigUint64(6, false));
+    telemetry.onChunkReceived(timestampMs);
+    if (frameEpoch !== epoch) {
+      telemetry.onDiscardedOldEpoch();
+      return;
+    }
 
     const isKey = (view.getUint8(1) & 1) !== 0;
-    if (waitingForKey && !isKey) return;
+    if (waitingForKey && !isKey) {
+      telemetry.onDiscardedWaitingForKeyframe();
+      return;
+    }
     if (!decoder) {
       const next = new VideoDecoder({
         output(frame) {
           try {
             if (!isCurrent(connection) || connection.readyState !== WebSocket.OPEN || decoder !== next) return;
+            const w = frame.displayWidth || frame.codedWidth || 0;
+            const h = frame.displayHeight || frame.codedHeight || 0;
+            const tsUs = typeof frame.timestamp === 'number' ? frame.timestamp : 0;
+            telemetry.onFrameDecoded(tsUs, w, h);
             drawFrame(frame);
+            telemetry.onFrameRendered(tsUs, w, h);
             retryCount = 0;
             setStatus('Decoding live AV1');
+            if (!emittedFirstFrame) {
+              emittedFirstFrame = true;
+              emitTelemetry();
+            }
           } finally {
             frame.close();
           }
         },
         error() {
           if (!isCurrent(connection) || decoder !== next) return;
+          telemetry.onDecoderError();
           resetDecoder();
           setStatus('Decoder recovering (waiting for keyframe)');
         },
@@ -96,11 +138,13 @@ export function playWatchVideo({
     try {
       decoder.decode(new EncodedVideoChunk({
         type: isKey ? 'key' : 'delta',
-        timestamp: Number(view.getBigUint64(6, false)) * 1000,
+        timestamp: timestampMs * 1000,
         data: new Uint8Array(data, 14),
       }));
+      telemetry.onDecoderInput(isKey);
       waitingForKey = false;
     } catch {
+      telemetry.onDecoderError();
       resetDecoder();
       setStatus('Decoder recovering (waiting for keyframe)');
     }
