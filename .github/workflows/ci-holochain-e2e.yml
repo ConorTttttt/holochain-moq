@@ -1,0 +1,115 @@
+name: CI — Holochain 0.7.0 DNA & E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/holochain-e2e/**"
+      - "crates/hdk-bridge/**"
+      - "crates/node/**"
+      - "crates/realtime/**"
+      - "crates/app/**"
+      - "crates/app-web/**"
+      - "scripts/ci/**"
+      - ".github/workflows/ci-holochain-e2e.yml"
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-holochain-e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.99.0"
+  HOLOCHAIN_RELEASE: "https://github.com/holochain/holochain/releases/download/holochain-0.7.0"
+  HC_LINUX_SHA256: "f1eca56b97bc2261324e00e0e86a274f7dc8363f73264e697fd0c0216b2aac23"
+  HOLOCHAIN_LINUX_SHA256: "ffa40a0c6fab5ce062c4af76328dfe2de143256ddf791a504d72bca698a9ba20"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  holochain-e2e:
+    name: Holochain 0.7.0 DNA Verification & Two-Conductor E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev cmake nasm pkg-config perl libssl-dev curl ca-certificates
+
+      - name: Install pinned Rust toolchain and wasm32 target
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --target wasm32-unknown-unknown
+          rustup default "${RUST_TOOLCHAIN}"
+          rustc --version
+          cargo --version
+
+      - name: Install SHA-256-verified Holochain 0.7.0 binaries (hc & holochain)
+        run: |
+          mkdir -p "${HOME}/.local/bin"
+          curl -fsSL "${HOLOCHAIN_RELEASE}/hc-x86_64-unknown-linux-gnu" -o "${HOME}/.local/bin/hc"
+          curl -fsSL "${HOLOCHAIN_RELEASE}/holochain-x86_64-unknown-linux-gnu" -o "${HOME}/.local/bin/holochain"
+          (
+            cd "${HOME}/.local/bin"
+            printf '%s  hc\n%s  holochain\n' "${HC_LINUX_SHA256}" "${HOLOCHAIN_LINUX_SHA256}" | sha256sum -c -
+          )
+          chmod +x "${HOME}/.local/bin/hc" "${HOME}/.local/bin/holochain"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/hc" --version
+          "${HOME}/.local/bin/holochain" --version
+
+      - name: Verify DNA/hApp SHA-256 checksums and exact DnaHash values
+        env:
+          REQUIRE_HC: "1"
+        run: ./scripts/ci/verify-dna-artifacts.sh
+
+      - name: Cache Cargo registry and E2E target
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target-e2e
+          key: linux-hc070-e2e-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-hc070-e2e-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Run non-social_dna Holochain E2E binaries serially
+        run: |
+          unset CARGO_TARGET_DIR
+          mkdir -p "${RUNNER_TEMP}/moq-e2e-tmp"
+          export TMPDIR="${RUNNER_TEMP}/moq-e2e-tmp"
+          for bin in \
+            audio_stream \
+            boundaries \
+            dna_sweettest \
+            encoded_media \
+            generated_stream \
+            grouped_media \
+            holochain_to_moq \
+            keyframe_recovery \
+            live_fanout \
+            screenshare; do
+            echo "==> Running holochain-moq-e2e binary: ${bin}"
+            cargo test --locked --target-dir target-e2e -p holochain-moq-e2e --test "${bin}" -- --test-threads=1
+          done
+
+      - name: Run social_dna Holochain E2E binary serially (transparent reporting)
+        run: |
+          unset CARGO_TARGET_DIR
+          mkdir -p "${RUNNER_TEMP}/moq-e2e-social-tmp"
+          export TMPDIR="${RUNNER_TEMP}/moq-e2e-social-tmp"
+          cargo test --locked --target-dir target-e2e -p holochain-moq-e2e --test social_dna -- --test-threads=1
