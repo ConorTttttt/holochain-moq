@@ -70,6 +70,18 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
+    /// Bounded live-watch recovery policy tuned for real network interruptions:
+    /// 12 attempts, 250 ms initial delay doubling up to 2 s (~17.75 s backoff
+    /// budget). Recovers automatically from 5 s and 10 s interruptions while
+    /// exhausting cleanly before 30 s so dead sessions never poll indefinitely.
+    pub const fn live_recovery() -> Self {
+        Self {
+            max_attempts: 12,
+            initial_delay: Duration::from_millis(250),
+            max_delay: Duration::from_secs(2),
+        }
+    }
+
     /// The wait before `attempt` (1-based): none before the first, then
     /// `initial_delay`, doubling, capped at `max_delay`.
     pub fn delay_before(&self, attempt: u32) -> Duration {
@@ -381,15 +393,27 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
 
     /// Attempt to build a brand-new session, per the retry policy.
     async fn establish(&self) -> Result<(Session, u32), ReconnectError> {
+        // Bound total wall-clock reconnect duration so long QUIC handshake timeouts
+        // (~10s each on blackholed paths) cannot stretch a 12-attempt policy past
+        // the 30s exhaustion boundary. Still allows 5s and 10s interruptions to
+        // recover automatically (both fast-fail and blackhole paths).
+        const MAX_ESTABLISH_ELAPSED: Duration = Duration::from_secs(22);
+
         let attempts = self.policy.max_attempts.max(1);
+        let establish_started = std::time::Instant::now();
         let mut last = None;
+        let mut tried = 0u32;
         for attempt in 1..=attempts {
+            if attempt > 1 && establish_started.elapsed() >= MAX_ESTABLISH_ELAPSED {
+                break;
+            }
             self.state
                 .send_replace(ConnectionState::Reconnecting { attempt });
             let delay = self.policy.delay_before(attempt);
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+            tried = attempt;
             // Stage 15.4: log-only. The steps of one attempt (admission check, endpoint
             // discovery, dial) are each unbounded awaits; bracketing the attempt lets a log
             // (correlated by the caller's tracing span) say whether one started and how long
@@ -420,7 +444,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             }
         }
         Err(ReconnectError::Exhausted {
-            attempts,
+            attempts: tried.max(1),
             source: last.expect("at least one attempt"),
         })
     }

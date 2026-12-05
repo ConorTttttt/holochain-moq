@@ -169,7 +169,30 @@ pub enum NodeError {
     },
 }
 
+impl DirectoryError {
+    /// True when this failure is potentially transient (conductor/DHT
+    /// connectivity or zome call failure) rather than a permanent validation
+    /// or identity invariant violation.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            DirectoryError::BackendConnectionFailed(_) | DirectoryError::ZomeCallFailed { .. }
+        )
+    }
+}
+
 impl NodeError {
+    /// True when a discovery failure is potentially transient (DHT propagation
+    /// delay, endpoint rotation, or temporary directory unavailability) and
+    /// safe to retry within a bounded policy.
+    pub fn is_retryable_discovery(&self) -> bool {
+        match self {
+            NodeError::PeerNotFound(_) | NodeError::EndpointNotFound { .. } => true,
+            NodeError::Directory(err) => err.is_retryable(),
+            _ => false,
+        }
+    }
+
     /// True if this is a [`Self::ConnectionFailed`] caused by the peer
     /// presenting a TLS certificate that does not match the discovered
     /// `TransportIdentity` (i.e. `PinnedFingerprintVerifier` rejected it),

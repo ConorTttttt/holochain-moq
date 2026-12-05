@@ -64,12 +64,14 @@ pub struct AppStateView {
 /// | `publisher_unavailable` | `Discovery` (no usable endpoint or peer for the publisher) |
 /// | `connection_failed` | `Session` (the connection could not be (re-)established) |
 pub fn error_kind(err: &anyhow::Error) -> Option<&'static str> {
+    use holochain_moq_node::NodeError;
     use holochain_moq_screenshare::WatchError as W;
     Some(match err.downcast_ref::<W>()? {
         W::Unauthorized => "unauthorized",
         W::SessionExpired { .. } => "expired",
         W::SessionNotLive { .. } => "ended",
         W::SessionNotFound(_) => "not_found",
+        W::Discovery(NodeError::Directory(d)) if d.is_retryable() => "directory_unavailable",
         W::Discovery(_) => "publisher_unavailable",
         W::Session(_) => "connection_failed",
     })
@@ -342,6 +344,12 @@ mod tests {
         assert_eq!(
             kind(WatchError::Discovery(NodeError::PeerNotFound("x".into()))),
             Some("publisher_unavailable")
+        );
+        assert_eq!(
+            kind(WatchError::Discovery(NodeError::Directory(
+                holochain_moq_node::DirectoryError::BackendConnectionFailed("down".into())
+            ))),
+            Some("directory_unavailable")
         );
         // A plain error with no typed cause is never guessed at from its text.
         assert_eq!(error_kind(&anyhow::anyhow!("not authorized")), None);
