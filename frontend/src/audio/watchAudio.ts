@@ -83,6 +83,12 @@ export interface AudioWorkletNodeLike {
   disconnect(): void;
 }
 
+interface GainNodeLike {
+  readonly gain: { value: number };
+  connect(destination: unknown): void;
+  disconnect(): void;
+}
+
 export interface AudioContextLike extends AudioContextClockLike {
   readonly destination: unknown;
   readonly audioWorklet: {
@@ -90,6 +96,7 @@ export interface AudioContextLike extends AudioContextClockLike {
   };
   resume(): Promise<void>;
   close(): Promise<void>;
+  createGain(): GainNodeLike;
 }
 
 export interface WatchAudioControllerOptions {
@@ -160,6 +167,7 @@ export class WatchAudioController {
 
   private disposed = false;
   private unmuted = false;
+  private unmuteAttempt = 0;
   private state: BrowserAudioState = 'muted';
 
   // Connection & fencing state
@@ -176,7 +184,9 @@ export class WatchAudioController {
 
   private audioContext: AudioContextLike | null = null;
   private workletNode: AudioWorkletNodeLike | null = null;
-  private workletModuleLoaded = false;
+  private outputGain: GainNodeLike | null = null;
+  private volume = 1;
+  private workletModuleLoad: Promise<void> | null = null;
   private workletBlobUrl: string | null = null;
   private workletCredits = DEFAULT_WORKLET_CREDITS;
   private resampler: PlanarPcmResampler | null = null;
@@ -217,6 +227,16 @@ export class WatchAudioController {
     return !this.unmuted;
   }
 
+  setVolume(volume: number): number {
+    if (Number.isFinite(volume)) {
+      this.volume = Math.max(0, Math.min(1, volume));
+      if (this.outputGain && this.unmuted && this.activeConfig) {
+        this.outputGain.gain.value = this.volume;
+      }
+    }
+    return this.volume;
+  }
+
   /**
    * Evaluates whether a decoded video frame should be presented, held, or dropped
    * according to the honest 3-mode A/V synchroniser (§18).
@@ -248,6 +268,7 @@ export class WatchAudioController {
   async unmute(): Promise<void> {
     if (this.disposed || !this.opts.ownsWatch()) return;
 
+    const attempt = ++this.unmuteAttempt;
     this.unmuted = true;
     this.retryCount = 0;
 
@@ -259,9 +280,12 @@ export class WatchAudioController {
       return;
     }
 
-    let resumePromise: Promise<void>;
+    const isCurrentAttempt = () =>
+      attempt === this.unmuteAttempt && this.audioContext === ctx &&
+      !this.disposed && this.unmuted && this.opts.ownsWatch();
+    let resumePromise: Promise<boolean>;
     try {
-      resumePromise = ctx.resume();
+      resumePromise = ctx.resume().then(() => true, () => false);
     } catch {
       this.setState('autoplay_suspended');
       this.unmuted = false;
@@ -270,7 +294,7 @@ export class WatchAudioController {
 
     // 2. Feature detection probe
     const caps = await checkBrowserAudioCapabilities({}, this.opts.env);
-    if (this.disposed || !this.unmuted) return;
+    if (!isCurrentAttempt()) return;
 
     if (!caps.supported) {
       this.unmuted = false;
@@ -284,18 +308,9 @@ export class WatchAudioController {
       return;
     }
 
-    try {
-      await resumePromise;
-    } catch {
-      if (!this.disposed) {
-        this.unmuted = false;
-        this.setState('autoplay_suspended');
-      }
-      return;
-    }
-
-    if (this.disposed || !this.unmuted) return;
-    if (ctx.state !== 'running') {
+    const resumed = await resumePromise;
+    if (!isCurrentAttempt()) return;
+    if (!resumed || ctx.state !== 'running') {
       this.unmuted = false;
       this.setState('autoplay_suspended');
       return;
@@ -306,7 +321,9 @@ export class WatchAudioController {
 
   /** Mutes audio immediately: closes WS, resets decoder, flushes worklet (keeps watch alive). */
   mute(): void {
+    this.unmuteAttempt++;
     this.unmuted = false;
+    if (this.outputGain) this.outputGain.gain.value = 0;
     this.clearRetryTimer();
     this.closeSocket(1000, 'muted');
     this.resetDecoderAndBuffers();
@@ -396,20 +413,29 @@ export class WatchAudioController {
     const ctx = this.ensureAudioContext();
     if (!ctx) return null;
 
-    if (!this.workletModuleLoaded) {
+    if (!this.workletModuleLoad) {
       try {
         const url = this.opts.createWorkletUrl
           ? this.opts.createWorkletUrl()
           : createWorkletModuleUrl();
         this.workletBlobUrl = url;
-        await ctx.audioWorklet.addModule(url);
-        this.workletModuleLoaded = true;
+        this.workletModuleLoad = ctx.audioWorklet.addModule(url);
       } catch {
+        this.releaseWorkletModule();
         return null;
       }
     }
+    const moduleLoad = this.workletModuleLoad;
+    try {
+      await moduleLoad;
+    } catch {
+      if (this.workletModuleLoad === moduleLoad) this.releaseWorkletModule();
+      return null;
+    }
 
-    // Recreate node if channel count changed or not yet created
+    if (this.audioContext !== ctx || !this.unmuted || this.activeConfig !== config) return null;
+
+    // Recreate the output graph for the selected channel count.
     if (this.workletNode) {
       this.disconnectWorkletNode();
     }
@@ -434,12 +460,16 @@ export class WatchAudioController {
             nodeOptions
           ) as unknown as AudioWorkletNodeLike);
 
-      node.port.onmessage = (ev) => this.handleWorkletMessage(ev.data);
-      node.connect(ctx.destination);
       this.workletNode = node;
+      this.outputGain = ctx.createGain();
+      this.outputGain.gain.value = this.volume;
+      this.outputGain.connect(ctx.destination);
+      node.port.onmessage = (ev) => this.handleWorkletMessage(ev.data);
+      node.connect(this.outputGain);
       this.workletCredits = DEFAULT_WORKLET_CREDITS;
       return node;
     } catch {
+      this.disconnectWorkletNode();
       return null;
     }
   }
@@ -501,10 +531,27 @@ export class WatchAudioController {
       }
       this.workletNode = null;
     }
+    if (this.outputGain) {
+      try {
+        this.outputGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.outputGain = null;
+    }
   }
 
   private teardownWorkletAndContext(): void {
     this.disconnectWorkletNode();
+    this.releaseWorkletModule();
+    if (this.audioContext) {
+      const ctx = this.audioContext;
+      this.audioContext = null;
+      void ctx.close().catch(() => {});
+    }
+  }
+
+  private releaseWorkletModule(): void {
     if (this.workletBlobUrl) {
       try {
         if (this.opts.revokeWorkletUrl) this.opts.revokeWorkletUrl(this.workletBlobUrl);
@@ -516,12 +563,7 @@ export class WatchAudioController {
       }
       this.workletBlobUrl = null;
     }
-    this.workletModuleLoaded = false;
-    if (this.audioContext) {
-      const ctx = this.audioContext;
-      this.audioContext = null;
-      void ctx.close().catch(() => {});
-    }
+    this.workletModuleLoad = null;
   }
 
   private connectSocket(): void {
@@ -685,7 +727,7 @@ export class WatchAudioController {
       { sampleRate: config.sampleRate, numberOfChannels: config.channels },
       this.opts.env
     );
-    if (this.disposed || gen !== this.socketGeneration || !this.unmuted) return;
+    if (this.disposed || gen !== this.socketGeneration || !this.unmuted || this.activeConfig !== config) return;
     if (!caps.supported) {
       this.unmuted = false;
       this.closeSocket(1000, 'codec_unsupported');
@@ -694,7 +736,7 @@ export class WatchAudioController {
     }
 
     const worklet = await this.ensureWorkletNode(config);
-    if (this.disposed || gen !== this.socketGeneration || !this.unmuted) return;
+    if (this.disposed || gen !== this.socketGeneration || !this.unmuted || this.activeConfig !== config) return;
     if (!worklet) {
       this.unmuted = false;
       this.closeSocket(1000, 'worklet_unavailable');
