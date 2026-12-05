@@ -7,6 +7,9 @@
 //! `crates/app-web/README.md` for the API, the security model, and what is deliberately
 //! not implemented yet (browser video, WebSocket/SSE, authentication beyond loopback).
 
+mod audio_queue;
+mod audio_wire;
+mod audio_ws;
 mod build_info;
 mod config;
 mod diag;
@@ -17,6 +20,8 @@ mod stream_config;
 mod telemetry;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_audio_bridge;
 mod video_ws;
 mod view;
 mod wire;
