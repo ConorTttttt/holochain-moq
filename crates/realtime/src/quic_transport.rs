@@ -28,9 +28,6 @@
 //! * `ServerEndpoint::bind` takes PEM file paths (existing callers hold paths, not DER).
 //! * `AcceptedSession::transport` / `PinnedConnection::transport` are [`TransportMode`]; use
 //!   [`TransportMode::moq`] for the `moq_transport::session::Transport` value.
-//! * `PinnedConnection` and `AcceptedSession` carry `legacy_conn_id` (INTERIM, v1 admission only;
-//!   NF-2 deletes it): the initial destination connection id string, i.e. the value
-//!   moq-native exposed as `ConnInfo.id` (server) / the connect() tuple's second element (client).
 //! * `ServerEndpoint::accept` is `&mut self -> Option<AcceptedSession>`; handshakes run in
 //!   internal tasks so one stalled client never blocks `accept`.
 //! * Pre-admission stream limits (bidi 4 / uni 8) are applied through the quinn `ServerConfig`
@@ -184,10 +181,16 @@ impl TransportMode {
 pub struct Exporter([u8; 32]);
 
 impl Exporter {
-    /// Crate-internal access to the secret bytes (for NF-2 binding derivation).
-    #[allow(dead_code)]
+    /// Crate-internal access to the secret bytes (admission v2 binding derivation).
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// TEST ONLY: build an exporter value from fixed bytes (unit tests of the admission
+    /// binding; real exporters only come from [`ChannelBinding`]s the wrapper builds).
+    #[cfg(any(test, feature = "test-insecure"))]
+    pub fn for_tests(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 }
 
@@ -621,9 +624,6 @@ pub struct AcceptedSession {
     pub closer: SessionCloser,
     /// Pre-admission slot; convert with [`PreAdmissionPermit::admit`] at admission.
     pub permit: PreAdmissionPermit,
-    /// INTERIM (v1 admission only; NF-2 deletes this): initial destination connection id string,
-    /// identical to moq-native's `ConnInfo.id`.
-    pub legacy_conn_id: String,
 }
 
 impl fmt::Debug for AcceptedSession {
@@ -792,7 +792,6 @@ fn on_incoming(
         incoming.refuse();
         return;
     };
-    let legacy_conn_id = incoming.orig_dst_cid().to_string();
     let Ok(connecting) = incoming.accept() else {
         return;
     };
@@ -822,7 +821,6 @@ fn on_incoming(
                     conn_seq: shared.seq.fetch_add(1, Ordering::Relaxed),
                     deadline: started + shared.limits.admission_deadline,
                     permit,
-                    legacy_conn_id,
                 };
                 let _ = tx.send(accepted).await;
             }
@@ -939,9 +937,6 @@ pub struct PinnedConnection {
     pub binding: ChannelBinding,
     pub verified_peer: VerifiedPeer,
     pub closer: SessionCloser,
-    /// INTERIM (v1 admission only; NF-2 deletes this): the initial destination connection id the
-    /// client chose, equal to the server's [`AcceptedSession::legacy_conn_id`].
-    pub legacy_conn_id: String,
 }
 
 impl fmt::Debug for PinnedConnection {
@@ -1021,30 +1016,12 @@ impl ClientEndpoint {
         let mut config = quinn::ClientConfig::new(Arc::new(quic_tls));
         config.transport_config(self.transport.clone());
 
-        // Capture the initial destination CID (INTERIM legacy_conn_id), as moq-native did.
-        let captured: Arc<Mutex<Option<quinn::ConnectionId>>> = Arc::new(Mutex::new(None));
-        let cap = captured.clone();
-        config.initial_dst_cid_provider(Arc::new(move || {
-            let mut b = [0u8; 16];
-            let _ = provider().secure_random.fill(&mut b);
-            let cid = quinn::ConnectionId::new(&b);
-            *cap.lock().unwrap() = Some(cid);
-            cid
-        }));
-
         let conn = self
             .endpoint
             .connect_with(config, addr, &host)
             .map_err(|_| TransportError::Connect)?
             .await
             .map_err(|_| TransportError::Connect)?;
-        let legacy_conn_id = captured
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|c| c.to_string())
-            .ok_or(TransportError::Connect)?;
-
         // Defence in depth: the verifier already pinned this; re-check on the live connection.
         let observed = peer_cert_fp(&conn).ok_or(TransportError::PinMismatch)?;
         if let Some(expected) = &self.expected {
@@ -1084,7 +1061,6 @@ impl ClientEndpoint {
             transport: mode,
             binding,
             verified_peer: VerifiedPeer::new(observed),
-            legacy_conn_id,
         })
     }
 
@@ -1305,7 +1281,6 @@ mod tests {
             let (pc, acc, _srv) = pair(scheme, scheme).await;
             assert_eq!(pc.binding.exporter, acc.binding.exporter, "{scheme}");
             assert_eq!(pc.binding.mode, acc.binding.mode);
-            assert_eq!(pc.legacy_conn_id, acc.legacy_conn_id, "{scheme}");
             assert_eq!(
                 pc.verified_peer.identity(),
                 acc.binding.local_fp.as_ref().unwrap()

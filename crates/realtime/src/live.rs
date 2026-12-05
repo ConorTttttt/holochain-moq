@@ -38,7 +38,8 @@
 //! moq-transport caches in full - the Phase 1 hello-stream ordering model.)
 
 use crate::{
-    admission::{challenge_from_connection_id, decode_proof},
+    access::AccessControl,
+    admission::{admit_v2, looks_like_proof, Refusal, RefusalReason},
     media::{MediaObject, MediaPublication},
     quic_transport::{self, PreAdmissionLimits, ServerEndpoint},
     recovery::{decode_request, KeyframeRequests, CONTROL_NAMESPACE, CONTROL_TRACK},
@@ -48,58 +49,45 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use holochain_moq_protocol::{verify_proof, AgentPubKeyB64, Challenge, SessionId};
 use moq_transport::{
     coding::TrackNamespace,
-    serve::{self, Subgroup, SubgroupWriter, SubgroupsWriter, TracksReader, TracksWriter},
-    session::{Session, Subscriber},
+    serve::{
+        self, Subgroup, SubgroupReader, SubgroupWriter, SubgroupsReader, SubgroupsWriter,
+        TrackReader, TrackReaderMode, TracksReader, TracksWriter,
+    },
+    session::{PublishedNamespace, Session, Subscribe, Subscriber},
 };
 use std::{
-    collections::VecDeque,
     net::SocketAddr,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc,
     },
 };
 use tokio::{sync::oneshot, task::JoinHandle, task::JoinSet};
 
-/// Stage 14F: what the publisher currently allows for its session, read **fresh at
-/// every connection attempt** (never cached across attempts) - so a live allowlist
-/// update takes effect on the very next connection/reconnect, with no forced
-/// disconnection of anyone already admitted. `None` = public: the admission handshake
-/// below is skipped entirely, byte-for-byte the pre-Stage-14F behaviour.
-pub type SessionAccess = Arc<dyn Fn() -> Option<Vec<AgentPubKeyB64>> + Send + Sync>;
-
-/// Bounded replay-detection window for single-use admission challenges.
-const RECENT_CHALLENGES_CAP: usize = 4096;
-
-/// The one piece of session identity the admission proof is bound to, plus who is
-/// currently allowed and the publisher's own agent (always allowed). Absent entirely
-/// for a publication that never needs access control (every `bind*` constructor but
-/// [`MoqLivePublication::bind_with_access_control`]).
-#[derive(Clone)]
-struct Access {
-    session_id: SessionId,
-    self_agent: AgentPubKeyB64,
-    current: SessionAccess,
-    seen_challenges: Arc<Mutex<VecDeque<Challenge>>>,
-}
-
-impl Access {
-    fn claim_challenge(&self, challenge: Challenge) -> Result<()> {
-        let mut seen = self.seen_challenges.lock().unwrap();
-        if seen.contains(&challenge) {
-            bail!("admission challenge has already been used");
-        }
-        if seen.len() >= RECENT_CHALLENGES_CAP {
-            seen.pop_front();
-        }
-        seen.push_back(challenge);
-        Ok(())
-    }
-}
+// # Access control (Admission v2)
+//
+// A publication is *public* (no [`AccessControl`], or one whose policy is `Public`) or *private*.
+// Access is decided by the shared [`AccessControl`] registry, not by a closure read once per
+// connection, so changing the policy ([`AccessControl::set_policy`]) affects **connected** viewers
+// too: removed agents are closed with `0x4144 hm-admission/revoked`, and a public->private change
+// closes the public viewers with `0x4147 hm-admission/policy-changed` (retryable). Private->public
+// keeps admitted sessions. See `crate::access` and `crate::admission`.
+//
+// Per-session state machine (spec R7), fail closed, bounded by one deadline measured from the
+// QUIC `Incoming` (`AcceptedSession::deadline`):
+//
+//   ACCEPTED -> MOQ_SETUP -> public:  admit pool slot, register PublicViewer -> SERVING
+//                            private: AWAIT_PROOF -> VERIFY -> REGISTER(Admitted) + admit pool slot
+//                                     -> SERVING
+//   any failure or the deadline -> REFUSED -> CLOSED
+//
+// Nothing media-related (`publish_namespace`, the cached group, audio/video/recovery control, the
+// keyframe hub) is reachable for a private session before REGISTER succeeded. A *public* session
+// reaches `publish_namespace` exactly as before: no proof, no extra latency, and no control-track
+// read before it.
 
 pub struct MoqLivePublication {
     local_addr: SocketAddr,
@@ -115,6 +103,7 @@ pub struct MoqLivePublication {
     sessions: Arc<AtomicUsize>,
     counters: Arc<PublishCounters>,
     keyframe_requests: KeyframeRequests,
+    access: Option<AccessControl>,
     accept_task: JoinHandle<()>,
     // Control channel to the accept task. Dropping it (or `finish`) means
     // "stop accepting, wind down gracefully"; `abort` sends an ack channel
@@ -142,14 +131,11 @@ impl MoqLivePublication {
         )
     }
 
-    /// Like [`bind`](Self::bind), restricted to Holochain agents in `access.current()`
-    /// (plus `access.self_agent` - always allowed): a connecting session must present a
-    /// valid Stage 14F admission proof, verified before this publication's media
-    /// namespace or keyframe-request hub become reachable to it, before
-    /// `publish_namespace`/the keyframe-request
-    /// subscription ever run for that session. See the crate docs (top of this file)
-    /// for the exact wire handshake and its documented limitation.
-    #[allow(clippy::too_many_arguments)]
+    /// Like [`bind`](Self::bind), restricted by `access` (spec Admission v2): while its policy is
+    /// `Private`, a connecting session must present a valid v2 admission proof, verified and
+    /// registered before this publication's media namespace or keyframe-request hub become
+    /// reachable to it. The same `access` handle changes the policy later
+    /// ([`AccessControl::set_policy`]), including for sessions that are already connected.
     pub fn bind_with_access_control(
         addr: SocketAddr,
         cert_path: &Path,
@@ -157,24 +143,20 @@ impl MoqLivePublication {
         namespace: &str,
         track: &str,
         keyframe_requests: KeyframeRequests,
-        session_id: SessionId,
-        self_agent: AgentPubKeyB64,
-        access: SessionAccess,
+        access: AccessControl,
     ) -> Result<Self> {
-        Self::bind_inner(
+        Self::bind_configured(
             addr,
             cert_path,
             key_path,
             namespace,
             track,
             keyframe_requests,
-            MAX_SUBSCRIBER_SESSIONS,
-            Some(Access {
-                session_id,
-                self_agent,
-                current: access,
-                seen_challenges: Arc::new(Mutex::new(VecDeque::new())),
-            }),
+            Some(access),
+            PreAdmissionLimits {
+                max_admitted_sessions: MAX_SUBSCRIBER_SESSIONS,
+                ..PreAdmissionLimits::default()
+            },
         )
     }
 
@@ -189,15 +171,18 @@ impl MoqLivePublication {
         track: &str,
         keyframe_requests: KeyframeRequests,
     ) -> Result<Self> {
-        Self::bind_inner(
+        Self::bind_configured(
             addr,
             cert_path,
             key_path,
             namespace,
             track,
             keyframe_requests,
-            MAX_SUBSCRIBER_SESSIONS,
             None,
+            PreAdmissionLimits {
+                max_admitted_sessions: MAX_SUBSCRIBER_SESSIONS,
+                ..PreAdmissionLimits::default()
+            },
         )
     }
 
@@ -211,34 +196,37 @@ impl MoqLivePublication {
         track: &str,
         max_sessions: usize,
     ) -> Result<Self> {
-        Self::bind_inner(
+        Self::bind_configured(
             addr,
             cert_path,
             key_path,
             namespace,
             track,
             KeyframeRequests::default(),
-            max_sessions,
             None,
+            PreAdmissionLimits {
+                max_admitted_sessions: max_sessions,
+                ..PreAdmissionLimits::default()
+            },
         )
     }
 
+    /// The fully explicit constructor: optional access control and the transport's bounded
+    /// pre-admission limits (deadlines, pools, per-source caps; `max_admitted_sessions` is this
+    /// publication's concurrent session ceiling). Every other `bind*` constructor is a thin
+    /// wrapper over this one.
     #[allow(clippy::too_many_arguments)]
-    fn bind_inner(
+    pub fn bind_configured(
         addr: SocketAddr,
         cert_path: &Path,
         key_path: &Path,
         namespace: &str,
         track: &str,
         keyframe_requests: KeyframeRequests,
-        max_sessions: usize,
-        access: Option<Access>,
+        access: Option<AccessControl>,
+        limits: PreAdmissionLimits,
     ) -> Result<Self> {
-        // The admitted pool mirrors this publication's own session ceiling.
-        let limits = PreAdmissionLimits {
-            max_admitted_sessions: max_sessions,
-            ..PreAdmissionLimits::default()
-        };
+        let max_sessions = limits.max_admitted_sessions;
         let mut server = ServerEndpoint::bind(addr, cert_path, key_path, limits)
             .context("creating QUIC endpoint")?;
         let local_addr = server.local_addr();
@@ -257,7 +245,7 @@ impl MoqLivePublication {
         let accept_reader = tracks_reader.clone();
         let hub = keyframe_requests.clone();
         let accept_sessions = sessions.clone();
-        let access = access.clone();
+        let task_access = access.clone();
         let accept_task = tokio::spawn(async move {
             let mut tasks: JoinSet<()> = JoinSet::new();
             loop {
@@ -278,11 +266,12 @@ impl MoqLivePublication {
                         let quic_transport::AcceptedSession {
                             session,
                             transport,
+                            binding,
                             remote,
-                            closer: wire_closer,
+                            conn_seq,
+                            deadline,
+                            closer,
                             permit,
-                            legacy_conn_id,
-                            ..
                         } = accepted;
                         // A session costs a task and its buffers for as long as it
                         // lasts: past the ceiling a new connection is closed at once
@@ -292,111 +281,28 @@ impl MoqLivePublication {
                             // `debug`, not `warn`: a peer can trigger this as often as it can connect, and it must
                             // not be able to grow the log without bound.
                             tracing::debug!(peer = %remote, max_sessions, "session limit reached; refusing a connection");
-                            wire_closer.close(quic_transport::OVERLOAD_CODE, quic_transport::OVERLOAD_REASON);
+                            closer.close(quic_transport::OVERLOAD_CODE, quic_transport::OVERLOAD_REASON);
                             drop(session);
                             continue;
                         }
                         tracing::info!(peer = %remote, "accepted QUIC connection");
-                        let reader = accept_reader.clone();
-                        let hub = hub.clone();
-                        let access = access.clone();
+                        let ctx = SessionCtx {
+                            session,
+                            transport,
+                            binding,
+                            conn_seq,
+                            deadline,
+                            closer,
+                            permit,
+                            reader: accept_reader.clone(),
+                            hub: hub.clone(),
+                            access: task_access.clone(),
+                        };
                         let guard = SessionGuard::new(accept_sessions.clone());
                         tasks.spawn(async move {
                             let _guard = guard;
-                            let result: Result<()> = async {
-                                // A MoQT session is bidirectional: besides the Publisher
-                                // role we use the Subscriber role to read the
-                                // subscriber's reverse control track (keyframe requests,
-                                // and - for a private session - the admission proof).
-                                // Kept only to end a *refused* session with a
-                                // distinguishable close code (Stage 15.2); cloning is
-                                // a handle copy of the same connection.
-                                let closer = session.clone();
-                                let (session, publisher, subscriber) =
-                                    Session::accept(session, None, transport.moq())
-                                        .await
-                                        .context("MoQT session handshake failed")?;
-                                // MoQ setup completed: leave the pre-admission pool and lift the
-                                // small pre-admission stream limits. INTERIM: NF-2 moves this to
-                                // after REGISTER (v2 admission) for private sessions.
-                                let _admitted = match permit.admit() {
-                                    Ok(p) => p,
-                                    Err(quic_transport::Overload) => {
-                                        wire_closer.close(quic_transport::OVERLOAD_CODE, quic_transport::OVERLOAD_REASON);
-                                        bail!("admitted pool exhausted");
-                                    }
-                                };
-                                wire_closer.raise_stream_limits(quic_transport::ADMITTED_STREAMS, quic_transport::ADMITTED_STREAMS);
-                                let mut publisher = publisher.context("no publisher role")?;
-                                // INTERIM (v1 admission; NF-2 removes): the initial destination connection id.
-                                let connection_id = legacy_conn_id;
-
-                                // Stage 14F: for a private session, admit the connection
-                                // BEFORE the media namespace or the keyframe-request hub
-                                // become reachable to it. A public session (`access` is
-                                // `None`, or its current allowlist is `None`) reaches
-                                // `publish_namespace`/`serve_control` exactly as before
-                                // Stage 14F - no new latency, no new wire traffic. Racing
-                                // this whole sequence (admission, then serving) against
-                                // `session.run()` - rather than racing each phase
-                                // separately - is also what lets `session` (moved into
-                                // `run()`) be used exactly once.
-                                let work = async {
-                                    let subscriber = match &access {
-                                        Some(access) => match access.current.as_ref()() {
-                                            None => subscriber,
-                                            Some(allowed) => {
-                                                let mut subscriber = subscriber;
-                                                if let Err(refusal) = admit(
-                                                    subscriber.as_mut(),
-                                                    &connection_id,
-                                                    access,
-                                                    &allowed,
-                                                )
-                                                .await
-                                                {
-                                                    // Fail closed FIRST (we return before
-                                                    // `publish_namespace`/`serve_control`
-                                                    // below can run), then tell the viewer
-                                                    // definitively that this was a refusal
-                                                    // and not a transport loss. The close is
-                                                    // given a short moment to reach the peer.
-                                                    closer.close(
-                                                        crate::admission::ADMISSION_REFUSED_CODE,
-                                                        crate::admission::ADMISSION_REFUSED_REASON,
-                                                    );
-                                                    let _ = tokio::time::timeout(
-                                                        std::time::Duration::from_millis(500),
-                                                        closer.closed(),
-                                                    )
-                                                    .await;
-                                                    return Err(refusal.context("admission refused"));
-                                                }
-                                                subscriber
-                                            }
-                                        },
-                                        None => subscriber,
-                                    };
-                                    tokio::select! {
-                                        res = publisher.publish_namespace(reader) => res.context("failed to serve namespace"),
-                                        // Never ends the session: a subscriber without recovery is fine.
-                                        _ = async {
-                                            match subscriber {
-                                                Some(sub) => serve_control(sub, hub).await,
-                                                None => {}
-                                            }
-                                            std::future::pending::<()>().await
-                                        } => unreachable!(),
-                                    }
-                                };
-                                tokio::select! {
-                                    res = session.run() => res.context("session error"),
-                                    res = work => res,
-                                }
-                            }
-                            .await;
-                            if let Err(err) = result {
-                                                tracing::debug!(?err, "subscriber session ended with an error");
+                            if let Err(err) = serve_session(ctx).await {
+                                tracing::debug!(?err, "subscriber session ended with an error");
                             }
                         });
                     }
@@ -424,9 +330,15 @@ impl MoqLivePublication {
             sessions,
             counters: Arc::new(PublishCounters::default()),
             keyframe_requests,
+            access,
             accept_task,
             control,
         })
+    }
+
+    /// The access registry this publication enforces, if it was bound with one.
+    pub fn access_control(&self) -> Option<AccessControl> {
+        self.access.clone()
     }
 
     /// The address subscribers should dial.
@@ -487,6 +399,7 @@ impl MoqLivePublication {
             sessions: _,
             counters: _,
             keyframe_requests: _,
+            access: _,
             accept_task,
             control,
         } = self;
@@ -642,62 +555,218 @@ impl MediaPublication for MoqLivePublication {
 const CONTROL_SUBSCRIBE_ATTEMPTS: u32 = 40;
 const CONTROL_SUBSCRIBE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Stage 14F: admit (or refuse) one connecting session to a *private* publication.
-/// Bounded by [`crate::admission::AUTH_TIMEOUT`]; returns as soon as the outcome is
-/// known (success, a bad/malformed proof, or the timeout), never earlier and never
-/// later. On any `Err` the caller must not call `publish_namespace`/serve the
-/// keyframe-request hub for this session - see the per-session task above.
-///
-/// The challenge is derived from `connection_id` (see
-/// `crate::admission::challenge_from_connection_id` for why this replaces a
-/// separately published challenge value - a hard constraint of the pinned
-/// `moq-transport` version, which cannot call `publish_namespace` twice on the same
-/// `Publisher`). No message is published by the admitting side at all: the viewer
-/// derives the same challenge independently and goes straight to presenting a proof.
-///
-/// Wire sequence (see `crate::admission` for the exact bytes):
-/// 1. Read exactly one object from the *existing* reverse control track (the same one
-///    keyframe requests travel on - see `crate::admission`'s module docs) and require
-///    it to decode as an admission-proof message.
-/// 2. Verify the proof (`holochain_moq_protocol::verify_proof`) and that the claimed
-///    agent is `self_agent` or in `allowed`.
-async fn admit(
-    subscriber: Option<&mut Subscriber>,
-    connection_id: &str,
-    access: &Access,
-    allowed: &[AgentPubKeyB64],
-) -> Result<()> {
-    let Some(subscriber) = subscriber else {
-        bail!("no subscriber role offered: cannot present an admission proof");
-    };
-    if connection_id.is_empty() {
-        bail!("empty QUIC connection id: cannot derive admission challenge");
-    }
-    let challenge = challenge_from_connection_id(connection_id);
-    access.claim_challenge(challenge)?;
+/// How long a close is given to reach the peer before the session task drops the connection.
+const CLOSE_FLUSH: std::time::Duration = std::time::Duration::from_millis(500);
 
-    tokio::select! {
-        biased;
-        proof = read_one_proof(subscriber) => proof.and_then(|(claimed_agent, signature)| {
-            if claimed_agent != access.self_agent && !allowed.contains(&claimed_agent) {
-                bail!("agent {claimed_agent} is not on the allowlist");
-            }
-            verify_proof(access.session_id, &challenge, &claimed_agent, &signature)
-                .with_context(|| format!("proof for {claimed_agent} did not verify"))
-        }),
-        _ = tokio::time::sleep(crate::admission::AUTH_TIMEOUT) => {
-            Err(anyhow::anyhow!("admission timed out"))
+/// Everything one session task needs, moved out of the accept loop.
+struct SessionCtx {
+    session: web_transport::Session,
+    transport: quic_transport::TransportMode,
+    binding: quic_transport::ChannelBinding,
+    conn_seq: u64,
+    deadline: tokio::time::Instant,
+    closer: quic_transport::SessionCloser,
+    permit: quic_transport::PreAdmissionPermit,
+    reader: TracksReader,
+    hub: KeyframeRequests,
+    access: Option<AccessControl>,
+}
+
+/// Close the session with a fixed code/reason and give the close a moment to reach the peer.
+async fn refuse(
+    closer: &quic_transport::SessionCloser,
+    waiter: &web_transport::Session,
+    refusal: Refusal,
+) {
+    closer.close(refusal.close_code(), refusal.close_reason());
+    let _ = tokio::time::timeout(CLOSE_FLUSH, waiter.closed()).await;
+}
+
+/// The whole life of one accepted connection (spec R7). See the access-control comment at the top
+/// of this file for the state machine.
+async fn serve_session(ctx: SessionCtx) -> Result<()> {
+    let SessionCtx {
+        session,
+        transport,
+        binding,
+        conn_seq,
+        deadline,
+        closer,
+        permit,
+        reader,
+        hub,
+        access,
+    } = ctx;
+    // Only used to let a close reach the peer (`closed()`); the closer closes the same connection.
+    let waiter = session.clone();
+
+    // MOQ_SETUP, bounded by the admission deadline (`Session::accept` has no timeout of its own).
+    let accepted =
+        tokio::time::timeout_at(deadline, Session::accept(session, None, transport.moq())).await;
+    let (moq_session, publisher, subscriber) = match accepted {
+        Ok(r) => r.context("MoQT session handshake failed")?,
+        Err(_) => {
+            refuse(&closer, &waiter, Refusal::Deadline).await;
+            bail!("admission deadline exceeded during MoQT setup");
         }
+    };
+    let mut publisher = publisher.context("no publisher role")?;
+
+    // Racing admission AND serving against `session.run()` (rather than each phase separately) is
+    // what lets `session` (moved into `run()`) be used exactly once.
+    let work = async {
+        let mut subscriber = subscriber;
+        // Held until the session ends: unregisters on drop; releases the admitted pool slot.
+        let _registered;
+        let _admitted;
+        let mut control: Option<ControlTrack> = None;
+
+        match &access {
+            // No access control at all: the pre-v2 public path (no registry, no proof).
+            None => {
+                _registered = None;
+                _admitted = match permit.admit() {
+                    Ok(p) => p,
+                    Err(quic_transport::Overload) => {
+                        refuse(&closer, &waiter, Refusal::Overload).await;
+                        bail!("admitted pool exhausted");
+                    }
+                };
+            }
+            Some(ac) if ac.policy().is_public() => {
+                _admitted = match permit.admit() {
+                    Ok(p) => p,
+                    Err(quic_transport::Overload) => {
+                        refuse(&closer, &waiter, Refusal::Overload).await;
+                        bail!("admitted pool exhausted");
+                    }
+                };
+                match ac.register_public(conn_seq, Arc::new(closer.clone())) {
+                    Ok(r) => _registered = Some(r),
+                    Err(refusal) => {
+                        refuse(&closer, &waiter, refusal).await;
+                        bail!("access policy changed before the session was registered");
+                    }
+                }
+            }
+            Some(ac) => {
+                // AWAIT_PROOF -> VERIFY, entirely before REGISTER, all inside the deadline.
+                let Some(sub) = subscriber.as_mut() else {
+                    refuse(
+                        &closer,
+                        &waiter,
+                        Refusal::Admission(RefusalReason::InvalidProof),
+                    )
+                    .await;
+                    bail!("no subscriber role offered: cannot receive an admission proof");
+                };
+                let first = tokio::time::timeout_at(deadline, async {
+                    let mut ct = open_control(sub).await?;
+                    let object = ct
+                        .next_object()
+                        .await?
+                        .context("the control track ended before a proof arrived")?;
+                    Ok::<_, anyhow::Error>((ct, object))
+                })
+                .await;
+                let (ct, object) = match first {
+                    Err(_) => {
+                        refuse(&closer, &waiter, Refusal::Deadline).await;
+                        bail!("admission deadline exceeded while waiting for the proof");
+                    }
+                    Ok(Err(err)) => {
+                        refuse(
+                            &closer,
+                            &waiter,
+                            Refusal::Admission(RefusalReason::InvalidProof),
+                        )
+                        .await;
+                        return Err(err.context("no admission proof"));
+                    }
+                    Ok(Ok(v)) => v,
+                };
+                // Cryptographic verification runs OUTSIDE the registry lock.
+                let agent = match admit_v2(&object, ac.session_id(), &binding) {
+                    Ok(agent) => agent,
+                    Err(reason) => {
+                        refuse(&closer, &waiter, Refusal::Admission(reason)).await;
+                        bail!(
+                            "admission refused: {}",
+                            reason.token().unwrap_or("unspecified")
+                        );
+                    }
+                };
+                // REGISTER re-checks the CURRENT policy under the lock.
+                match ac.register_admitted(conn_seq, agent, Arc::new(closer.clone())) {
+                    Ok(r) => _registered = Some(r),
+                    Err(reason) => {
+                        refuse(&closer, &waiter, Refusal::Admission(reason)).await;
+                        bail!(
+                            "admission refused: {}",
+                            reason.token().unwrap_or("unspecified")
+                        );
+                    }
+                }
+                // Convert the pre-admission slot to an admitted one at REGISTER.
+                _admitted = match permit.admit() {
+                    Ok(p) => p,
+                    Err(quic_transport::Overload) => {
+                        refuse(&closer, &waiter, Refusal::Overload).await;
+                        bail!("admitted pool exhausted");
+                    }
+                };
+                control = Some(ct);
+            }
+        }
+        // SERVING: lift the small pre-admission stream limits.
+        closer.raise_stream_limits(
+            quic_transport::ADMITTED_STREAMS,
+            quic_transport::ADMITTED_STREAMS,
+        );
+
+        tokio::select! {
+            biased;
+            res = publisher.publish_namespace(reader) => res.context("failed to serve namespace"),
+            // Never ends the session: a subscriber without recovery is fine.
+            _ = async {
+                match (control, subscriber) {
+                    (Some(ct), _) => serve_control(ct, hub).await,
+                    (None, Some(mut sub)) => {
+                        if let Ok(ct) = open_control(&mut sub).await {
+                            serve_control(ct, hub).await;
+                        }
+                    }
+                    (None, None) => {}
+                }
+                std::future::pending::<()>().await
+            } => unreachable!(),
+        }
+    };
+    tokio::select! {
+        res = moq_session.run() => res.context("session error"),
+        res = work => res,
     }
 }
 
-/// Establish (with the existing retry dance) a subscription to the peer's reverse
-/// control track and read exactly the first object as an admission proof. Any other
-/// shape on that first object - garbage, a keyframe request, nothing before the
-/// session/subscription ends - is a failure: admission fails closed, never open.
-async fn read_one_proof(subscriber: &mut Subscriber) -> Result<(AgentPubKeyB64, [u8; 64])> {
-    use moq_transport::serve::TrackReaderMode;
+/// A subscription to the peer's reverse control track, kept open from admission (private
+/// sessions) into serving, so the very same track carries the proof and later keyframe requests.
+struct ControlTrack {
+    // Kept alive: dropping the announcement handle cancels it.
+    announced: PublishedNamespace,
+    subscription: Subscribe,
+    objects: ControlObjects,
+}
 
+/// The reading half of a [`ControlTrack`] (separate so the handles can be awaited while reading).
+struct ControlObjects {
+    reader: Option<TrackReader>,
+    groups: Option<SubgroupsReader>,
+    current: Option<SubgroupReader>,
+}
+
+/// Wait for the peer's control-namespace announcement and subscribe to its control track (with the
+/// existing retry dance). Does NOT read an object.
+async fn open_control(subscriber: &mut Subscriber) -> Result<ControlTrack> {
     let Some(mut announced) = subscriber.published_namespace().await else {
         bail!("peer never announced its reverse control track");
     };
@@ -707,7 +776,7 @@ async fn read_one_proof(subscriber: &mut Subscriber) -> Result<(AgentPubKeyB64, 
 
     for _ in 0..CONTROL_SUBSCRIBE_ATTEMPTS {
         let (writer, reader) = serve::Track::new(
-            moq_transport::coding::TrackNamespace::from_utf8_path(CONTROL_NAMESPACE),
+            TrackNamespace::from_utf8_path(CONTROL_NAMESPACE),
             CONTROL_TRACK,
         )
         .produce();
@@ -718,91 +787,97 @@ async fn read_one_proof(subscriber: &mut Subscriber) -> Result<(AgentPubKeyB64, 
                 continue;
             }
         };
-        let read = async {
-            let TrackReaderMode::Subgroups(mut groups) = reader
-                .mode()
-                .await
-                .context("failed to get the control track's mode")?
-            else {
-                bail!("control track was not delivered as subgroups");
-            };
-            let Some(mut group) = groups.next().await.context("reading the first group")? else {
-                bail!("the control track ended before a proof arrived");
-            };
-            let object = group
-                .read_next()
-                .await
-                .context("reading the proof object")?
-                .context("the control track ended before a proof arrived")?;
-            decode_proof(&object).context("first control message was not an admission proof")
-        };
-        return tokio::select! {
-            biased;
-            res = read => res,
-            _ = subscription.closed() => bail!("the control subscription closed before a proof arrived"),
-            _ = announced.closed() => bail!("the control announcement closed before a proof arrived"),
-        };
+        return Ok(ControlTrack {
+            announced,
+            subscription,
+            objects: ControlObjects {
+                reader: Some(reader),
+                groups: None,
+                current: None,
+            },
+        });
     }
     bail!("could not subscribe to the peer's reverse control track")
 }
 
-/// Per-session control loop: subscribe to the subscriber's reverse control
-/// track and turn each request object into a hub request, rate-limited per
-/// session. Holds no state beyond the loop itself, so it is released with the
-/// session. Returns when the control track ends or cannot be subscribed to.
-async fn serve_control(mut subscriber: Subscriber, hub: KeyframeRequests) {
-    use moq_transport::serve::TrackReaderMode;
-
-    // The subscriber announces its control namespace (MoQT PUBLISH_NAMESPACE) as
-    // soon as it has subscribed. Wait for it - a SUBSCRIBE sent before the
-    // announcement is not answered. A subscriber that never announces (one that
-    // does not use recovery) leaves this waiting harmlessly until the session ends.
-    let Some(mut announced) = subscriber.published_namespace().await else {
-        return;
-    };
-    if announced.ok().is_err() {
-        return;
+impl ControlTrack {
+    /// The next object on the control track, across groups; `None` once the track ended.
+    async fn next_object(&mut self) -> Result<Option<Bytes>> {
+        self.objects.next_object().await
     }
+}
 
-    for _ in 0..CONTROL_SUBSCRIBE_ATTEMPTS {
-        let (writer, reader) = serve::Track::new(
-            moq_transport::coding::TrackNamespace::from_utf8_path(CONTROL_NAMESPACE),
-            CONTROL_TRACK,
-        )
-        .produce();
-        let subscription = match subscriber.subscribe_open(writer).await {
-            Ok(s) => s,
-            Err(_) => {
-                tokio::time::sleep(CONTROL_SUBSCRIBE_RETRY).await;
-                continue;
-            }
-        };
-        let _in_use = hub.control_session();
-        let read = async {
-            let Ok(TrackReaderMode::Subgroups(mut groups)) = reader.mode().await else {
-                return;
-            };
-            let mut last: Option<std::time::Instant> = None;
-            while let Ok(Some(mut group)) = groups.next().await {
-                while let Ok(Some(object)) = group.read_next().await {
-                    if decode_request(&object).is_err() {
-                        continue; // malformed: ignore
-                    }
-                    let now = std::time::Instant::now();
-                    if last.is_some_and(|t| now.duration_since(t) < hub.session_min_interval()) {
-                        hub.note_rate_limited();
-                        continue;
-                    }
-                    last = Some(now);
-                    hub.request();
+impl ControlObjects {
+    async fn next_object(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            if let Some(group) = self.current.as_mut() {
+                match group
+                    .read_next()
+                    .await
+                    .context("reading a control object")?
+                {
+                    Some(object) => return Ok(Some(object)),
+                    None => self.current = None,
                 }
             }
-        };
-        tokio::select! {
-            _ = subscription.closed() => {}
-            _ = read => {}
-            _ = announced.closed() => {}
+            if self.groups.is_none() {
+                let reader = self
+                    .reader
+                    .take()
+                    .context("control track already consumed")?;
+                let TrackReaderMode::Subgroups(groups) = reader
+                    .mode()
+                    .await
+                    .context("failed to get the control track's mode")?
+                else {
+                    bail!("control track was not delivered as subgroups");
+                };
+                self.groups = Some(groups);
+            }
+            let groups = self.groups.as_mut().expect("set above");
+            match groups.next().await.context("reading a control group")? {
+                Some(group) => self.current = Some(group),
+                None => return Ok(None),
+            }
         }
-        return;
+    }
+}
+
+/// Per-session control loop (only reached AFTER admission for a private session): turn each
+/// keyframe-request object into a hub request, rate-limited per session. Holds no state beyond the
+/// loop itself, so it is released with the session. Returns when the control track ends.
+///
+/// A further admission proof (any version) after admission is never evaluated: it is ignored
+/// (and, if it is not a keyframe request, never reaches the hub).
+async fn serve_control(control: ControlTrack, hub: KeyframeRequests) {
+    let ControlTrack {
+        announced,
+        subscription,
+        mut objects,
+    } = control;
+    let _in_use = hub.control_session();
+    let read = async {
+        let mut last: Option<std::time::Instant> = None;
+        while let Ok(Some(object)) = objects.next_object().await {
+            if looks_like_proof(&object) {
+                tracing::debug!("ignoring an admission proof received after admission");
+                continue;
+            }
+            if decode_request(&object).is_err() {
+                continue; // malformed: ignore
+            }
+            let now = std::time::Instant::now();
+            if last.is_some_and(|t| now.duration_since(t) < hub.session_min_interval()) {
+                hub.note_rate_limited();
+                continue;
+            }
+            last = Some(now);
+            hub.request();
+        }
+    };
+    tokio::select! {
+        _ = subscription.closed() => {}
+        _ = read => {}
+        _ = announced.closed() => {}
     }
 }

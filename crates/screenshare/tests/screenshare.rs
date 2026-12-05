@@ -1105,7 +1105,7 @@ async fn expired_and_unknown_sessions_are_never_reclassified_as_completed() {
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
 use holochain_moq_protocol::{signing_payload, Challenge};
-use holochain_moq_realtime::AdmissionSigner;
+use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
 
 const AGENT_PREFIX: [u8; 3] = [0x84, 0x20, 0x24];
 
@@ -1123,8 +1123,9 @@ fn holo_agent(seed: u8) -> (SigningKey, AgentPubKeyB64) {
 
 /// A real `AdmissionSigner` - what a real Holochain-agent-key-backed viewer (via
 /// `HolochainPeerDirectory::sign_admission_proof`) would produce.
-fn holo_signer(signing: SigningKey, agent: AgentPubKeyB64) -> AdmissionSigner {
-    Arc::new(move |session_id, challenge: Challenge| {
+fn holo_signer(signing: SigningKey, agent: AgentPubKeyB64) -> AdmissionIdentity {
+    let claimed = agent.clone();
+    let signer: AdmissionSigner = Arc::new(move |session_id, challenge: Challenge| {
         let (signing, agent) = (signing.clone(), agent.clone());
         Box::pin(async move {
             let key = signing.verifying_key();
@@ -1132,7 +1133,8 @@ fn holo_signer(signing: SigningKey, agent: AgentPubKeyB64) -> AdmissionSigner {
             let sig = signing.sign(&payload).to_bytes();
             Ok((agent, sig))
         })
-    })
+    });
+    AdmissionIdentity::new(claimed, signer)
 }
 
 fn fast_policy() -> RetryPolicy {

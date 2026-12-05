@@ -28,7 +28,7 @@ use holochain_moq_hdk_bridge::{
     ConductorConfig, HolochainPeerDirectory, HolochainSocialDirectory, DEFAULT_SOCIAL_ROLE_NAME,
 };
 use holochain_moq_node::{RealtimeNode, SocialDirectory};
-use holochain_moq_realtime::AdmissionSigner;
+use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -166,7 +166,9 @@ async fn main() -> Result<()> {
             })
         })
     };
-    let mut app = App::starting(RealtimeNode::new(directory)).with_admission_signer(sign);
+    // The agent is known BEFORE signing (admission v2 checks the signer's answer against it).
+    let identity = AdmissionIdentity::new(directory.local_agent(), sign);
+    let mut app = App::starting(RealtimeNode::new(directory)).with_admission_identity(identity);
     app.connect().await.context("loading the local identity")?;
     let bi = build_info::build_info();
     tracing::info!(

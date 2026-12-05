@@ -7,7 +7,7 @@ use holochain_moq_codec_av1::Av1Config;
 use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory};
 use holochain_moq_node::{PeerDirectory, RealtimeNode, RetryPolicy};
 use holochain_moq_protocol::{AgentPubKeyB64, SessionId, StreamKind};
-use holochain_moq_realtime::AdmissionSigner;
+use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
 use holochain_moq_screen_linux::{LumaDisplaySink, ScreenConfig, ScreenSource};
 use holochain_moq_screenshare::{
     joinable_sessions, now_ms, share_kind, system_clock, watch_with_proof, PlayEnd, ProgressSink,
@@ -270,6 +270,7 @@ async fn main() -> Result<()> {
             // private one. The proof is re-signed fresh for every (re)connect attempt,
             // never cached.
             let directory = node.directory().clone();
+            let agent = directory.local_agent();
             let sign: AdmissionSigner = Arc::new(move |session_id, challenge| {
                 let directory = directory.clone();
                 Box::pin(async move {
@@ -285,7 +286,7 @@ async fn main() -> Result<()> {
                 &mut sink,
                 RetryPolicy::default(),
                 system_clock(),
-                Some((session, sign)),
+                Some((session, AdmissionIdentity::new(agent, sign))),
                 ctrl_c(),
             )
             .await?;

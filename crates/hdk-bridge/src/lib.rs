@@ -254,6 +254,14 @@ impl HolochainPeerDirectory {
         self.caller.local_agent().to_string()
     }
 
+    /// This connection's own agent, as the `AgentPubKeyB64` text admission proofs claim. Host-side
+    /// only (no zome or signing change): callers pair it with
+    /// [`Self::sign_admission_proof`] in an `AdmissionIdentity` so the viewer knows who it is
+    /// BEFORE it signs, and `sign_admission_proof` still verifies the signer's returned agent.
+    pub fn local_agent(&self) -> AgentPubKeyB64 {
+        self.local()
+    }
+
     /// Stage 14F: prove this agent's admission to `session_id` over `challenge`, via a
     /// real zome call to the `sign_admission_proof` coordinator function.
     ///

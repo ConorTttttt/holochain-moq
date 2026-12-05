@@ -43,7 +43,6 @@ async fn both_modes_connect_and_exporters_agree() {
         assert_eq!(acc.transport, mode);
         assert_eq!(pc.binding.exporter, acc.binding.exporter);
         assert_eq!(pc.verified_peer.identity(), &id);
-        assert_eq!(pc.legacy_conn_id, acc.legacy_conn_id);
         if protocol.is_some() {
             assert_eq!(pc.session.protocol(), protocol);
             assert_eq!(acc.session.protocol(), protocol);
