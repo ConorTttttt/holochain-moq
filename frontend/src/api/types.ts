@@ -265,6 +265,51 @@ export interface ViewerMediaView {
   media_time_ms: number;
 }
 
+export type BrowserAudioState =
+  | 'muted'
+  | 'connecting'
+  | 'buffering'
+  | 'playing'
+  | 'autoplay_suspended'
+  | 'no_audio_track'
+  | 'missing_metadata'
+  | 'invalid_credentials'
+  | 'superseded'
+  | 'temporarily_unavailable'
+  | 'codec_unsupported'
+  | 'worklet_unavailable'
+  | 'insecure_context'
+  | 'decoder_error'
+  | 'protocol_error'
+  | 'watch_ended';
+
+export interface BrowserAudioTelemetry {
+  state: BrowserAudioState;
+  audio_generation: number | null;
+  epoch: number;
+  sample_rate: number | null;
+  channels: number | null;
+  output_sample_rate: number | null;
+  clock_source: 'output_timestamp' | 'fallback_estimated' | 'unavailable';
+  sync_mode: 'audio_master' | 'unaligned' | 'video_only';
+  packets_received: number;
+  packets_decoded: number;
+  packets_dropped_invalid: number;
+  packets_dropped_old_epoch: number;
+  packets_dropped_out_of_order: number;
+  packets_dropped_overflow: number;
+  decoder_errors: number;
+  decoder_resets: number;
+  underrun_count: number;
+  rebuffer_count: number;
+  silence_ms: number;
+  buffer_fill_ms: number;
+  resampler_ratio: number;
+  av_skew_ms: number | null;
+  av_video_held: number;
+  av_video_dropped_late: number;
+}
+
 export interface BrowserTelemetryReport {
   seq: number;
   ws_generation: number | null;
@@ -291,6 +336,7 @@ export interface BrowserTelemetryReport {
   js_heap_used_mb: number | null;
   js_heap_limit_mb: number | null;
   hardware_concurrency: number | null;
+  audio?: BrowserAudioTelemetry | null;
 }
 
 export interface BrowserTelemetryView extends BrowserTelemetryReport {
