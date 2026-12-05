@@ -5,15 +5,17 @@
 //! admission model, no duplicated 14F logic. `Public`/`Allowed` map 1:1 onto
 //! `Sharer::bind`/`Sharer::bind_with_allowed`, unchanged.
 
-use super::{detached, detached_op, ensure_ready, ApiError, AppHandle};
+use super::{detached, detached_op, ensure_ready, ApiError, AppHandle, PublisherControl};
 use crate::config::{build_video_source, share_config};
 use crate::view::AppStateView;
 use axum::extract::State;
 use axum::Json;
 use holochain_moq_app::lifecycle::{OpId, OpKind};
-use holochain_moq_app::AccessConfig;
+use holochain_moq_app::{AccessConfig, App, ShareSource};
 use holochain_moq_node::SessionDirectory;
+use holochain_moq_video::VideoFrameSource;
 use serde::Deserialize;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Deserialize)]
 pub struct ShareRequest {
@@ -65,19 +67,26 @@ pub async fn post_share<D: SessionDirectory + Send + Sync + 'static>(
     // operation is visible as `share.requested` with no `http.lock_acquired`.
     let lifecycle = handle.lifecycle.clone();
     let op = lifecycle.begin(OpKind::Share, "POST /api/share");
+    let source = req.source.clone();
+    let profile = handle.synthetic_profile;
     detached_op(
         lifecycle,
         op.clone(),
         "share.failed",
-        share_inner(handle, req, op),
+        share_inner(handle, req, op, async move {
+            build_video_source(&source, profile).await
+        }),
     )
     .await
 }
 
-async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
+pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     handle: AppHandle<D>,
     req: ShareRequest,
     op: OpId,
+    capture: impl std::future::Future<
+        Output = Result<(ShareSource, Box<dyn VideoFrameSource>), ApiError>,
+    >,
 ) -> Result<Json<AppStateView>, ApiError> {
     // Validate the access choice BEFORE touching the app's state: a malformed request
     // must not be able to leave the app anywhere but `Ready`, and an unrecognized `access`
@@ -104,40 +113,50 @@ async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
         Some(format!("waited {}ms", waited.elapsed().as_millis())),
     );
 
-    if !app.choose_share() {
-        return Err(ApiError::conflict(
-            "cannot start a share: the app is not at Ready (a share or watch is already active)",
-        ));
+    if app.share_finished() {
+        if let Some(previous) = app.share_op() {
+            let _ = finish_publisher(&handle.publisher_control, &mut app, &previous).await;
+        }
     }
 
-    let capture = build_video_source(&req.source, handle.synthetic_profile);
-    let result = if req.source == "screen" {
-        // Keep the app's share reservation while awaiting OS permission. Stop and
-        // shutdown can cancel the picker without waiting to acquire the app lock.
-        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
-        let registered = {
-            let mut setup = handle.screen_setup.lock().unwrap();
-            if setup.shutting_down {
-                false
-            } else {
-                setup.cancel = Some(cancel);
-                true
-            }
+    let picker = (req.source == "screen").then(tokio::sync::oneshot::channel);
+    let cancelled = {
+        let mut control = handle.publisher_control.lock().unwrap();
+        if control.shutting_down {
+            return Err(ApiError::conflict("the app is shutting down"));
+        }
+        if !app.choose_share() {
+            return Err(ApiError::conflict(
+                "cannot start a share: the app is not at Ready (a share or watch is already active)",
+            ));
+        }
+        control.op = Some(op.clone());
+        picker.map(|(cancel, cancelled)| {
+            control.cancel = Some(cancel);
+            cancelled
+        })
+    };
+
+    let result = if let Some(mut cancelled) = cancelled {
+        // Keep the app reservation while waiting for permission. Stop and shutdown
+        // can cancel the picker before obtaining the app lock.
+        let stopped = || ApiError::bad_request("screen capture setup stopped");
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(stopped()),
+            result = capture => result,
         };
-        if registered {
-            let stopped = || ApiError::bad_request("screen capture setup stopped");
-            let result = tokio::select! {
-                biased;
-                _ = &mut cancelled => Err(stopped()),
-                result = capture => result,
-            };
-            if handle.screen_setup.lock().unwrap().cancel.take().is_some() {
-                result
-            } else {
-                Err(stopped())
-            }
+        if handle
+            .publisher_control
+            .lock()
+            .unwrap()
+            .cancel
+            .take()
+            .is_some()
+        {
+            result
         } else {
-            Err(ApiError::conflict("the app is shutting down"))
+            Err(stopped())
         }
     } else {
         capture.await
@@ -146,20 +165,39 @@ async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     let (source, video) = match result {
         Ok(v) => v,
         Err(e) => {
+            handle.publisher_control.lock().unwrap().release(&op);
             ensure_ready(&mut app).await;
             return Err(e);
         }
     };
 
-    app.adopt_op(op);
+    app.adopt_op(op.clone());
     let config = share_config(title, handle.media_bind);
     let advertise = handle.media_advertise.map(|address| address.to_string());
     match app
         .start_share(config, advertise, source, video, access)
         .await
     {
-        Ok(()) => Ok(Json(AppStateView::from_app(&app))),
+        Ok(()) => {
+            let completed = app
+                .share_completion()
+                .expect("started publisher has a completion signal");
+            let owner = Arc::downgrade(&handle.app);
+            let control = handle.publisher_control.clone();
+            tokio::spawn(async move {
+                let mut completed = completed;
+                let _ = completed.changed().await;
+                if let Some(owner) = owner.upgrade() {
+                    let mut app = owner.lock().await;
+                    if app.share_op().as_ref() == Some(&op) {
+                        let _ = finish_publisher(&control, &mut app, &op).await;
+                    }
+                }
+            });
+            Ok(Json(AppStateView::from_app(&app)))
+        }
         Err(e) => {
+            handle.publisher_control.lock().unwrap().release(&op);
             // `start_share` already returns the app to `Ready` itself on every failure
             // path (bind/announce) - this is a safety net, not the primary mechanism.
             ensure_ready(&mut app).await;
@@ -168,49 +206,74 @@ async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     }
 }
 
+/// Complete the App transition and release the reservation while the app lock is held.
+pub(super) async fn finish_publisher<D: SessionDirectory + Send + Sync + 'static>(
+    control: &Mutex<PublisherControl>,
+    app: &mut App<D>,
+    op: &OpId,
+) -> anyhow::Result<u64> {
+    let result = app.finish_share().await;
+    control.lock().unwrap().release(op);
+    result
+}
+
+#[derive(Default, Deserialize)]
+pub struct ShareStopRequest {
+    session_id: Option<holochain_moq_protocol::SessionId>,
+}
+
 pub async fn post_share_stop<D: SessionDirectory + Send + Sync + 'static>(
     State(handle): State<AppHandle<D>>,
+    request: Option<Json<ShareStopRequest>>,
 ) -> Result<Json<AppStateView>, ApiError> {
-    detached(share_stop_inner(handle)).await
+    let session_id = request.and_then(|Json(request)| request.session_id);
+    // Scope this stop before detaching or waiting for the App lock. A request sent
+    // during a picker or drain may otherwise reach the next broadcast.
+    let (expected_op, cancelled_setup) = {
+        let mut control = handle.publisher_control.lock().unwrap();
+        let cancelled = session_id.is_none() && control.cancel();
+        (control.op.clone(), cancelled)
+    };
+    detached(share_stop_inner(
+        handle,
+        expected_op,
+        cancelled_setup,
+        session_id,
+    ))
+    .await
 }
 
 async fn share_stop_inner<D: SessionDirectory + Send + Sync + 'static>(
     handle: AppHandle<D>,
+    expected_op: Option<OpId>,
+    cancelled_setup: bool,
+    session_id: Option<holochain_moq_protocol::SessionId>,
 ) -> Result<Json<AppStateView>, ApiError> {
-    let cancelled_setup = handle.screen_setup.lock().unwrap().cancel();
     let mut app = handle.app.lock().await;
-    if cancelled_setup {
+    let active_op = app.share_op();
+    let reservation = handle.publisher_control.lock().unwrap().op.clone();
+    let wrong_session = session_id.is_some_and(|id| {
+        app.share_session()
+            .is_some_and(|active| active.session_id != id)
+    });
+    if cancelled_setup || expected_op != reservation || wrong_session {
         return Ok(Json(AppStateView::from_app(&app)));
     }
-    let op = app.share_op();
-    let started = std::time::Instant::now();
-    if let Some(op) = &op {
-        handle.lifecycle.event(op, "http.stop_received", None);
-    }
-
-    if !app.request_stop() {
-        return Err(ApiError::bad_request("no active share to stop"));
-    }
-
-    // Blocks only for the existing, bounded Stage 14E drain - the same wait
-    // `crates/app`'s own CLI already accepts before reporting "ended".
-    let finished = app.finish_share().await;
-    if let Some(op) = &op {
-        handle.lifecycle.event(
-            op,
-            "http.stop_completed",
-            Some(format!("{}ms", started.elapsed().as_millis())),
-        );
-    }
-    match finished {
-        Ok(_objects_published) => Ok(Json(AppStateView::from_app(&app))),
-        Err(e) => {
-            // The stop itself completed (the app is back at Ready); the underlying share
-            // just did not end cleanly (e.g. the encoder failed). Reported, not hidden,
-            // but not an HTTP-level failure of the stop request itself.
-            Ok(Json(
-                AppStateView::from_app(&app).with_last_error(format!("{e:#}")),
-            ))
+    let Some(op) = active_op else {
+        if app.share_completed() || expected_op.is_some() || session_id.is_some() {
+            return Ok(Json(AppStateView::from_app(&app)));
         }
-    }
+        return Err(ApiError::bad_request("no active share to stop"));
+    };
+
+    let started = std::time::Instant::now();
+    handle.lifecycle.event(&op, "http.stop_received", None);
+    app.request_stop();
+    let _ = finish_publisher(&handle.publisher_control, &mut app, &op).await;
+    handle.lifecycle.event(
+        &op,
+        "http.stop_completed",
+        Some(format!("{}ms", started.elapsed().as_millis())),
+    );
+    Ok(Json(AppStateView::from_app(&app)))
 }

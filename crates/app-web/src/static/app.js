@@ -327,7 +327,7 @@ function render(state) {
     el("share-session").textContent = state.share.session_id
       ? `${HolochainMoqUi.shortId(state.share.session_id)}... (${state.share.session_id})`
       : "-";
-    const ss = HolochainMoqUi.describeShareState(state.share.state);
+    const ss = HolochainMoqUi.describeShareState(state.share.finished ? "ended" : state.share.state);
     const chipEl = el("share-live-state");
     chipEl.className = `state-chip tone-${ss.tone}`;
     chipEl.replaceChildren(icon(ss.icon), document.createTextNode(ss.label));
@@ -449,25 +449,14 @@ async function refreshState() {
       setWatchCredential(null);
     }
     render(state);
-    // Mirrors `crates/app`'s own CLI loop (`share_finished()`/`watch_finished()` ->
-    // `finish_share()`/`finish_watch()`): a background operation can conclude on its own
-    // (the publisher ends the session, it expires, an unrecoverable reconnect failure)
-    // without anyone pressing Stop. `finished` is already true in that case, but the app
-    // only actually leaves `Sharing`/`Watching` once `finish_share`/`finish_watch` is
-    // called - without this, the browser would keep showing a stale "connecting"/"live"
-    // status forever. Reuses the exact same `/stop` endpoints and lifecycle a manual
-    // Stop already uses; nothing new is implemented here.
+    // The publisher finalises on the server. A finished watch still uses its
+    // authenticated Leave to retrieve the terminal result.
     const needsAutoStop =
-      (state.state === "sharing" && state.share && state.share.finished) ||
-      (state.state === "watching" && state.watch?.finished && watchCred?.id === state.watch.watch_id);
+      state.state === "watching" && state.watch?.finished && watchCred?.id === state.watch.watch_id;
     if (needsAutoStop && !autoStopping) {
       autoStopping = true;
       try {
-        if (state.state === "sharing") {
-          await stopShare();
-        } else {
-          await stopWatch();
-        }
+        await stopWatch();
       } finally {
         autoStopping = false;
       }
@@ -615,7 +604,8 @@ async function startShare() {
 async function stopShare() {
   clearError();
   try {
-    const state = await api("POST", "/api/share/stop");
+    const sessionId = lastState?.share?.session_id;
+    const state = await api("POST", "/api/share/stop", sessionId ? { session_id: sessionId } : undefined);
     render(state);
   } catch (e) {
     showError(errText(e), String((e && e.message) || e));

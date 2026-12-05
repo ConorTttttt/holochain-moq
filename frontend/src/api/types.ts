@@ -27,6 +27,13 @@ export type WatchErrorKind =
   | 'publisher_unavailable'
   | 'connection_failed';
 
+export type ShareErrorKind =
+  | 'capture_failed'
+  | 'encoder_failed'
+  | 'transport_failed'
+  | 'session_cleanup_failed'
+  | 'publisher_task_failed';
+
 export type WatchNoticeKind = 'session_ended' | 'left';
 
 export interface ShareView {
@@ -69,7 +76,7 @@ export interface AppStateView {
   share: ShareView | null;
   watch: WatchView | null;
   last_error: string | null;
-  last_error_kind: WatchErrorKind | null;
+  last_error_kind: WatchErrorKind | ShareErrorKind | null;
   last_notice: WatchNoticeKind | null;
   diag: DiagView | null;
   watch_token?: string | null;

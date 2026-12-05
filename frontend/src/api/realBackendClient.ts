@@ -243,9 +243,10 @@ export class RealBackendClient {
     return validateAppStateView(raw);
   }
 
-  async stopShare(): Promise<AppStateView> {
+  async stopShare(sessionId?: string | null): Promise<AppStateView> {
     const raw = await this.requestJson<unknown>('/api/share/stop', {
       method: 'POST',
+      body: sessionId ? JSON.stringify({ session_id: sessionId }) : undefined,
     });
     return validateAppStateView(raw);
   }

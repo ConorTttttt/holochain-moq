@@ -327,3 +327,11 @@ test("the watch credential survives a reload within its tab and can be cleared",
     delete global.window;
   }
 });
+
+test("a finished publisher is displayed as ended even if the share snapshot still says live", () => {
+  const status = ui.describeStatus({
+    appState: "sharing",
+    share: { state: "live", finished: true },
+  });
+  assert.equal(status.key, "ended");
+});

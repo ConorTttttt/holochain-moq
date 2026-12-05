@@ -30,17 +30,10 @@ pub struct AppStateView {
     pub agent: Option<String>,
     pub share: Option<ShareView>,
     pub watch: Option<WatchView>,
-    /// Set only by a `/stop` endpoint whose underlying operation did not end cleanly
-    /// (`finish_share`/`finish_watch` returned `Err`) - the stop itself still completed
-    /// (the app is back at `Ready`), this is purely informational. The exact same
-    /// `anyhow`/`WatchError` display text `holochain-moq-app`'s own CLI already prints
-    /// (`{:#}`), never a backtrace or panic payload.
+    /// A terminal publisher error is retained until the next accepted operation.
+    /// A terminal watch error is returned in its scoped stop result.
     pub last_error: Option<String>,
-    /// Stage 15.2: a machine-readable classification of `last_error` where the underlying
-    /// error is one this UI distinguishes - `"unauthorized"` (the publisher's 14F admission
-    /// check refused this viewer) or `"expired"` (14D) - so the browser can show the right
-    /// message without parsing prose. Absent for every other error. It carries no
-    /// authorization authority: it only reports what the Rust layers already decided.
+    /// Machine-readable classification of the error, when available.
     pub last_error_kind: Option<&'static str>,
     /// Stage 15.3: how a watch that ended *without error* ended: `"session_ended"` (the
     /// publisher ended it) or `"left"` (this viewer did). Set only by `POST /api/watch/stop`.
@@ -106,8 +99,10 @@ impl AppStateView {
             agent,
             share,
             watch,
-            last_error: None,
-            last_error_kind: None,
+            last_error: app
+                .last_share_failure()
+                .map(|failure| failure.message.clone()),
+            last_error_kind: app.last_share_failure().map(|failure| failure.kind),
             last_notice: None,
             diag: None,
             watch_token: None,
@@ -185,8 +180,9 @@ impl ShareView {
         state: SharingState,
     ) -> Self {
         let stats = app.share_stats();
+        let finished = app.share_finished();
         Self {
-            state: sharing_state_label(state),
+            state: sharing_state_label(if finished { SharingState::Ended } else { state }),
             source: app.share_source().map(|s| match s {
                 holochain_moq_app::ShareSource::Screen => "screen",
                 holochain_moq_app::ShareSource::Synthetic => "synthetic",
@@ -205,7 +201,7 @@ impl ShareView {
             allowed_agents: app.share_session().and_then(|s| s.allowed.clone()),
             objects_published: stats.as_ref().map(|s| s.objects_published()),
             viewers: stats.as_ref().map(|s| s.session_count()),
-            finished: app.share_finished(),
+            finished,
         }
     }
 }

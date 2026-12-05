@@ -124,6 +124,33 @@ Match timings by `media_ts_ms` for the same session and use synchronised clocks 
 
 Save timestamps, full SHAs, OS, portal, GStreamer, PipeWire, encoder and browser versions, listener addresses, per-stage FPS, CPU, queue metrics, latency and errors. Acceptance requires changing 720p content at approximately 15 FPS, bounded queues and clean termination. Leave the PR in draft until the physical results are reviewed.
 
+## Automatic publisher finalisation
+
+Use the same candidate on the GNOME Wayland publisher and native Windows subscriber. Before each case, start an allowed screen or window share, join from the subscriber and confirm changing video. Record the candidate SHA, browser and OS versions, the publisher operation ID and the session ID. Run with the publisher UI closed after granting the capture permission. Leave the subscriber browser open so you can see its terminal behaviour.
+
+| Action | Expected publisher result |
+| --- | --- |
+| End Broadcast | Ready, no terminal error, session removed. Repeat for five consecutive broadcasts. |
+| Close the captured window | Ready within five seconds of capture termination. If the portal reports a capture error, retain `capture_failed` and the cause. A clean EOF records `share.ended`. |
+| Revoke permission with the GNOME sharing indicator | Ready within five seconds of capture termination. Record the matching terminal event and capture error if the portal reports one. |
+| Terminate only the test share’s GStreamer subprocess | Ready within five seconds, with `capture_failed` and a meaningful cause. |
+| Cancel the permission picker | Ready, no announced session, and a subsequent share can obtain a fresh grant. |
+| Click End Broadcast as the capture terminates | A single terminal transition and a usable Ready state. An actual capture failure remains visible if the pipeline already observed it. |
+| Shut down during capture or while the picker is open | The owned capture and UDP listener are released. A live session is ended using the usual drain path. |
+| Start again after each terminal case | A new session ID and successful subscriber playback without a cleanup Stop request or HTTP 409. |
+
+Measure from the capture ending to the Ready state. For the unattended case, issue **no** application requests for five seconds after termination, then query the publisher. Take another state snapshot to verify that the terminal error persists. This separates automatic finalisation from any behaviour of a polling UI.
+
+```bash
+publisher=http://127.0.0.1:4480
+curl -fsS "$publisher/api/state" | jq '{state, share, last_error, last_error_kind}'
+curl -fsS "$publisher/api/diagnostics" | jq '{resources, recent: [.recent[] | select(.kind == "share")][0]}'
+curl -fsS "$publisher/api/sessions" | jq .
+ss -H -lun 'sport = :4443'
+```
+
+Check that the scoped GStreamer child and portal indicator disappear, the old session is absent from the subscriber’s discovery list, and the subscriber sees the stream end. Verify encoder and MoQ publication errors with the automated regressions. Repeat same-watch reload and reconnect in both browsers on the resulting revision. [Chrome and Firefox verification](LIVE-QA.md#physical-wayland-watch-refresh)
+
 ## Development verification
 
 The candidate starts at `0fdc6cfa4874033ce0e827daf7617d6b47e0381b`. Tests ran in a separate worktree and used a private session bus, private PipeWire daemon, loopback sockets or an isolated X server as applicable.

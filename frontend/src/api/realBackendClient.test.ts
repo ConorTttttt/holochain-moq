@@ -84,6 +84,17 @@ describe('RealBackendClient', () => {
     assert.equal(seen[1].auth, 'Bearer secret-token-123');
   });
 
+  it('scopes broadcast Stop to the displayed session', async () => {
+    const id = '00000000-0000-0000-0000-000000000001';
+    const client = new RealBackendClient('http://127.0.0.1:4480', async (input, init) => {
+      assert.equal(String(input), 'http://127.0.0.1:4480/api/share/stop');
+      assert.equal(init?.method, 'POST');
+      assert.deepEqual(JSON.parse(String(init?.body)), { session_id: id });
+      return jsonResponse({ state: 'ready', share: null, watch: null });
+    });
+    await client.stopShare(id);
+  });
+
   it('derives WebSocket URL from configured baseUrl', () => {
     const client = new RealBackendClient('http://127.0.0.1:4480');
     assert.equal(client.videoWebSocketUrl(), 'ws://127.0.0.1:4480/api/watch/video');

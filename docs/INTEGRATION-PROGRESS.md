@@ -1,5 +1,15 @@
 # Holochain MoQ integration progress
 
+## P0 automatic publisher finalisation
+
+On 5 December 2026, the physical GNOME Wayland publisher and native Windows subscriber ran candidate `8b4e095a690a2bc5b8f442e9b4d977da00aa56ac`. Closing the window in **Wayland Window QA** terminated operation `S0003-2eaa` for session `091e2121-17b2-472b-a5f5-73c76b065074`. GStreamer exited, UDP 4443 was released and local session discovery was empty. At 114,638 ms into `share.failed`, the API still advertised `sharing / live` with `finished: true`, 5,422 published objects, zero viewers and no last error. A previous capture termination also made the next start return HTTP 409 until an explicit Stop.
+
+The publisher task already announced the durable end and drained the MoQ publication. It then sent the terminal result to `App::finish_share`, the only method that cleared the active publisher and returned to Ready. App-web called it during Stop and shutdown. The bundled UI attempted Stop after observing `finished` in a poll. The React UI polled state without making that call. Without an attending bundled UI, the result could remain unconsumed indefinitely.
+
+The automated reproducer at `a19bdad80d51576d9f1cf495439dffcf4661df93` injects a failing capture source into the normal app-web start path. The publisher reported a terminal outcome without a state request, then the test failed with “media completed but the app stayed in Sharing.”
+
+On the repair, the publisher task closes a completion channel after its directory update and media drain. App-web wakes and takes the application lock. Only the matching publisher operation can complete the existing App transition and release the picker and publisher reservation. Stop and shutdown use the same transition. The stop request can identify the displayed session, so a delayed request leaves a later session running. Capture, encoder and media publication failures remain visible across state reads until a new operation is accepted. The durable Ended update is attempted before draining. A three-second directory deadline keeps a stalled conductor from holding publisher resources indefinitely. Session expiry remains the fallback if the Ended update fails. [Physical acceptance procedure](WAYLAND-SCREEN-CAPTURE.md#automatic-publisher-finalisation)
+
 ## P0 watch ownership and subscriber reconnection
 
 The physical Wayland run on candidate `fde3f925e4b186767e2932a715bc9c51e65df6a5` recorded these events for viewer operation `W0008-4c65`.
