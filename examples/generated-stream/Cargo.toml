@@ -15,7 +15,7 @@ name = "generated-subscriber"
 path = "src/bin/generated_subscriber.rs"
 
 [dependencies]
-holochain-moq-realtime = { workspace = true, features = ["test-insecure"] }
+holochain-moq-realtime = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }

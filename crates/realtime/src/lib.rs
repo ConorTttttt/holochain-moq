@@ -30,7 +30,10 @@ pub use admission::{
 pub use frames::{
     publish_frames, FrameSource, GeneratedFrame, SequenceReport, SyntheticFrameSource,
 };
-pub use identity::{fingerprint_of_der_cert, PinnedFingerprintVerifier};
+pub use identity::{
+    fingerprint_of_der_cert, short_fingerprint, transport_identity_from_hex,
+    PinnedFingerprintVerifier,
+};
 pub use live::{LiveStats, MoqLivePublication, MAX_SUBSCRIBER_SESSIONS};
 pub use media::{
     expected_object, next_media, publish_media, GroupedSyntheticSource, MediaObject,

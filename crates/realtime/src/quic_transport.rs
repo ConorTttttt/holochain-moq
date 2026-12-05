@@ -32,7 +32,22 @@
 //!   internal tasks so one stalled client never blocks `accept`.
 //! * Pre-admission stream limits (bidi 4 / uni 8) are applied through the quinn `ServerConfig`
 //!   transport config and raised with [`SessionCloser::raise_stream_limits`].
-//! * Receive windows keep the quinn defaults (the R10 values ARE the defaults).
+//! * Receive windows are NOT the quinn defaults (quinn-proto 0.11.14: stream 1.25 MB, connection
+//!   `VarInt::MAX`). The server sets them explicitly: per-stream 64 KiB (fixed for the life of the
+//!   connection: quinn has no per-stream setter) and connection-level 256 KiB before admission,
+//!   raised with [`SessionCloser::raise_receive_limits`] to 1 MiB after admission. These constrain
+//!   only what the SERVER receives (viewer-to-publisher traffic is control only: SETUP, SUBSCRIBE,
+//!   the admission proof, keyframe requests). Media delivery publisher-to-viewer is limited by the
+//!   CLIENT endpoint's receive windows, which keep the quinn defaults. All values are engineering
+//!   defaults pending benchmark, not measurements.
+//! * Typed connect failures: a server that refuses at `Incoming` (pending cap, pool, per-source) or
+//!   dies mid-handshake surfaces on the client as [`TransportError::Connect`] (retryable by the
+//!   caller: reconnect logic treats any connect failure as transport loss); a handshake that does
+//!   not finish in time is [`TransportError::ConnectTimeout`]. The wrapper cannot distinguish a
+//!   refusal from other QUIC handshake failures because quinn reports both as `ConnectionError`.
+//! * IPv6 loopback (`[::1]`) is exercised by a test that skips itself when the sandbox has no IPv6.
+//! * Every binary that links this crate calls [`refuse_if_sslkeylogfile_set`] first in `main`
+//!   (crates/app, app-web, screenshare and its bench bins, the example bins).
 
 use crate::identity::{fingerprint_of_der_cert, PinnedFingerprintVerifier};
 use holochain_moq_protocol::TransportIdentity;
@@ -98,6 +113,27 @@ pub const PREADMISSION_BIDI_STREAMS: u32 = 4;
 pub const PREADMISSION_UNI_STREAMS: u32 = 8;
 /// quinn default, used when raising limits after admission.
 pub const ADMITTED_STREAMS: u32 = 100;
+/// DEF: per-stream receive window the SERVER advertises (fixed for the connection's life).
+pub const STREAM_RECEIVE_WINDOW: u32 = 64 * 1024;
+/// DEF: connection-level receive window the server advertises before admission.
+pub const PREADMISSION_RECEIVE_WINDOW: u32 = 256 * 1024;
+/// DEF: connection-level receive window after admission ([`SessionCloser::raise_receive_limits`]).
+pub const ADMITTED_RECEIVE_WINDOW: u32 = 1024 * 1024;
+/// DEF: per IPv6 /48 aggregate (hierarchical bucket above the /64).
+pub const MAX_PREADMISSION_PER_V6_48: usize = 32;
+/// DEF: after `SessionCloser::close`, force-close the QUIC connection after this grace.
+pub const CLOSE_GRACE: Duration = Duration::from_millis(50);
+/// DEF: client-side bound on QUIC + TLS + CONNECT + exporter.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connection sequence numbers are unique across every endpoint in the process, so a registry
+/// shared by several publications can never see two sessions with the same key.
+static GLOBAL_CONN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(feature = "dev-tls-keylog", not(debug_assertions)))]
+compile_error!(
+    "feature `dev-tls-keylog` writes TLS secrets to disk and is only allowed in debug builds"
+);
 
 // ------------------------------------------------------------------------------------------
 // Errors
@@ -112,6 +148,8 @@ pub enum TransportError {
     Io(String),
     #[error("QUIC connect failed")]
     Connect,
+    #[error("connect did not complete within the connect timeout")]
+    ConnectTimeout,
     #[error("peer certificate does not match the pinned transport identity")]
     PinMismatch,
     #[error("TLS exporter unavailable")]
@@ -129,20 +167,26 @@ pub enum StartupError {
     SslKeyLogFileSet,
 }
 
-/// Release builds refuse to start when `SSLKEYLOGFILE` is set. Debug builds accept it (this module
-/// never installs `KeyLogFile` regardless). Binaries call this first thing in `main`.
+/// Release builds refuse to start when `SSLKEYLOGFILE` or `HM_DEV_TLS_KEYLOG_FILE` is set. Debug
+/// builds accept them (this module never installs `KeyLogFile` regardless). Binaries call this first
+/// thing in `main`.
 pub fn refuse_if_sslkeylogfile_set() -> Result<(), StartupError> {
-    check_sslkeylogfile(
+    check_keylog_env(
         std::env::var_os("SSLKEYLOGFILE").as_deref(),
+        std::env::var_os("HM_DEV_TLS_KEYLOG_FILE").as_deref(),
         !cfg!(debug_assertions),
     )
 }
 
-fn check_sslkeylogfile(value: Option<&std::ffi::OsStr>, release: bool) -> Result<(), StartupError> {
-    match value {
-        Some(_) if release => Err(StartupError::SslKeyLogFileSet),
-        _ => Ok(()),
+fn check_keylog_env(
+    sslkeylogfile: Option<&std::ffi::OsStr>,
+    dev_keylog: Option<&std::ffi::OsStr>,
+    release: bool,
+) -> Result<(), StartupError> {
+    if release && (sslkeylogfile.is_some() || dev_keylog.is_some()) {
+        return Err(StartupError::SslKeyLogFileSet);
     }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------
@@ -272,7 +316,17 @@ pub struct PreAdmissionLimits {
     pub admission_deadline: Duration,
     pub max_preadmission_sessions: usize,
     pub max_per_source: usize,
+    /// Aggregate cap per IPv6 /48 (the /64 bucket is `max_per_source`).
+    pub max_per_v6_48: usize,
     pub max_admitted_sessions: usize,
+    /// Server per-stream receive window (fixed for the connection's life).
+    pub stream_receive_window: u32,
+    /// Server connection-level receive window before admission.
+    pub receive_window: u32,
+    /// Connection-level receive window applied by [`SessionCloser::raise_receive_limits`].
+    pub admitted_receive_window: u32,
+    /// Grace between `SessionCloser::close` and a forced QUIC close.
+    pub close_grace: Duration,
     pub preadmission_bidi_streams: u32,
     pub preadmission_uni_streams: u32,
 }
@@ -289,7 +343,12 @@ impl Default for PreAdmissionLimits {
             admission_deadline: ADMISSION_DEADLINE,
             max_preadmission_sessions: MAX_PREADMISSION_SESSIONS,
             max_per_source: MAX_PREADMISSION_PER_SOURCE,
+            max_per_v6_48: MAX_PREADMISSION_PER_V6_48,
             max_admitted_sessions: MAX_ADMITTED_SESSIONS,
+            stream_receive_window: STREAM_RECEIVE_WINDOW,
+            receive_window: PREADMISSION_RECEIVE_WINDOW,
+            admitted_receive_window: ADMITTED_RECEIVE_WINDOW,
+            close_grace: CLOSE_GRACE,
             preadmission_bidi_streams: PREADMISSION_BIDI_STREAMS,
             preadmission_uni_streams: PREADMISSION_UNI_STREAMS,
         }
@@ -302,6 +361,9 @@ pub(crate) enum SourceKey {
     V4([u8; 4]),
     V6Prefix64([u8; 8]),
 }
+
+/// Coarser IPv6 aggregate (/48).
+type Prefix48 = [u8; 6];
 
 impl SourceKey {
     pub(crate) fn of(ip: IpAddr) -> Self {
@@ -316,6 +378,13 @@ impl SourceKey {
             },
         }
     }
+
+    fn prefix48(self) -> Option<Prefix48> {
+        match self {
+            SourceKey::V4(_) => None,
+            SourceKey::V6Prefix64(o) => Some([o[0], o[1], o[2], o[3], o[4], o[5]]),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -324,17 +393,43 @@ struct LimiterState {
     pre: usize,
     admitted: usize,
     pre_by_source: HashMap<SourceKey, usize>,
+    pre_by_v6_48: HashMap<Prefix48, usize>,
 }
 
-/// Observable counters (no peer data).
+/// Observable counters (no peer data). One counter per refusal reason.
 #[derive(Debug, Default)]
 pub struct TransportCounters {
     pub accepted: AtomicU64,
     pub refused_pending_cap: AtomicU64,
+    /// Aggregate pre-admission pool exhausted.
     pub refused_pool: AtomicU64,
+    /// Per-IPv4 / per-IPv6-/64 cap.
+    pub refused_per_source: AtomicU64,
+    /// Per-IPv6-/48 aggregate cap.
+    pub refused_per_prefix: AtomicU64,
+    /// All Retries sent (pressure + busy source).
     pub retries_sent: AtomicU64,
+    /// Retries forced because the (unvalidated) source already holds slots.
+    pub retries_source_busy: AtomicU64,
     pub handshake_deadline_closes: AtomicU64,
     pub handshake_failures: AtomicU64,
+}
+
+/// Why a pre-admission slot was not granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreRefusal {
+    Pool,
+    PerSource,
+    PerPrefix,
+}
+
+/// What the accept loop does with one `Incoming`.
+pub(crate) enum Decision {
+    /// Send a Retry (never charges any slot).
+    Retry,
+    Refuse(PreRefusal),
+    RefusePending,
+    Accept(PendingGuard, PreAdmissionPermit),
 }
 
 /// Aggregate, per-source and pending counters for one endpoint.
@@ -374,23 +469,75 @@ impl Limiter {
         Some(PendingGuard(self.clone()))
     }
 
-    /// Take a slot in the pre-admission pool (aggregate and per-source).
-    pub(crate) fn try_pre(self: &Arc<Self>, ip: IpAddr) -> Option<PreAdmissionPermit> {
+    /// True when this source (its /64 or IPv4, or its IPv6 /48) already holds any slot.
+    pub(crate) fn source_busy(&self, ip: IpAddr) -> bool {
         let key = SourceKey::of(ip);
+        let s = self.state.lock().unwrap();
+        s.pre_by_source.contains_key(&key)
+            || key
+                .prefix48()
+                .is_some_and(|p| s.pre_by_v6_48.contains_key(&p))
+    }
+
+    /// Take a slot in the pre-admission pool (aggregate, per-source, per-/48).
+    pub(crate) fn try_pre(self: &Arc<Self>, ip: IpAddr) -> Result<PreAdmissionPermit, PreRefusal> {
+        let key = SourceKey::of(ip);
+        let p48 = key.prefix48();
         let mut s = self.state.lock().unwrap();
         if s.pre >= self.limits.max_preadmission_sessions {
-            return None;
+            return Err(PreRefusal::Pool);
         }
         let per = s.pre_by_source.get(&key).copied().unwrap_or(0);
         if per >= self.limits.max_per_source {
-            return None;
+            return Err(PreRefusal::PerSource);
+        }
+        if let Some(p) = p48 {
+            if s.pre_by_v6_48.get(&p).copied().unwrap_or(0) >= self.limits.max_per_v6_48 {
+                return Err(PreRefusal::PerPrefix);
+            }
+            *s.pre_by_v6_48.entry(p).or_insert(0) += 1;
         }
         s.pre += 1;
         s.pre_by_source.insert(key, per + 1);
-        Some(PreAdmissionPermit {
+        Ok(PreAdmissionPermit {
             limiter: self.clone(),
             key,
         })
+    }
+
+    /// Decide what to do with an `Incoming`. Per-source slots are only ever charged to a
+    /// VALIDATED address, except that an unvalidated source whose buckets are empty may take one
+    /// slot; every further unvalidated Initial from a busy source gets a Retry instead, so spoofed
+    /// Initials cannot fill the victim's buckets (a spoofer never completes the Retry).
+    pub(crate) fn decide(self: &Arc<Self>, validated: bool, ip: IpAddr) -> Decision {
+        let c = &self.counters;
+        if !validated {
+            if self.pending_now() >= self.limits.retry_threshold {
+                c.retries_sent.fetch_add(1, Ordering::Relaxed);
+                return Decision::Retry;
+            }
+            if self.source_busy(ip) {
+                c.retries_sent.fetch_add(1, Ordering::Relaxed);
+                c.retries_source_busy.fetch_add(1, Ordering::Relaxed);
+                return Decision::Retry;
+            }
+        }
+        let Some(pending) = self.try_pending() else {
+            c.refused_pending_cap.fetch_add(1, Ordering::Relaxed);
+            return Decision::RefusePending;
+        };
+        match self.try_pre(ip) {
+            Ok(permit) => Decision::Accept(pending, permit),
+            Err(why) => {
+                let counter = match why {
+                    PreRefusal::Pool => &c.refused_pool,
+                    PreRefusal::PerSource => &c.refused_per_source,
+                    PreRefusal::PerPrefix => &c.refused_per_prefix,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                Decision::Refuse(why)
+            }
+        }
     }
 }
 
@@ -439,6 +586,14 @@ impl Drop for PreAdmissionPermit {
                 s.pre_by_source.remove(&self.key);
             }
         }
+        if let Some(p) = self.key.prefix48() {
+            if let Some(n) = s.pre_by_v6_48.get_mut(&p) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    s.pre_by_v6_48.remove(&p);
+                }
+            }
+        }
     }
 }
 
@@ -469,16 +624,76 @@ impl fmt::Debug for AdmittedPermit {
 // ------------------------------------------------------------------------------------------
 
 /// Cloneable handle that can close the connection with an application code and a FIXED reason.
+///
+/// `close` signals cancellation immediately (see [`SessionCloser::cancelled`]) and force-closes the
+/// QUIC connection after a short grace, so a peer that never reacts to the WebTransport close
+/// capsule cannot keep receiving media.
 #[derive(Clone)]
 pub struct SessionCloser {
     session: web_transport::Session,
     conn: quinn::Connection,
+    mode: TransportMode,
+    grace: Duration,
+    admitted_receive_window: u32,
+    cancel: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl SessionCloser {
+    fn new(
+        session: web_transport::Session,
+        conn: quinn::Connection,
+        mode: TransportMode,
+        grace: Duration,
+        admitted_receive_window: u32,
+    ) -> Self {
+        Self {
+            session,
+            conn,
+            mode,
+            grace,
+            admitted_receive_window,
+            cancel: Arc::new(tokio::sync::watch::channel(false).0),
+        }
+    }
+
     /// Close with an application code. `reason` is `'static` so only fixed tokens can be sent (R14).
+    /// Signals [`cancelled`](Self::cancelled) at once; the WebTransport capsule is sent, and the
+    /// connection is force-closed after the configured grace if the peer has not gone away.
     pub fn close(&self, code: u32, reason: &'static str) {
+        self.cancel.send_replace(true);
         self.session.close(code, reason);
+        if self.mode == TransportMode::RawQuic {
+            // `Session::close` already closed the QUIC connection in raw mode.
+            return;
+        }
+        let wire = quinn::VarInt::try_from(web_transport_quinn::proto::error_to_http3(code))
+            .unwrap_or(quinn::VarInt::from_u32(0));
+        let conn = self.conn.clone();
+        let grace = self.grace;
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn(async move {
+                    tokio::time::sleep(grace).await;
+                    conn.close(wire, reason.as_bytes());
+                });
+            }
+            Err(_) => conn.close(wire, reason.as_bytes()),
+        }
+    }
+
+    /// Resolves once `close` has been called on any clone, or the QUIC connection is gone. Per
+    /// session tasks `select!` on this to stop serving media immediately.
+    pub async fn cancelled(&self) {
+        let mut rx = self.cancel.subscribe();
+        tokio::select! {
+            _ = rx.wait_for(|v| *v) => {}
+            _ = self.conn.closed() => {}
+        }
+    }
+
+    /// True once `close` was called or the connection has closed.
+    pub fn is_closing(&self) -> bool {
+        *self.cancel.borrow() || self.conn.close_reason().is_some()
     }
 
     /// Raise the peer-opened stream limits after admission (pre-admission limits are small).
@@ -487,6 +702,14 @@ impl SessionCloser {
             .set_max_concurrent_bi_streams(quinn::VarInt::from_u32(bidi));
         self.conn
             .set_max_concurrent_uni_streams(quinn::VarInt::from_u32(uni));
+    }
+
+    /// Raise the connection-level receive window from the small pre-admission value to the
+    /// admitted value (`PreAdmissionLimits::admitted_receive_window`, default 1 MiB). The
+    /// per-stream window stays at its fixed 64 KiB (quinn cannot change it per connection).
+    pub fn raise_receive_limits(&self) {
+        self.conn
+            .set_receive_window(quinn::VarInt::from_u32(self.admitted_receive_window));
     }
 }
 
@@ -502,6 +725,17 @@ impl fmt::Debug for SessionCloser {
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Server transport config: pre-admission stream limits and EXPLICIT receive windows (quinn's
+/// defaults are 1.25 MB per stream and an unbounded connection window).
+pub(crate) fn server_transport_config(limits: &PreAdmissionLimits) -> quinn::TransportConfig {
+    let mut t = transport_config();
+    t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(limits.preadmission_bidi_streams));
+    t.max_concurrent_uni_streams(quinn::VarInt::from_u32(limits.preadmission_uni_streams));
+    t.stream_receive_window(quinn::VarInt::from_u32(limits.stream_receive_window));
+    t.receive_window(quinn::VarInt::from_u32(limits.receive_window));
+    t
 }
 
 fn transport_config() -> quinn::TransportConfig {
@@ -617,7 +851,7 @@ pub struct AcceptedSession {
     pub transport: TransportMode,
     pub binding: ChannelBinding,
     pub remote: SocketAddr,
-    /// Monotonic per-endpoint connection sequence number.
+    /// Connection sequence number, unique across every endpoint in this process.
     pub conn_seq: u64,
     /// Admission deadline for NF-2 (`Incoming` time + `admission_deadline`).
     pub deadline: Instant,
@@ -639,7 +873,6 @@ struct ServerShared {
     limiter: Arc<Limiter>,
     limits: PreAdmissionLimits,
     identity: TransportIdentity,
-    seq: AtomicU64,
 }
 
 /// Owned QUIC server endpoint (both ALPNs) with bounded pre-admission resources.
@@ -665,11 +898,7 @@ impl ServerEndpoint {
         let quic_tls = QuicServerConfig::try_from(tls)
             .map_err(|_| TransportError::Config("TLS config unusable for QUIC"))?;
 
-        let mut transport = transport_config();
-        transport
-            .max_concurrent_bidi_streams(quinn::VarInt::from_u32(limits.preadmission_bidi_streams));
-        transport
-            .max_concurrent_uni_streams(quinn::VarInt::from_u32(limits.preadmission_uni_streams));
+        let transport = server_transport_config(&limits);
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
         server_config.transport_config(Arc::new(transport));
         server_config.max_incoming(limits.max_incoming);
@@ -686,7 +915,6 @@ impl ServerEndpoint {
             limiter: Limiter::new(limits.clone()),
             limits,
             identity,
-            seq: AtomicU64::new(0),
         });
         let (tx, rx) = mpsc::channel(shared.limits.max_preadmission_sessions.max(1));
         let task = tokio::spawn(accept_loop(endpoint.clone(), shared.clone(), tx));
@@ -761,36 +989,23 @@ fn on_incoming(
     let limiter = &shared.limiter;
     let remote = incoming.remote_address();
 
-    // Retry before spending any per-connection state, when under handshake pressure.
-    if !incoming.remote_address_validated()
-        && limiter.pending_now() >= shared.limits.retry_threshold
-    {
-        match incoming.retry() {
-            Ok(()) => {
-                limiter
-                    .counters
-                    .retries_sent
-                    .fetch_add(1, Ordering::Relaxed);
+    let (pending, permit) = match limiter.decide(incoming.remote_address_validated(), remote.ip()) {
+        Decision::Retry => {
+            if let Err(e) = incoming.retry() {
+                e.into_incoming().refuse();
             }
-            Err(e) => e.into_incoming().refuse(),
+            return;
         }
-        return;
-    }
-    let Some(pending) = limiter.try_pending() else {
-        limiter
-            .counters
-            .refused_pending_cap
-            .fetch_add(1, Ordering::Relaxed);
-        incoming.refuse();
-        return;
-    };
-    let Some(permit) = limiter.try_pre(remote.ip()) else {
-        limiter
-            .counters
-            .refused_pool
-            .fetch_add(1, Ordering::Relaxed);
-        incoming.refuse();
-        return;
+        Decision::Refuse(why) => {
+            tracing::debug!(?why, "refusing incoming connection");
+            incoming.refuse();
+            return;
+        }
+        Decision::RefusePending => {
+            incoming.refuse();
+            return;
+        }
+        Decision::Accept(pending, permit) => (pending, permit),
     };
     let Ok(connecting) = incoming.accept() else {
         return;
@@ -810,15 +1025,18 @@ fn on_incoming(
                     .accepted
                     .fetch_add(1, Ordering::Relaxed);
                 let accepted = AcceptedSession {
-                    closer: SessionCloser {
-                        session: h.session.clone(),
-                        conn: h.conn,
-                    },
+                    closer: SessionCloser::new(
+                        h.session.clone(),
+                        h.conn,
+                        h.binding.mode,
+                        shared.limits.close_grace,
+                        shared.limits.admitted_receive_window,
+                    ),
                     session: h.session,
                     transport: h.binding.mode,
                     binding: h.binding,
                     remote,
-                    conn_seq: shared.seq.fetch_add(1, Ordering::Relaxed),
+                    conn_seq: GLOBAL_CONN_SEQ.fetch_add(1, Ordering::Relaxed),
                     deadline: started + shared.limits.admission_deadline,
                     permit,
                 };
@@ -954,6 +1172,7 @@ pub struct ClientEndpoint {
     tls: Arc<rustls::ClientConfig>,
     transport: Arc<quinn::TransportConfig>,
     ipv6: bool,
+    connect_timeout: Duration,
     /// `Some` for pinned endpoints. `None` only for the test-only unpinned constructor.
     expected: Option<TransportIdentity>,
 }
@@ -990,12 +1209,26 @@ impl ClientEndpoint {
             tls: Arc::new(tls),
             transport: Arc::new(transport_config()),
             ipv6,
+            connect_timeout: CONNECT_TIMEOUT,
             expected,
         })
     }
 
+    /// Bound QUIC + TLS + CONNECT + exporter (default [`CONNECT_TIMEOUT`], an engineering default).
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
     /// Connect to `url` (`https://` = WebTransport/h3, `moqt://` = raw QUIC).
     pub async fn connect(&self, url: &Url) -> Result<PinnedConnection, TransportError> {
+        match tokio::time::timeout(self.connect_timeout, self.connect_inner(url)).await {
+            Ok(r) => r,
+            Err(_) => Err(TransportError::ConnectTimeout),
+        }
+    }
+
+    async fn connect_inner(&self, url: &Url) -> Result<PinnedConnection, TransportError> {
         let (alpn, mode) = match url.scheme() {
             "https" => (WT_ALPN.to_vec(), TransportMode::WebTransport),
             "moqt" => (moq_transport::setup::ALPN.to_vec(), TransportMode::RawQuic),
@@ -1053,10 +1286,13 @@ impl ClientEndpoint {
         };
         let session = web_transport::Session::from(session);
         Ok(PinnedConnection {
-            closer: SessionCloser {
-                session: session.clone(),
+            closer: SessionCloser::new(
+                session.clone(),
                 conn,
-            },
+                mode,
+                CLOSE_GRACE,
+                ADMITTED_RECEIVE_WINDOW,
+            ),
             session,
             transport: mode,
             binding,
@@ -1185,12 +1421,15 @@ mod tests {
     #[test]
     fn sslkeylogfile_release_refusal() {
         use std::ffi::OsStr;
-        assert!(check_sslkeylogfile(None, true).is_ok());
-        assert!(check_sslkeylogfile(Some(OsStr::new("/x")), false).is_ok());
-        assert!(matches!(
-            check_sslkeylogfile(Some(OsStr::new("/x")), true),
-            Err(StartupError::SslKeyLogFileSet)
-        ));
+        let x = Some(OsStr::new("/x"));
+        assert!(check_keylog_env(None, None, true).is_ok());
+        assert!(check_keylog_env(x, x, false).is_ok());
+        for (a, b) in [(x, None), (None, x), (x, x)] {
+            assert!(matches!(
+                check_keylog_env(a, b, true),
+                Err(StartupError::SslKeyLogFileSet)
+            ));
+        }
     }
 
     #[cfg(not(feature = "dev-tls-keylog"))]
@@ -1234,11 +1473,11 @@ mod tests {
         let l = Limiter::new(limits);
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let b: IpAddr = "10.0.0.2".parse().unwrap();
-        let p1 = l.try_pre(a).unwrap();
-        let p2 = l.try_pre(a).unwrap();
-        assert!(l.try_pre(a).is_none(), "per-IPv4 cap");
-        let p3 = l.try_pre(b).unwrap();
-        assert!(l.try_pre(b).is_none(), "aggregate pre-admission cap");
+        let p1 = l.try_pre(a).ok().unwrap();
+        let p2 = l.try_pre(a).ok().unwrap();
+        assert!(l.try_pre(a).is_err(), "per-IPv4 cap");
+        let p3 = l.try_pre(b).ok().unwrap();
+        assert!(l.try_pre(b).is_err(), "aggregate pre-admission cap");
         // Admitting moves a slot out of the pre pool without consuming another pre slot.
         let adm = p1.admit().unwrap();
         assert_eq!(l.pre_now(), 2);
@@ -1246,7 +1485,7 @@ mod tests {
         // A full admitted pool does not consume or block pre-admission accounting beyond the permit.
         assert!(p2.admit().is_err(), "admitted pool exhausted -> Overload");
         assert_eq!(l.pre_now(), 1, "failed admit released its pre slot");
-        let _p4 = l.try_pre(a).unwrap();
+        let _p4 = l.try_pre(a).ok().unwrap();
         drop(adm);
         assert_eq!(l.admitted_now(), 0);
         drop(p3);
@@ -1257,8 +1496,8 @@ mod tests {
             max_per_source: 1,
             ..Default::default()
         });
-        let _x = l2.try_pre(v6a).unwrap();
-        assert!(l2.try_pre(v6b).is_none(), "same /64 shares one bucket");
+        let _x = l2.try_pre(v6a).ok().unwrap();
+        assert!(l2.try_pre(v6b).is_err(), "same /64 shares one bucket");
     }
 
     #[test]
@@ -1362,7 +1601,14 @@ mod tests {
     }
 
     async fn stalled_client(addr: SocketAddr) -> Result<(quinn::Endpoint, quinn::Connection), ()> {
-        let cfg = raw_cfg(Arc::new(insecure::AcceptAnyCert(provider())), WT_ALPN);
+        raw_client(addr, WT_ALPN).await
+    }
+
+    async fn raw_client(
+        addr: SocketAddr,
+        alpn: &[u8],
+    ) -> Result<(quinn::Endpoint, quinn::Connection), ()> {
+        let cfg = raw_cfg(Arc::new(insecure::AcceptAnyCert(provider())), alpn);
         let ep = quinn::Endpoint::client(loopback()).unwrap();
         let c = ep
             .connect_with(cfg, addr, "127.0.0.1")
@@ -1541,5 +1787,427 @@ mod tests {
             held.len()
         );
         assert!(server.pending_handshakes() <= 2);
+    }
+
+    fn wt_request(addr: SocketAddr) -> web_transport_quinn::proto::ConnectRequest {
+        web_transport_quinn::proto::ConnectRequest::new(url(addr, "https"))
+            .with_protocol(MOQT_PROTOCOL)
+    }
+
+    #[test]
+    fn receive_windows_are_configured() {
+        let l = PreAdmissionLimits::default();
+        assert_eq!(l.stream_receive_window, 64 * 1024);
+        assert_eq!(l.receive_window, 256 * 1024);
+        assert_eq!(l.admitted_receive_window, 1024 * 1024);
+        let dbg = format!("{:?}", server_transport_config(&l));
+        assert!(dbg.contains("stream_receive_window: 65536,"), "{dbg}");
+        assert!(dbg.contains(" receive_window: 262144,"), "{dbg}");
+        // The client keeps quinn's media-friendly defaults (it receives the media).
+        let cdbg = format!("{:?}", transport_config());
+        assert!(!cdbg.contains(" receive_window: 262144,"), "{cdbg}");
+    }
+
+    #[tokio::test]
+    async fn unadmitted_peer_is_flow_controlled_until_receive_window_raised() {
+        let (c, k, _id) = fixture("rwnd");
+        let limits = PreAdmissionLimits {
+            handshake_deadline: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let mut server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        let (_ep, conn) = raw_client(server.local_addr(), WT_ALPN).await.unwrap();
+        let (ws, acc) = tokio::join!(
+            web_transport_quinn::Session::connect(conn.clone(), wt_request(server.local_addr())),
+            server.accept()
+        );
+        let _ws = ws.unwrap();
+        let acc = acc.unwrap();
+
+        // One stream the server never reads: the write blocks near the 64 KiB stream window.
+        let mut one = conn.open_uni().await.unwrap();
+        let mut written = 0usize;
+        let chunk = vec![0u8; 8 * 1024];
+        while written < 1024 * 1024 {
+            match tokio::time::timeout(Duration::from_millis(300), one.write(&chunk)).await {
+                Ok(Ok(n)) => written += n,
+                _ => break,
+            }
+        }
+        assert!(
+            written >= 32 * 1024 && written <= STREAM_RECEIVE_WINDOW as usize + 16 * 1024,
+            "a single unread stream must stall near the stream window, wrote {written}"
+        );
+
+        // Many streams: bounded by the 256 KiB connection window until it is raised.
+        acc.closer
+            .raise_stream_limits(ADMITTED_STREAMS, ADMITTED_STREAMS);
+        let total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..10 {
+            let mut s = conn.open_uni().await.unwrap();
+            let total = total.clone();
+            tokio::spawn(async move {
+                let chunk = vec![0u8; 8 * 1024];
+                while let Ok(n) = s.write(&chunk).await {
+                    total.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = total.load(Ordering::SeqCst) + written;
+        assert!(
+            before <= PREADMISSION_RECEIVE_WINDOW as usize + 32 * 1024,
+            "pre-admission connection window exceeded: {before}"
+        );
+        acc.closer.raise_receive_limits();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = total.load(Ordering::SeqCst) + written;
+        assert!(
+            after > before + 128 * 1024 && after <= 11 * STREAM_RECEIVE_WINDOW as usize + 64 * 1024,
+            "raising the window must admit more data (bounded by per-stream windows): {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn spoofed_initials_do_not_lock_out_source() {
+        let l = Limiter::new(PreAdmissionLimits {
+            max_per_source: 2,
+            retry_threshold: 1000,
+            ..Default::default()
+        });
+        let victim: IpAddr = "203.0.113.7".parse().unwrap();
+        let mut held = Vec::new();
+        let mut retries = 0;
+        // 50 spoofed (never-validated) Initials claiming to come from the victim.
+        for _ in 0..50 {
+            match l.decide(false, victim) {
+                Decision::Accept(p, m) => held.push((p, m)),
+                Decision::Retry => retries += 1,
+                _ => panic!("unexpected refusal for an unvalidated source"),
+            }
+        }
+        assert_eq!(held.len(), 1, "spoofing charges at most one slot");
+        assert_eq!(retries, 49);
+        assert_eq!(l.counters.retries_source_busy.load(Ordering::Relaxed), 49);
+        // The victim's real, Retry-validated connection still gets in.
+        assert!(matches!(l.decide(true, victim), Decision::Accept(..)));
+    }
+
+    #[test]
+    fn ipv6_48_aggregation_and_per_reason_counters() {
+        let l = Limiter::new(PreAdmissionLimits {
+            max_per_source: 2,
+            max_per_v6_48: 3,
+            max_preadmission_sessions: 7,
+            ..Default::default()
+        });
+        let a1: IpAddr = "2001:db8:1:1::1".parse().unwrap();
+        let a2: IpAddr = "2001:db8:1:1::2".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let other48: IpAddr = "2001:db8:2:1::1".parse().unwrap();
+        let _p1 = l.try_pre(a1).ok().unwrap();
+        let _p2 = l.try_pre(a2).ok().unwrap(); // same /64 as a1
+        assert_eq!(l.try_pre(a1).err(), Some(PreRefusal::PerSource));
+        let _p3 = l.try_pre(b).ok().unwrap(); // third slot in the /48
+        assert_eq!(
+            l.try_pre(c).err(),
+            Some(PreRefusal::PerPrefix),
+            "/48 aggregate"
+        );
+        let _p4 = l.try_pre(other48).ok().unwrap(); // another /48 is unaffected
+        let _p5 = l.try_pre("10.0.0.1".parse().unwrap()).ok().unwrap();
+        // Per-reason counters through `decide`.
+        assert!(matches!(
+            l.decide(true, a1),
+            Decision::Refuse(PreRefusal::PerSource)
+        ));
+        assert!(matches!(
+            l.decide(true, c),
+            Decision::Refuse(PreRefusal::PerPrefix)
+        ));
+        let _p6 = l.try_pre("10.0.0.2".parse().unwrap()).ok().unwrap();
+        let _p7 = l.try_pre("10.0.0.4".parse().unwrap()).ok().unwrap();
+        assert_eq!(
+            l.try_pre("10.0.0.5".parse().unwrap()).err(),
+            Some(PreRefusal::Pool)
+        );
+        assert!(matches!(
+            l.decide(true, "10.0.0.3".parse().unwrap()),
+            Decision::Refuse(PreRefusal::Pool)
+        ));
+        let n = &l.counters;
+        assert_eq!(n.refused_per_source.load(Ordering::Relaxed), 1);
+        assert_eq!(n.refused_per_prefix.load(Ordering::Relaxed), 1);
+        assert_eq!(n.refused_pool.load(Ordering::Relaxed), 1);
+        // IPv4-mapped IPv6 shares the IPv4 bucket and has no /48.
+        assert_eq!(
+            SourceKey::of("::ffff:10.0.0.1".parse().unwrap()).prefix48(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_source_gets_a_real_retry_then_connects() {
+        let (c, k, _id) = fixture("busy");
+        let server = ServerEndpoint::bind(loopback(), &c, &k, Default::default()).unwrap();
+        let first = stalled_client(server.local_addr()).await.unwrap();
+        // Same source IP, bucket non-empty: the second (unvalidated) Initial is answered with Retry,
+        // the client returns validated, and the connection then succeeds.
+        let second = stalled_client(server.local_addr()).await;
+        assert!(second.is_ok(), "Retry must be transparent to a real client");
+        assert!(
+            server
+                .counters()
+                .retries_source_busy
+                .load(Ordering::Relaxed)
+                >= 1
+        );
+        drop(first);
+    }
+
+    #[tokio::test]
+    async fn conn_seq_is_unique_across_endpoints() {
+        let (c1, k1, id1) = fixture("seq1");
+        let (c2, k2, id2) = fixture("seq2");
+        let mut s1 = ServerEndpoint::bind(loopback(), &c1, &k1, Default::default()).unwrap();
+        let mut s2 = ServerEndpoint::bind(loopback(), &c2, &k2, Default::default()).unwrap();
+        let (u1, u2) = (url(s1.local_addr(), "https"), url(s2.local_addr(), "https"));
+        let (cl1, cl2) = (
+            ClientEndpoint::new_pinned(id1).unwrap(),
+            ClientEndpoint::new_pinned(id2).unwrap(),
+        );
+        let (_p1, a1) = tokio::join!(cl1.connect(&u1), s1.accept());
+        let (_p2, a2) = tokio::join!(cl2.connect(&u2), s2.accept());
+        assert_ne!(a1.unwrap().conn_seq, a2.unwrap().conn_seq);
+    }
+
+    #[tokio::test]
+    async fn client_connect_times_out_when_server_never_answers_connect() {
+        let (c, k, id) = fixture("ctimeout");
+        let (chain, key) = load_pem(&c, &k).unwrap();
+        let tls = server_tls_config(chain, key).unwrap();
+        let sc =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let ep = quinn::Endpoint::server(sc, loopback()).unwrap();
+        let addr = ep.local_addr().unwrap();
+        // Completes TLS, then never speaks HTTP/3.
+        let held = tokio::spawn(async move {
+            let mut keep = Vec::new();
+            while let Some(inc) = ep.accept().await {
+                if let Ok(c) = inc.await {
+                    keep.push(c);
+                }
+            }
+        });
+        let client = ClientEndpoint::new_pinned(id)
+            .unwrap()
+            .with_connect_timeout(Duration::from_millis(500));
+        let t0 = Instant::now();
+        let err = client.connect(&url(addr, "https")).await.unwrap_err();
+        assert!(matches!(err, TransportError::ConnectTimeout), "{err:?}");
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn preadmission_overload_surfaces_as_a_connect_error() {
+        let (c, k, id) = fixture("overload");
+        let limits = PreAdmissionLimits {
+            max_preadmission_sessions: 1,
+            handshake_deadline: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        let _holder = stalled_client(server.local_addr()).await.unwrap();
+        let client = ClientEndpoint::new_pinned(id).unwrap();
+        let err = client
+            .connect(&url(server.local_addr(), "https"))
+            .await
+            .unwrap_err();
+        // quinn reports a refused handshake only as a connection failure: typed as `Connect`,
+        // which callers treat as transport loss (retryable).
+        assert!(matches!(err, TransportError::Connect), "{err:?}");
+        assert!(server.counters().refused_pool.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_works_when_available() {
+        let (c, k, id) = fixture("v6");
+        let addr: SocketAddr = "[::1]:0".parse().unwrap();
+        let mut server = match ServerEndpoint::bind(addr, &c, &k, Default::default()) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("skipping: no IPv6 loopback in this sandbox");
+                return;
+            }
+        };
+        let client = ClientEndpoint::new_pinned(id).unwrap();
+        let u = Url::parse(&format!("https://[::1]:{}", server.local_addr().port())).unwrap();
+        let (pc, acc) = tokio::join!(client.connect(&u), server.accept());
+        let (pc, acc) = (pc.unwrap(), acc.unwrap());
+        assert_eq!(pc.binding.exporter, acc.binding.exporter);
+        assert!(acc.remote.is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn client_resumption_disabled_even_if_server_offers_tickets() {
+        let (c, k, id) = fixture("tickets");
+        let (chain, key) = load_pem(&c, &k).unwrap();
+        let mut tls = server_tls_config(chain, key).unwrap();
+        tls.send_tls13_tickets = 2;
+        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(32);
+        let sc =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let ep = quinn::Endpoint::server(sc, loopback()).unwrap();
+        let addr = ep.local_addr().unwrap();
+        let acceptor = tokio::spawn(async move {
+            let mut keep = Vec::new();
+            while let Some(inc) = ep.accept().await {
+                if let Ok(c) = inc.await {
+                    keep.push(c);
+                }
+            }
+        });
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verifier = Arc::new(CountingVerifier {
+            inner: PinnedFingerprintVerifier::new(id, provider()),
+            calls: calls.clone(),
+        });
+        let cfg = raw_cfg(verifier, WT_ALPN);
+        let cep = quinn::Endpoint::client(loopback()).unwrap();
+        for n in 1..=3usize {
+            let conn = cep
+                .connect_with(cfg.clone(), addr, "127.0.0.1")
+                .unwrap()
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await; // let tickets arrive
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                n,
+                "verifier must run every time"
+            );
+            conn.close(0u32.into(), b"done");
+        }
+        acceptor.abort();
+    }
+
+    async fn revoke_case(scheme: &str) {
+        let (c, k, _id) = fixture(&format!("revoke-{scheme}"));
+        let limits = PreAdmissionLimits {
+            close_grace: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let mut server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        let alpn: &[u8] = if scheme == "https" {
+            WT_ALPN
+        } else {
+            moq_transport::setup::ALPN
+        };
+        // A raw client that never reads, never reacts to the close capsule.
+        let (_ep, conn) = raw_client(server.local_addr(), alpn).await.unwrap();
+        let (_ws, acc) = if scheme == "https" {
+            let (ws, acc) = tokio::join!(
+                web_transport_quinn::Session::connect(
+                    conn.clone(),
+                    wt_request(server.local_addr())
+                ),
+                server.accept()
+            );
+            (Some(ws.unwrap()), acc.unwrap())
+        } else {
+            (None, server.accept().await.unwrap())
+        };
+        assert!(!acc.closer.is_closing());
+        let t0 = Instant::now();
+        acc.closer.close(0x4147, "hm-admission/policy-changed");
+        tokio::time::timeout(Duration::from_millis(100), acc.closer.cancelled())
+            .await
+            .expect("cancellation is signalled at once");
+        assert!(acc.closer.is_closing());
+        tokio::time::timeout(Duration::from_secs(2), acc.session.closed())
+            .await
+            .expect("connection is force-closed after the grace");
+        assert!(
+            t0.elapsed() < Duration::from_millis(600),
+            "{scheme}: closed after {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_noncooperative_viewer_webtransport() {
+        revoke_case("https").await;
+    }
+
+    #[tokio::test]
+    async fn revoke_noncooperative_viewer_raw_quic() {
+        revoke_case("moqt").await;
+    }
+
+    // ---- key logging: child-process tests (no in-process env mutation) ----
+
+    #[tokio::test]
+    async fn keylog_child_conn() {
+        if std::env::var_os("NF1_UNIT_CHILD").is_none() {
+            return;
+        }
+        let (_pc, _acc, _srv) = pair("keylog-child", "https").await;
+        println!("NF1_UNIT_CHILD_DONE");
+    }
+
+    fn run_child(envs: &[(&str, &std::path::Path)]) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "quic_transport::tests::keylog_child_conn",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("NF1_UNIT_CHILD", "1");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let so = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && so.contains("NF1_UNIT_CHILD_DONE"),
+            "{so}"
+        );
+    }
+
+    #[cfg(feature = "dev-tls-keylog")]
+    #[test]
+    fn dev_keylog_writes_only_with_its_own_env_var() {
+        let dir = std::env::temp_dir();
+        let with = dir.join(format!("nf1-devkl-with-{}.txt", std::process::id()));
+        let ssl = dir.join(format!("nf1-devkl-ssl-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&with);
+        let _ = std::fs::remove_file(&ssl);
+        run_child(&[("HM_DEV_TLS_KEYLOG_FILE", &with)]);
+        assert!(
+            std::fs::metadata(&with)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false),
+            "feature + HM_DEV_TLS_KEYLOG_FILE must write a key log"
+        );
+        run_child(&[("SSLKEYLOGFILE", &ssl)]);
+        assert!(
+            !ssl.exists(),
+            "SSLKEYLOGFILE is never honoured, even with the feature"
+        );
+    }
+
+    #[cfg(not(feature = "dev-tls-keylog"))]
+    #[test]
+    fn dev_keylog_env_is_ignored_without_the_feature() {
+        let dir = std::env::temp_dir();
+        let with = dir.join(format!("nf1-devkl-off-{}.txt", std::process::id()));
+        let ssl = dir.join(format!("nf1-devkl-off-ssl-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&with);
+        let _ = std::fs::remove_file(&ssl);
+        run_child(&[("HM_DEV_TLS_KEYLOG_FILE", &with), ("SSLKEYLOGFILE", &ssl)]);
+        assert!(!with.exists() && !ssl.exists());
     }
 }

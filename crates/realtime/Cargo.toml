@@ -1,13 +1,12 @@
 [package]
 name = "holochain-moq-realtime"
-description = "Realtime (ephemeral) data-plane abstraction. Wraps MoQ-over-QUIC behind a small RealtimeTransport trait so the rest of the system does not depend on moq-transport/moq-native-ietf directly."
+description = "Realtime (ephemeral) data-plane abstraction. Owns the QUIC/WebTransport endpoint (quinn, rustls, web-transport-quinn) and runs MoQ (moq-transport) over it, behind a small transport trait so the rest of the system does not depend on those crates directly."
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 moq-transport = { workspace = true }
-moq-native-ietf = { workspace = true }
 # Stage 15.2: to read/write the application close code that marks a refused admission.
 web-transport = { workspace = true }
 web-transport-quinn = { workspace = true }
@@ -34,6 +33,8 @@ test-insecure = []
 dev-tls-keylog = []
 
 [dev-dependencies]
+# Only tests/nf0_transport_evidence.rs uses moq-native-ietf (it is the evidence baseline).
+moq-native-ietf = { workspace = true }
 # Integration tests under tests/ need the test-only unpinned constructor.
 holochain-moq-realtime = { path = ".", features = ["test-insecure"] }
 tracing-subscriber = { workspace = true }
