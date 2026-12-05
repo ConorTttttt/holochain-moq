@@ -22,6 +22,7 @@
 //! `holochain_moq_protocol`, and is where the two are wired together.
 
 pub mod directory;
+pub mod discovery_retry;
 pub mod error;
 pub mod memory;
 pub mod node;
@@ -31,6 +32,7 @@ pub mod session;
 pub mod social;
 
 pub use directory::PeerDirectory;
+pub use discovery_retry::{retry_discovery, DiscoveryRetryError, DiscoveryRetryPolicy};
 pub use error::{BoxError, DirectoryError, NodeError};
 pub use memory::InMemoryPeerDirectory;
 pub use node::{AdmissionProof, PathConnection, RealtimeNode};
