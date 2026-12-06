@@ -326,10 +326,56 @@ async function main() {
     await discover(viewer, id, false);
   }
 
+  // Exercise both conductors on the social DNA before starting public media QA.
+  // The separate directory DNA still has its own discovery assertion and deadline.
+  await check('cross-conductor verified follow', verifyFollow);
+
+  const displayName = 'Alice Live QA';
+  let profileAction;
+  await check('publisher local profile write', async () => {
+    const profile = await expectStatus(publisher, '/social/profile', 200, {
+      method: 'POST', body: { display_name: displayName, bio: 'Synthetic two-conductor QA', avatar_url: null },
+    });
+    assert.ok(profile?.agent === alice && profile?.display_name === displayName && profile?.action_hash,
+      'publisher did not return the authored profile');
+    profileAction = profile.action_hash;
+  });
+  await check('cross-conductor profile discovery', async () => {
+    assert.ok(profileAction, 'publisher profile write did not return an action');
+    const samples = { missing: 0, nonmatching: 0, requestTimeouts: 0, otherResponses: {} };
+    try {
+      await until('published profile on the viewer conductor', async () => {
+        let result;
+        try {
+          result = await api(viewer, `/social/profiles/${alice}`);
+        } catch (error) {
+          if (error.name !== 'TimeoutError') throw error;
+          samples.requestTimeouts++;
+          return false;
+        }
+        if (result.status !== 200) {
+          samples.otherResponses[result.status] = (samples.otherResponses[result.status] ?? 0) + 1;
+          return false;
+        }
+        if (!result.json) {
+          samples.missing++;
+          return false;
+        }
+        const profile = result.json;
+        const matches = profile.agent === alice && profile.action_hash === profileAction && profile.display_name === displayName;
+        if (!matches) samples.nonmatching++;
+        return matches;
+      }, 75_000);
+    } finally {
+      writeEvidence('profile-discovery.json', JSON.stringify(samples, null, 2));
+    }
+  });
+
   const title = 'Live QA Public AV1';
   const publicId = await share('public', title);
-  await check('cross-conductor session discovery', () => discover(viewer, publicId));
-  await check('public admission and independent simultaneous subscribers', async () => {
+  const subscribersCheck = 'public admission and independent simultaneous subscribers';
+  const ownershipCheck = 'watch token ownership and isolation';
+  async function verifyPublicSubscribers() {
     const firstGrant = await watch(viewer, publicId);
     let secondGrant;
     try {
@@ -338,7 +384,7 @@ async function main() {
       const secondVideo = openVideo(second, secondGrant.token);
       await until('both subscribers receive AV1 keyframes and media', () =>
         [firstVideo, secondVideo].every(s => s.opened && s.frames >= 3 && s.keys > 0));
-      await check('watch token ownership and isolation', async () => {
+      await check(ownershipCheck, async () => {
         assert.ok(firstGrant.token !== secondGrant.token, 'independent watches must have distinct credentials');
         assert.ok(!Object.hasOwn(await expectStatus(viewer, '/state', 200), 'watch_token'));
         await stop(viewer, firstGrant, 401, '');
@@ -353,7 +399,16 @@ async function main() {
       await stop(viewer, firstGrant);
       if (secondGrant) await stop(second, secondGrant);
     }
-  });
+  }
+  const discovered = await check('cross-conductor session discovery', () => discover(viewer, publicId));
+  if (discovered) {
+    await check(subscribersCheck, verifyPublicSubscribers);
+  } else {
+    results.push({ check: subscribersCheck, result: 'SKIP', detail: 'Public session discovery failed' });
+  }
+  if (!results.some(result => result.check === ownershipCheck)) {
+    results.push({ check: ownershipCheck, result: 'SKIP', detail: 'Public subscribers did not reach live media' });
+  }
 
   const vitePort = await port();
   const ui = local(vitePort);
@@ -585,50 +640,6 @@ async function main() {
       }
     } finally {
       await check('remove admitted invite-only broadcast', () => stopShare(id));
-    }
-  });
-  await check('cross-conductor verified follow', verifyFollow);
-
-  // The follow check exercises both conductors on the social DNA before the
-  // profile fixture starts its separate bounded propagation check.
-  const displayName = 'Alice Live QA';
-  let profileAction;
-  await check('publisher local profile write', async () => {
-    const profile = await expectStatus(publisher, '/social/profile', 200, {
-      method: 'POST', body: { display_name: displayName, bio: 'Synthetic two-conductor QA', avatar_url: null },
-    });
-    assert.ok(profile?.agent === alice && profile?.display_name === displayName && profile?.action_hash,
-      'publisher did not return the authored profile');
-    profileAction = profile.action_hash;
-  });
-  await check('cross-conductor profile discovery', async () => {
-    assert.ok(profileAction, 'publisher profile write did not return an action');
-    const samples = { missing: 0, nonmatching: 0, requestTimeouts: 0, otherResponses: {} };
-    try {
-      await until('published profile on the viewer conductor', async () => {
-        let result;
-        try {
-          result = await api(viewer, `/social/profiles/${alice}`);
-        } catch (error) {
-          if (error.name !== 'TimeoutError') throw error;
-          samples.requestTimeouts++;
-          return false;
-        }
-        if (result.status !== 200) {
-          samples.otherResponses[result.status] = (samples.otherResponses[result.status] ?? 0) + 1;
-          return false;
-        }
-        if (!result.json) {
-          samples.missing++;
-          return false;
-        }
-        const profile = result.json;
-        const matches = profile.agent === alice && profile.action_hash === profileAction && profile.display_name === displayName;
-        if (!matches) samples.nonmatching++;
-        return matches;
-      }, 75_000);
-    } finally {
-      writeEvidence('profile-discovery.json', JSON.stringify(samples, null, 2));
     }
   });
 }
