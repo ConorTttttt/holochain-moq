@@ -11,7 +11,7 @@ copied from the real signatures; if they differ from the code, the code wins.
 |---|---|---|
 | `crates/realtime/src/{quic_transport,publish,subscribe,live,admission,access}.rs` | Claude | Security-sensitive. Changes need joint review. |
 | `crates/realtime/tests/{nf*,admission*}.rs`, `tests/support` | Claude | Regression gate, see section 11. |
-| `crates/node/src/reconnect.rs` | Shared | Claude added `jittered_delay_before` only. Codex may extend the reconnect loop; keep the jitter and the error classification. |
+| `crates/node/src/reconnect.rs` | Shared | Claude added `jittered_delay_before` only. Codex may extend the reconnect loop; keep the jitter. Its retry classification does NOT yet match section 7 (KNOWN MISMATCH). |
 | `crates/app-web/**`, browser watch lifecycle, UI, `crates/app`, `crates/av-reconnect`, `crates/hdk-bridge` | Codex | Released for integration. |
 | `crates/screenshare`, `crates/holochain-e2e` | Codex | Released; Claude has not changed them. |
 | `crates/protocol`, `dna/`, `dnas/`, root dependency versions | Nobody | Frozen. Directory DNA hash `uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`, social `uhC0kvGzdqQD0-sn5KkbXuUa38ZQ7FxnHEgvLzts9xM98AlW9V4YQ`. |
@@ -25,7 +25,7 @@ Shared build lock (proposal, not yet agreed by Codex): wrap heavy cargo runs in
 - `MoqPublishNode::bind(addr, cert_path, key_path, namespace)`, `with_setup_timeout`, `with_accept_wait`.
 - `MoqLivePublication::bind_with_access_control(addr, cert, key, namespace, track, keyframe_requests, access)`.
 - `AccessControl::new(session_id, self_agent, policy)`, `set_policy`, `epoch`, `registered_count`.
-- `MoqSubscribeNode::new_with_pinned_identity(url, namespace, expected)`, `with_admission_proof(session_id, identity)`, `with_setup_timeout`, `connect_with_cancel`.
+- `MoqSubscribeNode::new_with_pinned_identity(url, namespace, expected)`, `with_admission_proof(session_id, identity)`, `with_setup_timeout`, `connect_with_cancel`, `subscribe_with_cancel(track, cancel)` (cancel reaches the signer and the wait for the announcement; on a public session with no admission configured `cancel` is not polled).
 - `AdmissionIdentity::new(agent, signer)`; `AdmissionSigner` = `Arc<dyn Fn(AppSessionId, Challenge) -> BoxFuture<Result<(AgentPubKeyB64, [u8;64])>>>`.
 - Error helpers: `is_admission_refused`, `refusal_reason`, `retryable_admission`, `admission_setup_error`, `is_transport_lost`, `quic_transport::SetupError`.
 - Close codes: `0x4144` terminal, `0x4146` retryable (deadline/overload), `0x4147` policy changed. Wire format: `ADMISSION-V2-SPEC.md` revision 2.
@@ -49,11 +49,10 @@ let mut node = MoqSubscribeNode::new_with_pinned_identity(url, namespace, expect
     .with_setup_timeout(Duration::from_secs(5))
     .with_admission_proof(session_id, identity);
 node.connect_with_cancel(cancel_future).await?;   // transport + WebTransport + MoQ SETUP only
-let subscription = node.subscribe(track).await?;  // the proof is signed and sent inside this phase
+let subscription = node.subscribe_with_cancel(track, cancel_future).await?; // proof is signed and sent inside this phase; cancel covers it
 ```
 `subscribe()` returning `Ok` does NOT mean admitted: a refusal surfaces later, at `recv()`, as an
-admission error. Cancelling while the signer is slow: see section 6 for the exact API (the reviewed
-commit's cancellation entry point is listed there).
+admission error. To cancel while the signer is slow use `subscribe_with_cancel`; a cancel after `connect_with_cancel` returned does NOT reach the signer unless you use it (or drop the subscription).
 Pinning applies on every dial (resumption and 0-RTT are disabled). Build a fresh node per attempt;
 a proof is bound to one connection and is never reusable. Public sessions need no identity. An
 unpinned node cannot present a proof. `PinnedConnection`/`ChannelBinding` fields are private.
@@ -69,8 +68,8 @@ them (`bind_with_access_control(..., access.clone())`): one `set_policy` then re
 ## 6. Connection ownership, cancellation, revocation
 
 - Dropping `MoqSubscribeNode`/`MoqSubscription` tears down the connection; the publisher frees the registration and pool slot (tested).
-- Cancellation: `connect_with_cancel` cancels only the connect phase. To cancel during signing or admission use the
-  cancel-aware subscribe entry point recorded in the Reviewed commit table below, or drop the subscription/node.
+- Cancellation: `connect_with_cancel` cancels only the connect phase. To cancel during signing or admission use `subscribe_with_cancel`, or drop the subscription/node.
+  A cancelled subscription reports `SetupError::Cancelled` from the first `recv()` (never `TransportLost`; not auto-reconnected).
   A cancelled or expired connection is never registered later (publisher-side guard, tested).
 - Browser watch cancellation belongs to Codex; the only supported hooks are drop and cancel. Do not add a second mechanism inside `crates/realtime`.
 - Revocation: `AccessControl::set_policy` closes revoked viewers (`0x4144 hm-admission/revoked`) and
@@ -81,10 +80,9 @@ them (`bind_with_access_control(..., access.clone())`): one `set_policy` then re
 
 Connect-time (`SetupError` in the error chain): `TransportUnavailable` (retry, jittered), `AdmissionTimeout`
 (retry, bounded), `Cancelled` (do not retry), `UnsupportedPeerVersion` (do not retry; actionable message),
-`AuthRejected` (pin mismatch or TLS rejection: do not retry blindly; an endpoint may have rotated, so
-re-resolve the advertisement first, then retry at most once).
+`PinMismatch` (our verifier rejected the presented certificate; the ONLY class carrying the "transport identity mismatch" marker; the endpoint may have rotated, so re-resolve the advertisement first, then retry at most once), `AuthRejected` (peer TLS alert or peer admission close at connect time; do not retry blindly). Any TLS alert generated locally other than unsupported-version is reported as `PinMismatch`.
 Stream-time (from `recv()`): `0x4144` terminal refusals (`not-allowed`, `invalid-proof`, `wrong-verifier`,
-`v1-unsupported`, `version-unsupported`, `revoked`): never retry. `0x4146` retry with jitter.
+`v1-unsupported`, `version-unsupported`, `revoked`): never retry. `0x4146` (admission deadline, overload, per-source cap, per-agent cap, duplicate connection: all retryable) retry with jitter.
 `0x4147` re-admit once. Signer failure (conductor down) and plain transport loss surface as
 `TransportLost` and ARE retried, which re-calls the zome signer. Local `AdmissionSetupError`
 (identity mismatch, unpinned, self-verify failure) is terminal.
@@ -105,9 +103,10 @@ not know about audio/video generations. Keep audio position = `start_sample / sa
 | Class | Source | Retry |
 |---|---|---|
 | Transport unavailable | `SetupError::TransportUnavailable` | yes, jittered |
-| Authentication rejected / identity mismatch | `SetupError::AuthRejected` ("transport identity mismatch" marker), `0x4144` not-allowed / invalid-proof / wrong-verifier / revoked | no |
-| Admission timeout | `SetupError::AdmissionTimeout`, `0x4146` | yes, bounded |
-| Local cancellation | `SetupError::Cancelled` | no |
+| Identity mismatch | `SetupError::PinMismatch` ("transport identity mismatch" marker) | re-resolve advertisement, then at most once |
+| Authentication rejected | `SetupError::AuthRejected`, `0x4144` not-allowed / invalid-proof / wrong-verifier / revoked | no |
+| Admission timeout / overload | `SetupError::AdmissionTimeout`, `0x4146` (also per-source/per-agent caps) | yes, bounded |
+| Local cancellation | `SetupError::Cancelled` (connect time or first `recv()`) | no |
 | Unsupported peer / legacy v1 | `SetupError::UnsupportedPeerVersion`, `hm-admission/v1-unsupported`, `version-unsupported` | no; show actionable message |
 
 (The section 7 two-phase rules are authoritative; this table is a summary.)
@@ -117,7 +116,7 @@ Transport failures are not evidence that access control worked; do not display t
 ## 10. Outstanding security limitations
 
 See `GATE-G1-REPORT.md`, `NF-H-TRANSPORT-NOTES.md`, `NF-H-VERIFICATION.md`, `F05-AND-SIGNING-EXPOSURE.md`.
-Notably: no hard pre-admission memory cap (moq-transport buffers without a byte cap), pool
+Notably: per-agent cap of 8 admitted sessions (two publications sharing one `AccessControl` use 2 slots per device, so ~4 devices; anyone able to call the victim's signer can hold all 8); admitted per-source cap 64 (shared by users behind one IPv4/CGNAT, no per-agent cap on public sessions); agent keys can still reach warn-level logs through `NodeError::ConnectionFailed`/`EndpointNotFound`/hdk-bridge `InvalidResponse` text (`reconnect.rs:464`, R14 Low, release gate); no hard pre-admission memory cap (moq-transport buffers without a byte cap), pool
 exhaustion from many distinct sources, no maximum admission age, local signing oracle reachable by
 holders of app-interface credentials, allowlist visible in the DHT (F-05). This work does not
 authorise internet-facing deployment.
@@ -134,4 +133,6 @@ documented residual flake (see `NF-H-VERIFICATION.md`).
 | Item | Value |
 |---|---|
 | Branch | `fix/network-admission-v2` |
-| Reviewed SHA | TO BE FILLED after independent review |
+| Code reviewed SHA | `faa19bc69d9ff442187a36d83b61d54efc441ec4` (code identical at the later docs-only HEAD; check with `git diff faa19bc..HEAD -- crates`) |
+| Review | Fresh reviewers A and B, code reading; executed evidence in `NF-H-VERIFICATION*.md`; ledger and open findings in `SPRINT-3.5B-REPORT.md` |
+| Cancel-aware subscribe | `MoqSubscribeNode::subscribe_with_cancel(track, cancel)` |
