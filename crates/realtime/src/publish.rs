@@ -13,7 +13,7 @@ use moq_transport::{
     serve::{self, Subgroup, SubgroupWriter},
     session::{Publisher, Session},
 };
-use std::{net::SocketAddr, path::Path};
+use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::task::JoinHandle;
 
 /// A publishing node: binds a UDP/QUIC socket, presents a TLS certificate,
@@ -23,6 +23,8 @@ pub struct MoqPublishNode {
     local_addr: SocketAddr,
     namespace: String,
     active: Option<(Session, Publisher)>,
+    setup_timeout: Duration,
+    accept_wait: Option<Duration>,
 }
 
 impl MoqPublishNode {
@@ -44,7 +46,22 @@ impl MoqPublishNode {
             local_addr,
             namespace: namespace.to_string(),
             active: None,
+            setup_timeout: crate::quic_transport::MOQ_SETUP_TIMEOUT,
+            accept_wait: None,
         })
+    }
+
+    /// Bound the MoQ SETUP exchange after a peer connected (default `MOQ_SETUP_TIMEOUT`, 5 s).
+    /// On expiry the connection is closed and `connect` fails with `SetupError::AdmissionTimeout`.
+    pub fn with_setup_timeout(mut self, timeout: Duration) -> Self {
+        self.setup_timeout = timeout;
+        self
+    }
+
+    /// Bound how long `connect` waits for a peer to arrive at all (default: wait indefinitely).
+    pub fn with_accept_wait(mut self, wait: Duration) -> Self {
+        self.accept_wait = Some(wait);
+        self
     }
 
     /// The address peers should dial to reach this node.
@@ -58,16 +75,24 @@ impl PublishTransport for MoqPublishNode {
     type Publication = MoqPublication;
 
     async fn connect(&mut self) -> Result<()> {
-        let accepted = self
-            .server
-            .accept()
-            .await
-            .context("QUIC endpoint closed before a peer connected")?;
+        let accept = self.server.accept();
+        let accepted = match self.accept_wait {
+            Some(wait) => tokio::time::timeout(wait, accept)
+                .await
+                .map_err(|_| crate::quic_transport::SetupError::AdmissionTimeout)?,
+            None => accept.await,
+        }
+        .context("QUIC endpoint closed before a peer connected")?;
         tracing::info!(peer = %accepted.remote, "accepted QUIC connection");
 
-        let (session, publisher) = Publisher::accept(accepted.session, accepted.transport.moq())
-            .await
-            .context("MoQT publisher handshake failed")?;
+        let (session, publisher) = crate::quic_transport::accept_publisher(
+            accepted.session,
+            accepted.transport,
+            &accepted.closer,
+            self.setup_timeout,
+        )
+        .await
+        .context("MoQT publisher handshake failed")?;
         tracing::info!("MoQT publisher session established");
 
         self.active = Some((session, publisher));

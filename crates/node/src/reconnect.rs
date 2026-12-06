@@ -93,6 +93,29 @@ impl RetryPolicy {
             .saturating_mul(1u32 << doublings)
             .min(self.max_delay)
     }
+
+    /// [`Self::delay_before`] with equal-spread jitter: `unit` in `[0, 1)` scales the delay to
+    /// between 75% and 100% of it, so many viewers that lost the same publisher do not retry in
+    /// lockstep. It never exceeds `delay_before`, so the total backoff budget is unchanged.
+    pub fn jittered_delay_before(&self, attempt: u32, unit: f64) -> Duration {
+        let base = self.delay_before(attempt);
+        let unit = if unit.is_finite() {
+            unit.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        base.mul_f64(0.75 + 0.25 * (1.0 - unit))
+    }
+}
+
+/// A uniformly distributed value in `[0, 1)` from std's per-process randomised hasher (no extra
+/// dependency); used only to spread reconnect attempts, never for anything security relevant.
+fn random_unit() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let bits = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,7 +432,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             }
             self.state
                 .send_replace(ConnectionState::Reconnecting { attempt });
-            let delay = self.policy.delay_before(attempt);
+            let delay = self.policy.jittered_delay_before(attempt, random_unit());
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
@@ -535,6 +558,32 @@ mod tests {
         let d: Vec<u128> = (1..=6).map(|a| p.delay_before(a).as_millis()).collect();
         assert_eq!(d, [0, 100, 200, 350, 350, 350]);
         assert_eq!(p.delay_before(u32::MAX), Duration::from_millis(350));
+    }
+
+    #[test]
+    fn jitter_stays_within_75_to_100_percent_and_never_delays_the_first_attempt() {
+        let p = RetryPolicy {
+            max_attempts: 6,
+            initial_delay: Duration::from_millis(100),
+            max_delay: Duration::from_millis(350),
+        };
+        assert_eq!(p.jittered_delay_before(1, 0.5), Duration::ZERO);
+        for attempt in 2..=6 {
+            let base = p.delay_before(attempt);
+            for unit in [0.0, 0.25, 0.5, 0.999, f64::NAN, 7.0, -1.0] {
+                let d = p.jittered_delay_before(attempt, unit);
+                assert!(
+                    d <= base && d >= base.mul_f64(0.75),
+                    "{attempt} {unit} {d:?}"
+                );
+            }
+            assert_ne!(
+                p.jittered_delay_before(attempt, 0.0),
+                p.jittered_delay_before(attempt, 0.9)
+            );
+        }
+        let u = random_unit();
+        assert!((0.0..1.0).contains(&u));
     }
 
     #[tokio::test]

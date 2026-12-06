@@ -119,6 +119,12 @@ pub const STREAM_RECEIVE_WINDOW: u32 = 64 * 1024;
 pub const PREADMISSION_RECEIVE_WINDOW: u32 = 256 * 1024;
 /// DEF: connection-level receive window after admission ([`SessionCloser::raise_receive_limits`]).
 pub const ADMITTED_RECEIVE_WINDOW: u32 = 1024 * 1024;
+/// DEF: bytes an unadmitted connection may receive (UDP payload, handshake included) before the
+/// server closes it with 0x4146. moq-transport buffers what it reads, so this - not the receive
+/// windows - is what bounds pre-admission buffering (see docs/network-foundations/NF-H-TRANSPORT-NOTES.md).
+pub const PREADMISSION_RX_BUDGET: u64 = 128 * 1024;
+/// How often the pre-admission receive budget is checked.
+const RX_WATCHDOG_INTERVAL: Duration = Duration::from_millis(20);
 /// DEF: per IPv6 /48 aggregate (hierarchical bucket above the /64).
 pub const MAX_PREADMISSION_PER_V6_48: usize = 32;
 /// DEF: after `SessionCloser::close`, force-close the QUIC connection after this grace.
@@ -150,6 +156,19 @@ pub enum TransportError {
     Connect,
     #[error("connect did not complete within the connect timeout")]
     ConnectTimeout,
+    /// TLS no_application_protocol (alert 120): the peer speaks no MoQ wire version we offer.
+    #[error("peer supports none of the offered protocol versions")]
+    UnsupportedPeerVersion,
+    /// The peer closed with the admission-refused code (0x4144).
+    #[error("peer refused admission")]
+    AdmissionRefused,
+    /// The peer closed with 0x4146 `hm-admission/deadline`.
+    #[error("peer closed the session at its handshake deadline")]
+    PeerDeadline,
+    /// A TLS alert other than no_application_protocol (certificate / pin / handshake rejected).
+    /// The text keeps the stable marker the node crate classifies identity mismatches by.
+    #[error("transport identity mismatch or TLS handshake rejected")]
+    TlsRejected,
     #[error("peer certificate does not match the pinned transport identity")]
     PinMismatch,
     #[error("TLS exporter unavailable")]
@@ -165,6 +184,51 @@ pub enum TransportError {
 pub enum StartupError {
     #[error("SSLKEYLOGFILE is set; refusing to start a release build (TLS secrets would be written to disk)")]
     SslKeyLogFileSet,
+}
+
+/// Map a quinn handshake failure to a typed error. TLS alerts arrive as QUIC crypto errors
+/// (`0x100 + alert`), either local (our verifier rejected the peer) or peer-sent.
+fn classify_connection_error(e: &quinn::ConnectionError) -> TransportError {
+    let code = match e {
+        quinn::ConnectionError::TransportError(te) => Some(u64::from(te.code)),
+        quinn::ConnectionError::ConnectionClosed(cc) => Some(u64::from(cc.error_code)),
+        _ => None,
+    };
+    match code {
+        Some(c) if (0x100..=0x1ff).contains(&c) => {
+            if c - 0x100 == 120 {
+                TransportError::UnsupportedPeerVersion
+            } else {
+                TransportError::TlsRejected
+            }
+        }
+        _ => TransportError::Connect,
+    }
+}
+
+/// The peer's application close, decoded for both modes (WebTransport maps codes into HTTP/3
+/// space; raw QUIC carries them as is).
+fn peer_close(conn: &quinn::Connection) -> Option<(u32, Vec<u8>)> {
+    match conn.close_reason()? {
+        quinn::ConnectionError::ApplicationClosed(ac) => {
+            let raw = u64::from(ac.error_code);
+            let code = web_transport_quinn::proto::error_from_http3(raw)
+                .or_else(|| u32::try_from(raw).ok())?;
+            Some((code, ac.reason.to_vec()))
+        }
+        _ => None,
+    }
+}
+
+fn classify_peer_close(conn: &quinn::Connection) -> Option<TransportError> {
+    let (code, reason) = peer_close(conn)?;
+    if code == crate::admission::ADMISSION_REFUSED_CODE {
+        Some(TransportError::AdmissionRefused)
+    } else if code == OVERLOAD_CODE && reason == DEADLINE_REASON.as_bytes() {
+        Some(TransportError::PeerDeadline)
+    } else {
+        None
+    }
 }
 
 /// Release builds refuse to start when `SSLKEYLOGFILE` or `HM_DEV_TLS_KEYLOG_FILE` is set. Debug
@@ -187,6 +251,191 @@ fn check_keylog_env(
         return Err(StartupError::SslKeyLogFileSet);
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------------------------------
+// Client setup phases with distinct error classes (NF-H1)
+// ------------------------------------------------------------------------------------------
+
+/// DEF: bound on the MoQ SETUP exchange (after transport + WebTransport CONNECT succeeded).
+pub const MOQ_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// DEF: `max_request_id` the publisher side advertises (quinn-independent MoQ flow control).
+/// moq-transport defaults to 100 outstanding requests per session; a viewer needs about 3.
+pub const PREADMISSION_MAX_REQUEST_ID: u64 = 16;
+const SETUP_ABORT_REASON: &str = "hm-setup/aborted";
+
+/// Why client setup failed. Distinct, caller-matchable classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SetupError {
+    /// Could not reach or talk QUIC/WebTransport to the peer (retryable).
+    #[error("transport unavailable")]
+    TransportUnavailable,
+    /// Pin mismatch, TLS rejection, or the peer refused admission. Carries the stable marker the
+    /// node crate classifies identity mismatches by.
+    #[error("authentication rejected: transport identity mismatch or admission refused")]
+    AuthRejected,
+    /// A setup phase did not finish in time (connect timeout, SETUP timeout, or peer deadline).
+    #[error("admission setup timed out")]
+    AdmissionTimeout,
+    /// The caller cancelled setup.
+    #[error("setup cancelled locally")]
+    Cancelled,
+    /// The peer speaks no MoQ wire version we offer (ALPN mismatch).
+    #[error("unsupported peer version")]
+    UnsupportedPeerVersion,
+}
+
+impl SetupError {
+    pub fn from_transport(e: &TransportError) -> Self {
+        match e {
+            TransportError::PinMismatch
+            | TransportError::TlsRejected
+            | TransportError::AdmissionRefused => SetupError::AuthRejected,
+            TransportError::ConnectTimeout | TransportError::PeerDeadline => {
+                SetupError::AdmissionTimeout
+            }
+            TransportError::UnsupportedPeerVersion | TransportError::Alpn => {
+                SetupError::UnsupportedPeerVersion
+            }
+            _ => SetupError::TransportUnavailable,
+        }
+    }
+}
+
+/// A client session established through [`establish_moq_client`].
+pub struct MoqClientSession {
+    pub pinned: PinnedConnection,
+    pub session: moq_transport::session::Session,
+    pub publisher: moq_transport::session::Publisher,
+    pub subscriber: moq_transport::session::Subscriber,
+}
+
+/// Transport connect + WebTransport CONNECT + MoQ SETUP, each bounded, cancellable, and failing
+/// with a distinct [`SetupError`]. On timeout, cancellation or failure the connection is closed
+/// (fixed reason, forced after the close grace) so nothing is left half-open; dropping the
+/// returned future before completion also drops every in-flight handshake.
+pub async fn establish_moq_client(
+    client: &ClientEndpoint,
+    url: &Url,
+    setup_timeout: Duration,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<MoqClientSession, SetupError> {
+    tokio::pin!(cancel);
+    let pinned = tokio::select! {
+        biased;
+        _ = &mut cancel => return Err(SetupError::Cancelled),
+        r = client.connect(url) => r.map_err(|e| SetupError::from_transport(&e))?,
+    };
+    let setup = moq_transport::session::Session::connect(
+        pinned.session.clone(),
+        None,
+        pinned.transport.moq(),
+    );
+    let result = tokio::select! {
+        biased;
+        _ = &mut cancel => Err(SetupError::Cancelled),
+        r = tokio::time::timeout(setup_timeout, setup) => match r {
+            Ok(Ok(parts)) => Ok(parts),
+            Ok(Err(_)) => {
+                let _ = tokio::time::timeout(Duration::from_millis(100), pinned.closer.conn.closed()).await;
+                Err(classify_peer_close(&pinned.closer.conn)
+                    .map(|e| SetupError::from_transport(&e))
+                    .unwrap_or(SetupError::TransportUnavailable))
+            }
+            Err(_) => Err(SetupError::AdmissionTimeout),
+        },
+    };
+    match result {
+        Ok((session, publisher, subscriber)) => Ok(MoqClientSession {
+            pinned,
+            session,
+            publisher,
+            subscriber,
+        }),
+        Err(e) => {
+            pinned.closer.close(0, SETUP_ABORT_REASON);
+            Err(e)
+        }
+    }
+}
+
+/// Server-side MoQ setup with a bounded SETUP exchange and a reduced `max_request_id`
+/// ([`PREADMISSION_MAX_REQUEST_ID`]) so an unadmitted peer cannot queue up to 100 outstanding
+/// requests. On timeout the session is closed with `hm-admission/deadline` (0x4146).
+pub async fn accept_moq(
+    accepted_session: web_transport::Session,
+    mode: TransportMode,
+    closer: &SessionCloser,
+    setup_timeout: Duration,
+) -> Result<
+    (
+        moq_transport::session::Session,
+        Option<moq_transport::session::Publisher>,
+        Option<moq_transport::session::Subscriber>,
+    ),
+    SetupError,
+> {
+    let cfg = moq_session_config();
+    bounded_setup(
+        moq_transport::session::Session::accept_with_config(
+            accepted_session,
+            None,
+            mode.moq(),
+            cfg,
+        ),
+        closer,
+        setup_timeout,
+    )
+    .await
+}
+
+/// Like [`accept_moq`] for the Publisher-only role (`MoqPublishNode`).
+pub async fn accept_publisher(
+    accepted_session: web_transport::Session,
+    mode: TransportMode,
+    closer: &SessionCloser,
+    setup_timeout: Duration,
+) -> Result<
+    (
+        moq_transport::session::Session,
+        moq_transport::session::Publisher,
+    ),
+    SetupError,
+> {
+    bounded_setup(
+        moq_transport::session::Publisher::accept_with_config(
+            accepted_session,
+            mode.moq(),
+            moq_session_config(),
+        ),
+        closer,
+        setup_timeout,
+    )
+    .await
+}
+
+fn moq_session_config() -> moq_transport::session::SessionConfig {
+    moq_transport::session::SessionConfig {
+        max_request_id: PREADMISSION_MAX_REQUEST_ID,
+    }
+}
+
+async fn bounded_setup<T, E>(
+    fut: impl std::future::Future<Output = Result<T, E>>,
+    closer: &SessionCloser,
+    setup_timeout: Duration,
+) -> Result<T, SetupError> {
+    match tokio::time::timeout(setup_timeout, fut).await {
+        Ok(Ok(parts)) => Ok(parts),
+        Ok(Err(_)) => {
+            closer.close(0, SETUP_ABORT_REASON);
+            Err(SetupError::TransportUnavailable)
+        }
+        Err(_) => {
+            closer.close(OVERLOAD_CODE, DEADLINE_REASON);
+            Err(SetupError::AdmissionTimeout)
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -248,12 +497,67 @@ impl fmt::Debug for Exporter {
 /// Built from the same `quinn::Connection` that is wrapped into the session it is returned with.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChannelBinding {
-    pub mode: TransportMode,
-    pub exporter: Exporter,
+    pub(crate) mode: TransportMode,
+    pub(crate) exporter: Exporter,
     /// Our own certificate fingerprint (server); `None` for a client without a client certificate.
-    pub local_fp: Option<TransportIdentity>,
+    pub(crate) local_fp: Option<TransportIdentity>,
     /// The peer's certificate fingerprint as observed on the connection (client: the pinned server).
-    pub peer_fp: Option<TransportIdentity>,
+    pub(crate) peer_fp: Option<TransportIdentity>,
+}
+
+impl ChannelBinding {
+    /// Validated constructor: exactly one side's certificate fingerprint is known (the server's
+    /// certificate is `local_fp` on the server and `peer_fp` on the client; no client certs).
+    pub(crate) fn new(
+        mode: TransportMode,
+        exporter: Exporter,
+        local_fp: Option<TransportIdentity>,
+        peer_fp: Option<TransportIdentity>,
+    ) -> Result<Self, TransportError> {
+        if local_fp.is_some() == peer_fp.is_some() {
+            return Err(TransportError::Config(
+                "a binding needs exactly one certificate fingerprint",
+            ));
+        }
+        Ok(Self {
+            mode,
+            exporter,
+            local_fp,
+            peer_fp,
+        })
+    }
+
+    /// TEST ONLY: unvalidated construction for unit tests of the admission binding.
+    #[cfg(any(test, feature = "test-insecure"))]
+    pub fn for_tests(
+        mode: TransportMode,
+        exporter: Exporter,
+        local_fp: Option<TransportIdentity>,
+        peer_fp: Option<TransportIdentity>,
+    ) -> Self {
+        Self {
+            mode,
+            exporter,
+            local_fp,
+            peer_fp,
+        }
+    }
+
+    pub fn mode(&self) -> TransportMode {
+        self.mode
+    }
+    /// The exporter value. Its `Debug` is redacted; its bytes are crate-private.
+    pub fn exporter(&self) -> &Exporter {
+        &self.exporter
+    }
+    /// Our own certificate fingerprint (server side).
+    pub fn local_fp(&self) -> Option<&TransportIdentity> {
+        self.local_fp.as_ref()
+    }
+    /// The peer's certificate fingerprint as observed on the connection (client side).
+    pub fn peer_fp(&self) -> Option<&TransportIdentity> {
+        self.peer_fp.as_ref()
+    }
 }
 
 impl fmt::Debug for ChannelBinding {
@@ -327,6 +631,8 @@ pub struct PreAdmissionLimits {
     pub admitted_receive_window: u32,
     /// Grace between `SessionCloser::close` and a forced QUIC close.
     pub close_grace: Duration,
+    /// Bytes an unadmitted connection may receive before it is closed (see [`PREADMISSION_RX_BUDGET`]).
+    pub preadmission_rx_budget: u64,
     pub preadmission_bidi_streams: u32,
     pub preadmission_uni_streams: u32,
 }
@@ -349,6 +655,7 @@ impl Default for PreAdmissionLimits {
             receive_window: PREADMISSION_RECEIVE_WINDOW,
             admitted_receive_window: ADMITTED_RECEIVE_WINDOW,
             close_grace: CLOSE_GRACE,
+            preadmission_rx_budget: PREADMISSION_RX_BUDGET,
             preadmission_bidi_streams: PREADMISSION_BIDI_STREAMS,
             preadmission_uni_streams: PREADMISSION_UNI_STREAMS,
         }
@@ -413,6 +720,8 @@ pub struct TransportCounters {
     pub retries_source_busy: AtomicU64,
     pub handshake_deadline_closes: AtomicU64,
     pub handshake_failures: AtomicU64,
+    /// Unadmitted connections closed for exceeding the pre-admission receive budget.
+    pub preadmission_rx_budget_closes: AtomicU64,
 }
 
 /// Why a pre-admission slot was not granted.
@@ -502,6 +811,7 @@ impl Limiter {
         Ok(PreAdmissionPermit {
             limiter: self.clone(),
             key,
+            done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -554,6 +864,8 @@ impl Drop for PendingGuard {
 pub struct PreAdmissionPermit {
     limiter: Arc<Limiter>,
     key: SourceKey,
+    /// Set when this permit is admitted or dropped; stops the receive-budget watchdog.
+    done: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The admitted pool is exhausted. Callers close the connection with
@@ -564,6 +876,7 @@ pub struct Overload;
 impl PreAdmissionPermit {
     /// Convert to an admitted slot (releases the pre-admission slot in all cases).
     pub fn admit(self) -> Result<AdmittedPermit, Overload> {
+        self.done.store(true, Ordering::SeqCst);
         let limiter = self.limiter.clone();
         let mut s = limiter.state.lock().unwrap();
         if s.admitted >= limiter.limits.max_admitted_sessions {
@@ -578,6 +891,7 @@ impl PreAdmissionPermit {
 
 impl Drop for PreAdmissionPermit {
     fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
         let mut s = self.limiter.state.lock().unwrap();
         s.pre = s.pre.saturating_sub(1);
         if let Some(n) = s.pre_by_source.get_mut(&self.key) {
@@ -1024,6 +1338,7 @@ fn on_incoming(
                     .counters
                     .accepted
                     .fetch_add(1, Ordering::Relaxed);
+                spawn_rx_watchdog(h.conn.clone(), permit.done.clone(), shared.clone());
                 let accepted = AcceptedSession {
                     closer: SessionCloser::new(
                         h.session.clone(),
@@ -1043,6 +1358,37 @@ fn on_incoming(
                 let _ = tx.send(accepted).await;
             }
             Err(()) => drop(permit),
+        }
+    });
+}
+
+/// Closes an unadmitted connection that has received more than `preadmission_rx_budget` bytes.
+/// Polled, so the overshoot is bounded by the peer's rate over one interval (and by the receive
+/// windows), not zero; it ends as soon as the permit is admitted or dropped.
+fn spawn_rx_watchdog(
+    conn: quinn::Connection,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    shared: Arc<ServerShared>,
+) {
+    let budget = shared.limits.preadmission_rx_budget;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(RX_WATCHDOG_INTERVAL) => {}
+                _ = conn.closed() => return,
+            }
+            if done.load(Ordering::SeqCst) {
+                return;
+            }
+            if conn.stats().udp_rx.bytes > budget {
+                shared
+                    .limiter
+                    .counters
+                    .preadmission_rx_budget_closes
+                    .fetch_add(1, Ordering::Relaxed);
+                conn.close(OVERLOAD_CODE.into(), OVERLOAD_REASON.as_bytes());
+                return;
+            }
         }
     });
 }
@@ -1135,12 +1481,7 @@ async fn server_session(
         return Err(TransportError::Alpn);
     };
     // Handshake is complete: read the exporter from the SAME connection the session wraps.
-    let binding = ChannelBinding {
-        mode,
-        exporter: export(conn, mode)?,
-        local_fp: Some(*local),
-        peer_fp: None,
-    };
+    let binding = ChannelBinding::new(mode, export(conn, mode)?, Some(*local), None)?;
     Ok((web_transport::Session::from(session), binding))
 }
 
@@ -1150,11 +1491,49 @@ async fn server_session(
 
 /// A connected, pinned client session.
 pub struct PinnedConnection {
-    pub session: web_transport::Session,
-    pub transport: TransportMode,
-    pub binding: ChannelBinding,
-    pub verified_peer: VerifiedPeer,
-    pub closer: SessionCloser,
+    pub(crate) session: web_transport::Session,
+    pub(crate) transport: TransportMode,
+    pub(crate) binding: ChannelBinding,
+    pub(crate) verified_peer: VerifiedPeer,
+    pub(crate) closer: SessionCloser,
+}
+
+impl PinnedConnection {
+    /// Validated constructor (only the client `connect` path calls it): the binding must be a
+    /// client-side binding in the same mode, naming exactly the verified peer.
+    fn new(
+        session: web_transport::Session,
+        binding: ChannelBinding,
+        verified_peer: VerifiedPeer,
+        closer: SessionCloser,
+    ) -> Result<Self, TransportError> {
+        if binding.peer_fp != Some(verified_peer.identity) || binding.local_fp.is_some() {
+            return Err(TransportError::PinMismatch);
+        }
+        Ok(Self {
+            session,
+            transport: binding.mode,
+            binding,
+            verified_peer,
+            closer,
+        })
+    }
+
+    pub fn session(&self) -> &web_transport::Session {
+        &self.session
+    }
+    pub fn transport(&self) -> TransportMode {
+        self.transport
+    }
+    pub fn binding(&self) -> &ChannelBinding {
+        &self.binding
+    }
+    pub fn verified_peer(&self) -> &VerifiedPeer {
+        &self.verified_peer
+    }
+    pub fn closer(&self) -> &SessionCloser {
+        &self.closer
+    }
 }
 
 impl fmt::Debug for PinnedConnection {
@@ -1254,7 +1633,7 @@ impl ClientEndpoint {
             .connect_with(config, addr, &host)
             .map_err(|_| TransportError::Connect)?
             .await
-            .map_err(|_| TransportError::Connect)?;
+            .map_err(|e| classify_connection_error(&e))?;
         // Defence in depth: the verifier already pinned this; re-check on the live connection.
         let observed = peer_cert_fp(&conn).ok_or(TransportError::PinMismatch)?;
         if let Some(expected) = &self.expected {
@@ -1268,9 +1647,15 @@ impl ClientEndpoint {
             TransportMode::WebTransport => {
                 let request = web_transport_quinn::proto::ConnectRequest::new(url.clone())
                     .with_protocol(MOQT_PROTOCOL);
-                web_transport_quinn::Session::connect(conn.clone(), request)
-                    .await
-                    .map_err(|_| TransportError::Session)?
+                match web_transport_quinn::Session::connect(conn.clone(), request).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        // Give a peer's close code a moment to land, then classify it.
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(100), conn.closed()).await;
+                        return Err(classify_peer_close(&conn).unwrap_or(TransportError::Session));
+                    }
+                }
             }
             TransportMode::RawQuic => web_transport_quinn::Session::raw(
                 conn.clone(),
@@ -1278,26 +1663,16 @@ impl ClientEndpoint {
                 web_transport_quinn::proto::ConnectResponse::default(),
             ),
         };
-        let binding = ChannelBinding {
-            mode,
-            exporter: export(&conn, mode)?,
-            local_fp: None,
-            peer_fp: Some(observed),
-        };
+        let binding = ChannelBinding::new(mode, export(&conn, mode)?, None, Some(observed))?;
         let session = web_transport::Session::from(session);
-        Ok(PinnedConnection {
-            closer: SessionCloser::new(
-                session.clone(),
-                conn,
-                mode,
-                CLOSE_GRACE,
-                ADMITTED_RECEIVE_WINDOW,
-            ),
-            session,
-            transport: mode,
-            binding,
-            verified_peer: VerifiedPeer::new(observed),
-        })
+        let closer = SessionCloser::new(
+            session.clone(),
+            conn,
+            mode,
+            CLOSE_GRACE,
+            ADMITTED_RECEIVE_WINDOW,
+        );
+        PinnedConnection::new(session, binding, VerifiedPeer::new(observed), closer)
     }
 
     async fn resolve(&self, host: &str, port: u16) -> Result<SocketAddr, TransportError> {
@@ -1812,6 +2187,8 @@ mod tests {
     async fn unadmitted_peer_is_flow_controlled_until_receive_window_raised() {
         let (c, k, _id) = fixture("rwnd");
         let limits = PreAdmissionLimits {
+            // Isolate flow control from the byte-budget watchdog.
+            preadmission_rx_budget: u64::MAX,
             handshake_deadline: Duration::from_secs(30),
             ..Default::default()
         };
@@ -2209,5 +2586,110 @@ mod tests {
         let _ = std::fs::remove_file(&ssl);
         run_child(&[("HM_DEV_TLS_KEYLOG_FILE", &with), ("SSLKEYLOGFILE", &ssl)]);
         assert!(!with.exists() && !ssl.exists());
+    }
+
+    #[tokio::test]
+    async fn alpn_mismatch_is_unsupported_peer_version() {
+        let (c, k, id) = fixture("alpn-mismatch");
+        let (chain, key) = load_pem(&c, &k).unwrap();
+        let mut tls = server_tls_config(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"moqt-15".to_vec()];
+        let sc =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let ep = quinn::Endpoint::server(sc, loopback()).unwrap();
+        let addr = ep.local_addr().unwrap();
+        let acceptor = tokio::spawn(async move {
+            while let Some(inc) = ep.accept().await {
+                let _ = inc.await;
+            }
+        });
+        let client = ClientEndpoint::new_pinned(id).unwrap();
+        for scheme in ["https", "moqt"] {
+            let err = client.connect(&url(addr, scheme)).await.unwrap_err();
+            assert!(
+                matches!(err, TransportError::UnsupportedPeerVersion),
+                "{scheme}: {err:?}"
+            );
+            assert_eq!(
+                SetupError::from_transport(&err),
+                SetupError::UnsupportedPeerVersion
+            );
+        }
+        acceptor.abort();
+    }
+
+    #[tokio::test]
+    async fn unadmitted_connection_over_the_rx_budget_is_closed() {
+        let (c, k, _id) = fixture("rxbudget");
+        let limits = PreAdmissionLimits {
+            preadmission_rx_budget: 24 * 1024,
+            handshake_deadline: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let mut server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        // Raw QUIC: no client-side WebTransport task racing to close the connection locally.
+        let (_ep, conn) = raw_client(server.local_addr(), moq_transport::setup::ALPN)
+            .await
+            .unwrap();
+        let acc = server.accept().await.unwrap();
+        // Unread stream data: flow control lets 64 KiB in, well over the 24 KiB budget.
+        let mut s = conn.open_uni().await.unwrap();
+        let chunk = vec![0u8; 8 * 1024];
+        let writer = tokio::spawn(async move { while s.write(&chunk).await.is_ok() {} });
+        let err = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("budget overrun must close the connection");
+        match err {
+            quinn::ConnectionError::ApplicationClosed(ac) => {
+                assert_eq!(u64::from(ac.error_code), u64::from(OVERLOAD_CODE));
+                assert_eq!(ac.reason.as_ref(), OVERLOAD_REASON.as_bytes());
+            }
+            other => panic!("unexpected close: {other:?}"),
+        }
+        assert_eq!(
+            server
+                .counters()
+                .preadmission_rx_budget_closes
+                .load(Ordering::Relaxed),
+            1
+        );
+        writer.abort();
+        drop(acc);
+    }
+
+    #[tokio::test]
+    async fn admitted_connection_is_not_subject_to_the_rx_budget() {
+        let (c, k, _id) = fixture("rxbudget-admitted");
+        let limits = PreAdmissionLimits {
+            preadmission_rx_budget: 24 * 1024,
+            handshake_deadline: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let mut server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        let (_ep, conn) = raw_client(server.local_addr(), WT_ALPN).await.unwrap();
+        let (ws, acc) = tokio::join!(
+            web_transport_quinn::Session::connect(conn.clone(), wt_request(server.local_addr())),
+            server.accept()
+        );
+        let _ws = ws.unwrap();
+        let acc = acc.unwrap();
+        let _admitted = acc.permit.admit().ok().unwrap();
+        let mut s = conn.open_uni().await.unwrap();
+        let chunk = vec![0u8; 8 * 1024];
+        for _ in 0..7 {
+            s.write_all(&chunk).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            conn.close_reason().is_none(),
+            "admitted peers are not budgeted"
+        );
+        assert_eq!(
+            server
+                .counters()
+                .preadmission_rx_budget_closes
+                .load(Ordering::Relaxed),
+            0
+        );
     }
 }

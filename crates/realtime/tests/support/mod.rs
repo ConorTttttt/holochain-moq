@@ -293,7 +293,7 @@ impl RawViewer {
 
     pub async fn over(pinned: PinnedConnection, pin: TransportIdentity) -> Result<Self> {
         let (session, publisher, subscriber) =
-            Session::connect(pinned.session.clone(), None, pinned.transport.moq()).await?;
+            Session::connect(pinned.session().clone(), None, pinned.transport().moq()).await?;
         let run = tokio::spawn(async move {
             let _ = session.run().await;
         });
@@ -413,12 +413,12 @@ impl RawViewer {
 
     /// The (code, reason) the publisher closed this connection with, if it did within `within`.
     pub async fn closed_within(&self, within: Duration) -> Option<(u32, String)> {
-        let err = timeout(within, self.pinned.session.closed()).await.ok()?;
+        let err = timeout(within, self.pinned.session().closed()).await.ok()?;
         close_of(&err)
     }
 
     pub fn closer(&self) -> SessionCloser {
-        self.pinned.closer.clone()
+        self.pinned.closer().clone()
     }
 }
 

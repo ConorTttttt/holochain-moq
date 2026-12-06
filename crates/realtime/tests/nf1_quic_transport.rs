@@ -39,18 +39,21 @@ async fn both_modes_connect_and_exporters_agree() {
         let u = url(srv.local_addr(), scheme);
         let (pc, acc) = tokio::join!(client.connect(&u), srv.accept());
         let (pc, acc) = (pc.unwrap(), acc.unwrap());
-        assert_eq!(pc.transport, mode);
+        assert_eq!(pc.transport(), mode);
         assert_eq!(acc.transport, mode);
-        assert_eq!(pc.binding.exporter, acc.binding.exporter);
-        assert_eq!(pc.verified_peer.identity(), &id);
+        assert_eq!(pc.binding().exporter(), acc.binding.exporter());
+        assert_eq!(pc.verified_peer().identity(), &id);
         if protocol.is_some() {
-            assert_eq!(pc.session.protocol(), protocol);
+            assert_eq!(pc.session().protocol(), protocol);
             assert_eq!(acc.session.protocol(), protocol);
         }
         seen.push((pc, acc));
     }
     // Different connections (and modes) never share an exporter.
-    assert_ne!(seen[0].0.binding.exporter, seen[1].0.binding.exporter);
+    assert_ne!(
+        seen[0].0.binding().exporter(),
+        seen[1].0.binding().exporter()
+    );
 }
 
 #[tokio::test]

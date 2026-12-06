@@ -1,0 +1,70 @@
+# NF-H transport notes: what the pinned stack can and cannot bound before admission
+
+Scope: `crates/realtime/src/quic_transport.rs` (owner: transport). Pinned versions: quinn 0.11.9 /
+quinn-proto 0.11.14, moq-transport 0.16.2, web-transport-quinn 0.11.12. All numbers below are
+engineering defaults pending benchmark, not measurements.
+
+## NF-H1 setup deadlines and error classes
+
+| Phase | Bound | Error class (`SetupError`) |
+|---|---|---|
+| QUIC + TLS + WebTransport CONNECT + exporter (client) | `ClientEndpoint::connect_timeout`, default 10 s | `AdmissionTimeout` |
+| MoQ SETUP exchange (client) | `MOQ_SETUP_TIMEOUT` 5 s (`MoqSubscribeNode::with_setup_timeout`) | `AdmissionTimeout` |
+| MoQ SETUP exchange (publisher side, `MoqPublishNode`) | same 5 s (`with_setup_timeout`); on expiry close 0x4146 `hm-admission/deadline` | `AdmissionTimeout` |
+| Waiting for any peer (`MoqPublishNode::connect`) | unbounded by default; `with_accept_wait(d)` | `AdmissionTimeout` |
+| Pin mismatch / TLS alert / peer closes 0x4144 | immediate | `AuthRejected` (text keeps the marker `transport identity mismatch`) |
+| TLS alert 120 (no_application_protocol) | immediate | `UnsupportedPeerVersion` |
+| Refused at `Incoming` (pool, pending cap, per-source), I/O, QUIC failure | immediate | `TransportUnavailable` (retryable) |
+| Caller cancels (`connect_with_cancel`, `establish_moq_client`) | immediate | `Cancelled` |
+
+`establish_moq_client` closes the connection with the fixed reason `hm-setup/aborted` on every failure
+path (forced after the close grace), and dropping the future drops all in-flight handshakes. Tests
+(`tests/nf_h1_setup.rs`) assert that the server side sees the connection close after a timeout and after
+a cancel, and that a publisher node stays usable after a timed-out peer.
+
+## NF-H2 what is and is not enforceable
+
+Facts established from the pinned sources:
+
+* **moq-transport control messages** carry a 16-bit length (`message/mod.rs`), so one control message is
+  at most 65 535 bytes.
+* **Request IDs** are flow-controlled by `MAX_REQUEST_ID`: moq-transport's default advertised value is 100
+  outstanding requests per session (`session/mod.rs`). SUBSCRIBE / PUBLISH_NAMESPACE bookkeeping is a
+  `HashMap` keyed by request id, so queueing per session is bounded by that number, not by bytes.
+  `SessionConfig { max_request_id }` is public; `quic_transport::accept_moq` and `accept_publisher`
+  advertise `PREADMISSION_MAX_REQUEST_ID = 16` (a viewer needs about 3). `MoqPublishNode` uses it;
+  `live.rs` still calls `Session::accept` (default 100) and should switch to `accept_moq`.
+* **Object payloads** (data streams) are written by moq-transport into in-memory serve caches as they are
+  read, with no per-object or per-session byte cap. moq-transport reads continuously, which returns flow
+  control credit to the peer. Therefore **QUIC receive windows are not a memory cap** for anything
+  moq-transport has read: they only bound data quinn holds that the application has not yet read.
+  This is the existing limitation "hostile peers can still cause moq-transport object buffering".
+* quinn per-stream and connection windows (64 KiB / 256 KiB pre-admission, 1 MiB admitted) do bound what
+  an unadmitted peer can have in flight toward a *non-reading* application and are tested.
+
+Enforceable bounds added (transport layer):
+
+1. **Pre-admission receive budget** (`PreAdmissionLimits::preadmission_rx_budget`, 128 KiB of UDP payload
+   including handshake): a watchdog polls `Connection::stats().udp_rx.bytes` every 20 ms and closes an
+   unadmitted connection (code 0x4146 `hm-admission/overload`) once exceeded; it stops as soon as the
+   permit is admitted or dropped. This bounds what moq-transport can buffer for an unadmitted peer to
+   roughly the budget plus what the peer can deliver in one polling interval (rate x 20 ms, itself capped
+   by the windows). It is an approximation, not a hard cap. A legitimate pre-admission exchange (TLS,
+   H3 SETTINGS, MoQ SETUP, announce, ~200-byte proof) is a few KiB.
+2. **Request-id limit** 16 (above) caps queued SUBSCRIBE/announce state per unadmitted session.
+3. Existing: handshake deadline 3 s, admission deadline 5 s (carried in `AcceptedSession`, enforced by the
+   admission owner), pending-handshake cap, Retry for unvalidated sources under pressure or from a busy
+   source, pre-admission pool 128, per-IPv4/IPv6-/64 8, per-IPv6-/48 32, admitted pool separate.
+
+Oversize admission objects: the transport cannot see object boundaries. Bound = rx budget + stream window
+(64 KiB). The exact object size check (`MAX_PROOF_OBJECT_BYTES`, bounded proof read) is in `admission.rs`.
+
+Residual limits (not solved here):
+
+* **Pool exhaustion from many distinct sources** (botnet, or spoofed sources that complete Retry) can
+  fill the 128-slot pre-admission pool for up to the handshake/admission deadlines; unauthenticated peers
+  cannot be told apart from legitimate ones before admission. Mitigations in place: short deadlines,
+  Retry, per-source and /48 caps, separate admitted pool (admitted viewers are unaffected). Possible
+  future mitigations: reserve capacity for previously admitted agents, relay-issued tokens, per-source rate limits.
+* The rx budget is polled and counts UDP payload bytes (QUIC overhead included).
+* No hard memory cap on admitted sessions; that is trust-based.

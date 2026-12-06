@@ -68,6 +68,7 @@ pub struct MoqSubscribeNode {
     /// The live pinned connection (kept for admission: the proof is bound to ITS exporter).
     pinned: Option<PinnedConnection>,
     admission: Option<(AppSessionId, AdmissionIdentity)>,
+    setup_timeout: Duration,
 }
 
 impl MoqSubscribeNode {
@@ -112,6 +113,7 @@ impl MoqSubscribeNode {
             pin,
             pinned: None,
             admission: None,
+            setup_timeout: crate::quic_transport::MOQ_SETUP_TIMEOUT,
         }
     }
 
@@ -137,30 +139,49 @@ impl MoqSubscribeNode {
     }
 }
 
+impl MoqSubscribeNode {
+    /// Bound the MoQ SETUP exchange (default `MOQ_SETUP_TIMEOUT`, 5 s). Transport + CONNECT are
+    /// bounded separately by the client endpoint's connect timeout.
+    pub fn with_setup_timeout(mut self, timeout: Duration) -> Self {
+        self.setup_timeout = timeout;
+        self
+    }
+
+    /// `connect`, abandoning every handshake phase as soon as `cancel` resolves. Failures carry a
+    /// [`crate::quic_transport::SetupError`] (downcast the error chain): transport unavailable,
+    /// auth rejected, admission timeout, local cancellation, or unsupported peer version.
+    pub async fn connect_with_cancel(
+        &mut self,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
+        let crate::quic_transport::MoqClientSession {
+            pinned,
+            session,
+            publisher,
+            subscriber,
+        } = crate::quic_transport::establish_moq_client(
+            &self.client,
+            &self.url,
+            self.setup_timeout,
+            cancel,
+        )
+        .await
+        .map_err(anyhow::Error::new)
+        .context("connecting to the publisher failed")?;
+        tracing::info!(url = %self.url, "MoQT session established");
+
+        self.pinned = Some(pinned);
+        self.active = Some((session, publisher, subscriber));
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl SubscribeTransport for MoqSubscribeNode {
     type Subscription = MoqSubscription;
 
     async fn connect(&mut self) -> Result<()> {
-        let pinned = self
-            .client
-            .connect(&self.url)
-            .await
-            .context("QUIC connect failed")?;
-        tracing::info!(url = %self.url, "connected to publisher");
-
-        // A MoQT session is bidirectional: besides the Subscriber role we keep the
-        // Publisher role, used only to publish the small reverse control track
-        // that carries keyframe requests (see `recovery`).
-        let (session, publisher, subscriber) =
-            Session::connect(pinned.session.clone(), None, pinned.transport.moq())
-                .await
-                .context("MoQT session handshake failed")?;
-        tracing::info!("MoQT session established");
-
-        self.pinned = Some(pinned);
-        self.active = Some((session, publisher, subscriber));
-        Ok(())
+        self.connect_with_cancel(std::future::pending()).await
     }
 
     async fn subscribe(&mut self, track: &str) -> Result<MoqSubscription> {
