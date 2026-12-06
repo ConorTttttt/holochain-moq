@@ -12,3 +12,7 @@ Read the [sprint report](SPRINT-REPORT.md), [integration report](INTEGRATION-REP
 4. Use the prototype and design branches as independent reviews for later work. Keep the production social transport, recording persistence, and packaged conductor lifecycle on their own acceptance gates.
 
 Before local heavy tests, confirm the resource lock protocol and operator schedule. Keep temporary files and artifacts on `/mnt/holochain`, set `CARGO_BUILD_JOBS=2`, and verify listener ownership. The frozen physical branch and PR #6 are operator-managed.
+
+## Sprint 3.5 checkpoint
+
+The steps above describe the earlier release handoff. Publication and the first hosted runs have since completed. Use the [Sprint 3.5 handover](SPRINT-3.5-HANDOVER.md) for the current restart point and the [completed CI results](TEST-MANIFEST.md#completed-hosted-ci) for observed outcomes.

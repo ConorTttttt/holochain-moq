@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | B0 — Baseline and ownership | PASS for scoped work | Remote heads matched, worktrees isolated, protected artifacts and baseline checks verified, shared networking surfaces held. |
 | A2 — Claude audio coordination | BLOCKED | Agreed reviewed NF-1/NF-2 revision and ownership handoff. |
-| C1 — Hosted CI | IN PROGRESS | All four workflows started. Completed job outcomes, including separate Windows, Chromium, Firefox and conductor evidence, remain pending. [Hosted runs](SPRINT-REPORT.md#hosted-ci-snapshot) |
+| C1 — Hosted CI | FAIL | Seven runs failed. The PR conductor run passed. Linux workspace tests, Windows MSVC compilation, browser live QA and push non-social E2E need triage. [Completed outcomes](TEST-MANIFEST.md#completed-hosted-ci) |
 | C2 — Live audiovisual | BLOCKED | Admitted native Opus attachment, browser decode and worklet audio, genuine publisher timestamps, lifecycle/security regression evidence and a separately authorized hardware candidate. |
 | C3 — Independent platform work | PASS for design and isolated prototype | Production adapters, installer and platform-specific runtime checks require later implementation. |
 | C4 — Independent review | PASS for draft scope | Agent 7 reviewed all six branches. Baseline live-audio and networking gates remain open. |

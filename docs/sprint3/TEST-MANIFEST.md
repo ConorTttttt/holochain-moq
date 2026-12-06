@@ -44,3 +44,16 @@ Recording research checked actual Media Core main `9027a1026dff0bf62f655dfbbb99e
 
 - Packaging `64f27d755c2020fb786b72a6f912b6c7c427d687` **PASS** for whitespace and 11 relative links. The file and link check took 0.045 s. Installer runtime **NOT RUN**.
 - Final browser audio frontend `6c11b5f18755dfbb0622c902d1e48f50ad27a5e5` **PASS** for `npm run typecheck` in 0.426 s and `npm run build` in 0.726 s with the existing size warning. `npm test` passed 109 tests in 19 suites in 1.556 s with approved disposable loopback and local IPC. A sandboxed run on the earlier gain patch failed with EPERM on the dev proxy fixture. The final suite's log is under persistent temporary storage at `frontend-audio-volume.Cgy1qt/frontend-approved-tests.log`. Audible output and timing remain **HARDWARE REQUIRED**.
+
+## Completed hosted CI
+
+Read-only snapshot on 2026-12-06 for PR #10 head `a1c50dc1ba6ae913ea53725b4f5611ade3e0d7b9`. GitHub labels all eight runs with that head SHA. Push and pull-request runs use different event refs. The two E2E outcomes are independent runs, not an explicit rerun. Job durations below are calculated from GitHub job start and completion timestamps. The [publication snapshot](SPRINT-REPORT.md#hosted-ci-snapshot) preserves the earlier in-progress state.
+
+| Workflow | Push outcome | Pull-request outcome | Verified step evidence |
+| --- | --- | --- | --- |
+| Fast PR | [FAIL](https://github.com/ConorTttttt/holochain-moq/actions/runs/47581674305) | [FAIL](https://github.com/ConorTttttt/holochain-moq/actions/runs/47581690795) | Policy, SHA checks, static JS, React, TypeScript, production build and locked workspace check passed both. Non-E2E workspace tests failed both. Rust jobs took 10m14s and 8m35s. Subsequent serial app-web step **NOT RUN**. |
+| Windows MSVC | [FAIL](https://github.com/ConorTttttt/holochain-moq/actions/runs/47581674307) | [FAIL](https://github.com/ConorTttttt/holochain-moq/actions/runs/47581690678) | Toolchain, NASM and libsodium preload passed. Native app-web build failed in both jobs, 3m18s and 2m30s. Subsequent regression steps **NOT RUN**. |
+| Holochain DNA and E2E | [FAIL](https://github.com/ConorTttttt/holochain-moq/actions/runs/47581674345) | [PASS](https://github.com/ConorTttttt/holochain-moq/actions/runs/47581690699) | Exact bundle hashes and social DNA tests passed both. The non-social serial E2E step failed on push and passed on PR. Jobs took 81m16s and 40m16s. |
+| Browser Live QA | [FAIL](https://github.com/ConorTttttt/holochain-moq/actions/runs/47581674306) | [FAIL](https://github.com/ConorTttttt/holochain-moq/actions/runs/47581690758) | App-web built and browser setup passed. Both real-conductor browser steps failed on both events. Push Chromium/Firefox jobs took 2m44s/3m51s. PR jobs took 3m08s/3m28s. Sanitized evidence upload succeeded. |
+
+These results use existing run and job metadata. Underlying failure causes remain unverified. The programmatic audio fixture and frontend checks above still do not establish native live Opus, worklet output, or physical sync. No checks were rerun for this checkpoint. Holochain CI here covers the Alpha 2-based CI branch and does not validate Claude's separate PR #16.
