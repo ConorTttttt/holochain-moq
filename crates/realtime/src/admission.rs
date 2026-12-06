@@ -38,9 +38,34 @@
 //! | code | meaning | class |
 //! |---|---|---|
 //! | `0x4144` | admission refused (fixed `hm-admission/...` tokens) | terminal |
-//! | `0x4145` | reserved, unused | n/a |
+//! | `0x4145` | admission AGE expired (`hm-admission/expired`) | retryable ONCE with a fresh proof on a new connection |
 //! | `0x4146` | pre-admission overload / deadline | retryable |
 //! | `0x4147` | access policy changed | retryable |
+//!
+//! # Maximum admission age (not a lease, not a deadline)
+//!
+//! Three different clocks exist and must not be confused:
+//!
+//! * the **connection-setup / admission DEADLINE** (`ADMISSION_DEADLINE`, 5 s): from the incoming
+//!   connection to REGISTER; missing it closes `0x4146`;
+//! * the **session lease** (`Session.expires_at`, application metadata in Holochain): whether a
+//!   session may still be *joined*; never enforced on a connected viewer;
+//! * the **admission age** (this section): measured from the moment a viewer is REGISTERED on a
+//!   PRIVATE session. Public sessions have none.
+//!
+//! When it elapses the publisher closes the connection `0x4145 hm-admission/expired`. The age is
+//! per-publication configuration on [`crate::access::AccessControl`]
+//! (`with_max_admission_age`): default [`crate::access::DEFAULT_MAX_ADMISSION_AGE`] (15 min), hard
+//! bounds [`crate::access::MIN_ADMISSION_AGE`]..[`crate::access::MAX_ADMISSION_AGE`] (200 ms .. 24 h);
+//! zero means "use the default", anything above the maximum is clamped, and there is NO unlimited
+//! setting. 15 minutes bounds how long a grant that was missed by a live `set_policy` (an
+//! application that persisted a stale list, a crashed revocation path) can keep streaming, while
+//! one signer call per viewer per 15 minutes is negligible load.
+//!
+//! A proof is bound to one connection, so renewal is a NEW connection with a fresh proof:
+//! [`crate::renewal::RenewingSubscription`] starts the replacement before expiry (make-before-break,
+//! with jitter), bounded per window with backoff. Expiry is retryable once; revocation (`0x4144`)
+//! stays terminal and a revoked agent is refused by the renewal path like by any new connection.
 //!
 //! # A viewer without an identity
 //!
@@ -91,8 +116,10 @@ pub const ADMISSION_REFUSED_CODE: u32 = 0x4144;
 /// token). A v2 viewer that sees exactly this suggests the publisher may be running an older
 /// version. v2 publishers never send it.
 pub const ADMISSION_REFUSED_REASON: &str = "admission refused";
-/// Reserved (admission expiry), unused.
+/// The maximum ADMISSION AGE elapsed (see the module docs). Retryable once with a fresh proof.
 pub const ADMISSION_EXPIRED_CODE: u32 = 0x4145;
+/// Fixed close reason for [`ADMISSION_EXPIRED_CODE`].
+pub const EXPIRED_REASON: &str = "hm-admission/expired";
 /// Pre-admission overload or deadline. Retryable. Same value as
 /// [`crate::quic_transport::OVERLOAD_CODE`].
 pub const PREADMISSION_OVERLOAD_CODE: u32 = crate::quic_transport::OVERLOAD_CODE;
@@ -352,6 +379,9 @@ pub enum Refusal {
     Overload,
     /// `0x4147` `hm-admission/policy-changed`. Retryable.
     PolicyChanged,
+    /// `0x4145` `hm-admission/expired`: the admission age elapsed. Retryable once, with a fresh
+    /// proof on a new connection.
+    Expired,
 }
 
 impl Refusal {
@@ -360,6 +390,7 @@ impl Refusal {
             Refusal::Admission(_) => ADMISSION_REFUSED_CODE,
             Refusal::Deadline | Refusal::Overload => PREADMISSION_OVERLOAD_CODE,
             Refusal::PolicyChanged => ACCESS_POLICY_CHANGED_CODE,
+            Refusal::Expired => ADMISSION_EXPIRED_CODE,
         }
     }
 
@@ -369,6 +400,7 @@ impl Refusal {
             Refusal::Deadline => crate::quic_transport::DEADLINE_REASON,
             Refusal::Overload => crate::quic_transport::OVERLOAD_REASON,
             Refusal::PolicyChanged => POLICY_CHANGED_REASON,
+            Refusal::Expired => EXPIRED_REASON,
         }
     }
 }
@@ -395,7 +427,7 @@ pub fn refusal_reason(err: &anyhow::Error) -> Option<RefusalReason> {
 }
 
 /// The publisher closed the session with a *retryable* admission code (`0x4146` overload or
-/// deadline, `0x4147` policy changed). It wraps a [`crate::TransportLost`], so
+/// deadline, `0x4147` policy changed, `0x4145` admission age expired). It wraps a [`crate::TransportLost`], so
 /// [`crate::is_transport_lost`] (and therefore the reconnect layer) treats it as retryable, while
 /// callers can still see the typed cause.
 #[derive(Debug, thiserror::Error)]
@@ -895,6 +927,8 @@ mod tests {
         assert_eq!(Refusal::Deadline.close_code(), 0x4146);
         assert_eq!(Refusal::Overload.close_code(), 0x4146);
         assert_eq!(Refusal::PolicyChanged.close_code(), 0x4147);
+        assert_eq!(Refusal::Expired.close_code(), 0x4145);
+        assert_eq!(Refusal::Expired.close_reason(), "hm-admission/expired");
         assert_eq!(
             Refusal::Admission(RefusalReason::Revoked).close_code(),
             0x4144

@@ -15,11 +15,15 @@ pub mod path;
 pub mod publish;
 pub mod quic_transport;
 pub mod recovery;
+pub mod renewal;
 pub mod stats;
 pub mod subscribe;
 pub mod transport;
 
-pub use access::{AccessControl, AccessPolicy, Closer, RegisteredSession, SessionKind};
+pub use access::{
+    AccessControl, AccessPolicy, Closer, RegisteredSession, SessionKind, DEFAULT_MAX_ADMISSION_AGE,
+    MAX_ADMISSION_AGE, MIN_ADMISSION_AGE,
+};
 pub use admission::{
     admission_setup_error, admit_v2, binding_v2, decode_proof_v2, encode_proof_v2,
     is_admission_refused, present_proof, refusal_reason, retryable_admission_code,
@@ -45,6 +49,7 @@ pub use recovery::{
     decode_request, encode_request, KeyframeRequester, KeyframeRequests, PublisherStage,
     RecoveryError, RecoveryStats, CONTROL_NAMESPACE, CONTROL_TRACK,
 };
+pub use renewal::{AdmissionRenewalFailed, RenewalPolicy, RenewingSubscription};
 pub use stats::{PublicationStats, QuicPathStats, Stat, SubscriptionStats};
 pub use subscribe::{
     is_transport_lost, AdmissionSigner, MoqKeyframeRequester, MoqSubscribeNode, MoqSubscription,

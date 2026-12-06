@@ -74,7 +74,7 @@ them (`bind_with_access_control(..., access.clone())`): one `set_policy` then re
 - Browser watch cancellation belongs to Codex; the only supported hooks are drop and cancel. Do not add a second mechanism inside `crates/realtime`.
 - Revocation: `AccessControl::set_policy` closes revoked viewers (`0x4144 hm-admission/revoked`) and
   closes all viewers on public-to-private (`0x4147`). Objects already queued may be delivered for up to the 50 ms close grace.
-- GAP: no maximum admission age; an application timer may call `set_policy` (`0x4145` is reserved, unused).
+- Maximum admission age (Sprint 3.6A): private connections are closed `0x4145 hm-admission/expired` after `AccessControl::max_admission_age` (default 15 min, clamped 200 ms..24 h, never unlimited) measured from REGISTER; public sessions have none. It is neither the session lease nor a setup deadline. Viewers use `RenewingSubscription` (make-before-break, jittered, bounded attempts per window, fails closed with `AdmissionRenewalFailed`); one audio+video watch uses 2 per-agent slots, 4 while both connections overlap a renewal (cap 8).
 
 ## 7. Reconnect and error classification (two phases)
 

@@ -22,12 +22,22 @@ use crate::quic_transport::SessionCloser;
 use holochain_moq_protocol::{agent_verifying_key, AgentPubKeyB64, SessionId};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// DEF: most concurrently admitted sessions one agent (canonical key) may hold. A viewer needs
 /// one; a few allow for reconnect overlap and several devices. Beyond it a connection is refused
 /// retryably (`0x4146 hm-admission/overload`), so one allowed or compromised agent cannot take the
 /// publication's whole admitted pool.
 pub const MAX_SESSIONS_PER_AGENT: usize = 8;
+
+/// DEF: default maximum ADMISSION AGE of a private connection (see `admission` module docs: not a
+/// session lease and not a deadline). 15 minutes: long enough that one signer call per viewer per
+/// quarter hour is negligible, short enough to bound a grant a live `set_policy` missed.
+pub const DEFAULT_MAX_ADMISSION_AGE: Duration = Duration::from_secs(15 * 60);
+/// Hard upper bound: there is no "unlimited" admission age.
+pub const MAX_ADMISSION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Hard lower bound (anything shorter would only churn connections).
+pub const MIN_ADMISSION_AGE: Duration = Duration::from_millis(200);
 
 /// Who may be served. `Private` holds the allow-list; the publisher's own agent is always allowed
 /// in addition (it is not part of the set).
@@ -112,6 +122,7 @@ struct Inner {
     self_agent: AgentPubKeyB64,
     self_key: Key,
     max_per_agent: usize,
+    max_admission_age: Duration,
     state: Mutex<RegistryState>,
 }
 
@@ -152,6 +163,7 @@ impl AccessControl {
             session_id,
             self_key: canon(&self_agent),
             max_per_agent,
+            max_admission_age: DEFAULT_MAX_ADMISSION_AGE,
             self_agent,
             state: Mutex::new(RegistryState {
                 epoch: 0,
@@ -160,6 +172,26 @@ impl AccessControl {
                 sessions: HashMap::new(),
             }),
         }))
+    }
+
+    /// Set the maximum admission age (call BEFORE sharing the handle or binding a publication).
+    /// Zero selects [`DEFAULT_MAX_ADMISSION_AGE`]; values are clamped into
+    /// [`MIN_ADMISSION_AGE`]..=[`MAX_ADMISSION_AGE`]. There is no way to disable it.
+    pub fn with_max_admission_age(mut self, age: Duration) -> Self {
+        let age = if age.is_zero() {
+            DEFAULT_MAX_ADMISSION_AGE
+        } else {
+            age.clamp(MIN_ADMISSION_AGE, MAX_ADMISSION_AGE)
+        };
+        Arc::get_mut(&mut self.0)
+            .expect("with_max_admission_age must be called before the AccessControl is shared")
+            .max_admission_age = age;
+        self
+    }
+
+    /// The enforced maximum admission age of private connections (always finite).
+    pub fn max_admission_age(&self) -> Duration {
+        self.0.max_admission_age
     }
 
     /// The application session id every proof is bound to.
@@ -579,5 +611,45 @@ mod tests {
                 Err(other) => panic!("unexpected refusal {other:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod age_tests {
+    //! UNIT tests of the admission-age bounds (no network).
+    use super::*;
+
+    fn ac() -> AccessControl {
+        AccessControl::new(
+            SessionId(uuid::Uuid::from_u128(1)),
+            "self".into(),
+            AccessPolicy::Public,
+        )
+    }
+
+    #[test]
+    fn age_is_always_finite_and_bounded() {
+        assert_eq!(ac().max_admission_age(), DEFAULT_MAX_ADMISSION_AGE);
+        assert_eq!(
+            ac().with_max_admission_age(Duration::ZERO)
+                .max_admission_age(),
+            DEFAULT_MAX_ADMISSION_AGE,
+            "zero is not 'unlimited'"
+        );
+        assert_eq!(
+            ac().with_max_admission_age(Duration::MAX)
+                .max_admission_age(),
+            MAX_ADMISSION_AGE
+        );
+        assert_eq!(
+            ac().with_max_admission_age(Duration::from_millis(1))
+                .max_admission_age(),
+            MIN_ADMISSION_AGE
+        );
+        assert_eq!(
+            ac().with_max_admission_age(Duration::from_secs(90))
+                .max_admission_age(),
+            Duration::from_secs(90)
+        );
     }
 }

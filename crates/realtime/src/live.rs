@@ -637,6 +637,9 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
         let _registered;
         let _admitted;
         let mut control: Option<ControlTrack> = None;
+        // Set at REGISTER for a PRIVATE session only: when the admission age elapses the session
+        // is closed `0x4145` (public sessions have no age).
+        let mut admission_age: Option<std::time::Duration> = None;
 
         match &access {
             // No access control at all: the pre-v2 public path (no registry, no proof).
@@ -737,6 +740,7 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
                     }
                 };
                 control = Some(ct);
+                admission_age = Some(ac.max_admission_age());
             }
         }
         // SERVING: lift the small pre-admission stream limits.
@@ -746,8 +750,20 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
         );
         closer.raise_receive_limits();
 
+        let expiry = async {
+            match admission_age {
+                Some(age) => tokio::time::sleep(age).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
+            // Maximum admission age (measured from REGISTER): close, retryable once with a fresh
+            // proof on a new connection. The viewer side renews before this (`crate::renewal`).
+            _ = expiry => {
+                refuse(&closer, &waiter, Refusal::Expired).await;
+                bail!("maximum admission age elapsed");
+            }
             res = publisher.publish_namespace(reader) => res.context("failed to serve namespace"),
             // Never ends the session: a subscriber without recovery is fine.
             _ = async {

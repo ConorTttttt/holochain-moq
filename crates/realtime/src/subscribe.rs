@@ -8,7 +8,7 @@ use crate::{
         admission_setup_error, present_proof, refusal_reason, retryable_admission,
         retryable_admission_code, AdmissionIdentity, AdmissionRefused, AdmissionSetupError,
         ProofBytes, RefusalReason, RetryableAdmission, ACCESS_POLICY_CHANGED_CODE,
-        ADMISSION_REFUSED_CODE, PREADMISSION_OVERLOAD_CODE,
+        ADMISSION_EXPIRED_CODE, ADMISSION_REFUSED_CODE, PREADMISSION_OVERLOAD_CODE,
     },
     recovery::{
         encode_request, KeyframeRequester, RecoveryError, CONTROL_NAMESPACE, CONTROL_TRACK,
@@ -756,7 +756,7 @@ fn classify_close(err: &moq_transport::session::SessionError) -> Option<Close> {
     let (code, reason) = peer_close(err)?;
     match code {
         ADMISSION_REFUSED_CODE => Some(Close::Refused(RefusalReason::from_close_reason(&reason))),
-        PREADMISSION_OVERLOAD_CODE | ACCESS_POLICY_CHANGED_CODE => {
+        PREADMISSION_OVERLOAD_CODE | ACCESS_POLICY_CHANGED_CODE | ADMISSION_EXPIRED_CODE => {
             Some(Close::Retryable(code, reason))
         }
         _ => None,
