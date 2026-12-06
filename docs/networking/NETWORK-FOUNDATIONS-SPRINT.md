@@ -7,10 +7,10 @@ Evidence labels used throughout: **[SV]** source-verified, **[F]** fetched from 
 ## Status (Stage A, authorised scope NF-0, NF-1, NF-2 only)
 | Package | Status |
 |---|---|
-| NF-0 | complete: runtime evidence in implementation worktree (commit 55d9866) |
-| NF-1 | in progress (owned endpoint wrapper, TLS hardening) |
-| NF-2 | pending (after NF-1) |
-| Gate G1 | pending independent review |
+| NF-0 | complete (impl branch `fix/network-admission-v2`, 55d9866) |
+| NF-1 | complete (d8fef51, hardened in 2368c38) |
+| NF-2 | complete (35e6db8, hardened in 79de6d8) |
+| Gate G1 | **passed with residual risks** (two independent re-verified reviews; report in implementation PR #16: `docs/network-foundations/GATE-G1-REPORT.md`, head 97bb839) |
 | NF-3..NF-7 | deferred, not authorised |
 Owner decisions: OD-1 approved; OD-2 approved (no legacy v1); OD-3 deferred; OD-4/5 conditionally approved, not implemented; OD-6 standards-first; OD-7 investigation only.
 

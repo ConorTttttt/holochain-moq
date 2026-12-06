@@ -47,3 +47,8 @@ _(populated from Gate B onward)_
 - AD-24 OD-7 dependency upgrades are investigation only; upgrade table in the implementation worktree's NF0-VERIFICATION.md.
 - AD-25 Admission v2 Revision 2 (ADMISSION-V2-SPEC.md) is authoritative: one WebTransport session per QUIC connection, exporter context = transport-mode byte, resumption and 0-RTT disabled, pinned verifier runs on every connection, access registry with epoch for races/revocation, typed close codes 0x4144/0x4146/0x4147, no global replay cache.
 - AD-26 Parent branch for implementation: `integration/sprint25-alpha2-convergence` (e169df2), because it carries the converged `subscribe.rs`/admission tests and reports Gate C approval; CI results were not available at selection time.
+
+## Stage A outcome (2026-12-06)
+- AD-27 Gate G1 passed for NF-0..NF-2 with residual risks (implementation PR #16). Receive windows, per-source limits and pre-admission pool sizes are engineering defaults pending benchmark.
+- AD-28 Implementation base: `integration/sprint25-alpha2-convergence` (e169df2); parents unchanged at time of PR.
+- AD-29 Next gating item before any relay or internet-facing use: real publisher-only memory measurement for pre-admission buffering, deterministic version of the impaired-link test, and an owner decision on wrapper API privacy (PinnedConnection fields).

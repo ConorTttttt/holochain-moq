@@ -45,7 +45,7 @@ Honest publisher and viewer; malicious allowlisted viewer; non-allowlisted remot
 | F-07 | Medium shared hosts / Low single-user | app-web and conductor admin are loopback but unauthenticated; requests with neither Host nor Origin are allowed; `sign_admission_proof` signs any (session, challenge) | `crates/app-web/src/guard.rs:17-18,166-167`; `dna/coordinator/src/lib.rs:334-350` | no (document; fix before relays) |
 | F-08 | Low | Unpinned subscriber constructor exists (tests only today) | `crates/realtime/src/subscribe.rs:74` | no |
 | F-09 | Low | Doc inaccuracies (see §6) | | no |
-| F-11 | High | **Pinned certificate verifier is skipped on resumed TLS connections**: the repo client keeps rustls's default resumption cache and the server issues tickets; the second connection resumed without invoking `PinnedFingerprintVerifier` (RUNTIME-VERIFIED in `nf0_transport_evidence`). A reconnect to the same server name with a different expected pin can resume without a pin check. | crates/realtime TLS configs (moq-native-ietf defaults); `crates/realtime/tests/nf0_transport_evidence.rs` (implementation worktree) | closed by Admission v2 R3 (resumption disabled) once implemented |
+| F-11 | High | **Pinned certificate verifier is skipped on resumed TLS connections**: the repo client keeps rustls's default resumption cache and the server issues tickets; the second connection resumed without invoking `PinnedFingerprintVerifier` (RUNTIME-VERIFIED in `nf0_transport_evidence`). A reconnect to the same server name with a different expected pin can resume without a pin check. | crates/realtime TLS configs (moq-native-ietf defaults); `crates/realtime/tests/nf0_transport_evidence.rs` (implementation worktree) | **closed** in implementation PR #16 (resumption disabled; verifier runs on every dial, tested) |
 | F-10 | Info | Viewer calls Holochain to sign on every connect attempt, including reconnects; setup-time so compatible with rule 2, but multiplies conductor load in storms | `subscribe.rs:238-243` | no |
 
 ## 6. Findings: proposed architecture
@@ -74,3 +74,6 @@ Session squatting practicality; quinn 0.11 `export_keying_material` support; moq
 
 ## 9. Decisions
 D-1 (owner, adopted): Holochain-aware application services decide permissions; the publisher issues short-lived scoped capabilities; relays verify transport-relevant authorisation only. Remaining owner decisions OD-1..OD-7 are listed in NETWORK-FOUNDATIONS-SPRINT.md. Mitigation designs for F-01, F-02, F-03, F-04, F-06 are specified in ADMISSION-V2-SPEC.md.
+
+## Stage A implementation status (2026-12-06)
+F-01 (forwardable proof), F-02 (flushable replay cache), F-03 (key logging), F-06 (pre-admission slots), F-08 (unpinned constructor reachable), F-11 (resumption skips pin) are addressed in implementation PR #16 and passed independent review (Gate G1). F-04 (revocation) is addressed for direct sessions (active viewer closure); relay revocation is not implemented. F-05 (allowlist in clear in the DHT) and F-07 (unauthenticated local control APIs) are NOT addressed. Residual risks are listed in the implementation branch's GATE-G1-REPORT.md.

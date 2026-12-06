@@ -28,5 +28,5 @@ Date started: 2026-12-05
 | Commit (no push without approval) | pending |
 
 ## Last completed milestone
-Stage A in progress: NF-0 done (impl worktree 55d9866), NF-1 wrapper in progress. Admission spec Revision 2 authoritative.
+Stage A complete: NF-0..NF-2 implemented in PR #16 (head 97bb839); Gate G1 passed with residual risks. NF-3..NF-7 deferred. Research PR #9 documentation updated.
 Note: auditor needed a resume (turn limit); protocol researcher found sections 3-4 from memory, unverified.
