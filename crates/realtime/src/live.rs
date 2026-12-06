@@ -650,7 +650,7 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
                     }
                 };
             }
-            Some(ac) if ac.policy().is_public() => {
+            Some(ac) if ac.is_public() => {
                 _admitted = match permit.admit() {
                     Ok(p) => p,
                     Err(quic_transport::Overload) => {
@@ -723,12 +723,9 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
                 // REGISTER re-checks the CURRENT policy under the lock.
                 match ac.register_admitted(conn_seq, agent, Arc::new(closer.clone())) {
                     Ok(r) => _registered = Some(r),
-                    Err(reason) => {
-                        refuse(&closer, &waiter, Refusal::Admission(reason)).await;
-                        bail!(
-                            "admission refused: {}",
-                            reason.token().unwrap_or("unspecified")
-                        );
+                    Err(refusal) => {
+                        refuse(&closer, &waiter, refusal).await;
+                        bail!("admission refused at registration");
                     }
                 }
                 // Convert the pre-admission slot to an admitted one at REGISTER.

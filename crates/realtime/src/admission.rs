@@ -42,6 +42,14 @@
 //! | `0x4146` | pre-admission overload / deadline | retryable |
 //! | `0x4147` | access policy changed | retryable |
 //!
+//! # A viewer without an identity
+//!
+//! A viewer that presents no proof to a private publisher is not refused explicitly: the publisher
+//! cannot tell "no identity" from "slow signer", so it waits for the whole admission deadline and
+//! closes with the retryable `0x4146 hm-admission/deadline`, which a reconnect loop will retry.
+//! Callers should not dial a private session without an identity (`screenshare` fails locally with
+//! `WatchError::IdentityRequired`). Wire behaviour is intentionally unchanged.
+//!
 //! # Deadline and signing latency
 //!
 //! The publisher's admission deadline (`ADMISSION_DEADLINE`, 5 s) runs from the incoming QUIC

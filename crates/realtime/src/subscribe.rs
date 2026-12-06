@@ -2,7 +2,7 @@
 //! client* side of the connection: it dials a publishing node directly (no
 //! relay).
 
-use crate::quic_transport::{ClientEndpoint, PinnedConnection};
+use crate::quic_transport::{ClientEndpoint, PinnedConnection, SetupError};
 use crate::{
     admission::{
         admission_setup_error, present_proof, refusal_reason, retryable_admission,
@@ -184,7 +184,44 @@ impl SubscribeTransport for MoqSubscribeNode {
         self.connect_with_cancel(std::future::pending()).await
     }
 
+    /// Starts the subscription and returns as soon as the session task is running. **`Ok` does not
+    /// mean admitted**: for a private session the proof is built and the admission decision made
+    /// afterwards, in the background, and a refusal (or an admission timeout) surfaces at the first
+    /// `recv()`. Use [`MoqSubscribeNode::subscribe_with_cancel`] to be able to abort that phase.
     async fn subscribe(&mut self, track: &str) -> Result<MoqSubscription> {
+        self.subscribe_inner(track, std::future::pending()).await
+    }
+
+    async fn disconnect(mut self) -> Result<()> {
+        self.active = None;
+        Ok(())
+    }
+}
+
+impl MoqSubscribeNode {
+    /// [`subscribe`](SubscribeTransport::subscribe), with `cancel` observed through the whole
+    /// admission phase: while the (possibly slow) signer runs and while waiting for the publisher
+    /// to admit us. When `cancel` resolves first, the proof is dropped unsent, the connection is
+    /// closed, and the subscription's first `recv()` returns a
+    /// [`crate::quic_transport::SetupError::Cancelled`] (downcast the error chain). A cancelled
+    /// signer can therefore never be admitted afterwards. `cancel` is no longer observed once the
+    /// publisher has announced its content (admission is complete); after that the subscription
+    /// ends by being dropped, as before.
+    ///
+    /// **`Ok` does not mean admitted**: a refusal or admission timeout shows at `recv()`.
+    pub async fn subscribe_with_cancel(
+        &mut self,
+        track: &str,
+        cancel: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<MoqSubscription> {
+        self.subscribe_inner(track, cancel).await
+    }
+
+    async fn subscribe_inner(
+        &mut self,
+        track: &str,
+        cancel: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<MoqSubscription> {
         let (session, mut publisher, mut subscriber) = self
             .active
             .take()
@@ -217,6 +254,7 @@ impl SubscribeTransport for MoqSubscribeNode {
         let (control, control_reader) = ControlWriter::new()?;
         let control_for_task = control.clone();
         let session_task: JoinHandle<Result<()>> = tokio::spawn(async move {
+            tokio::pin!(cancel);
             // Stage 14F: if this node was told to prove a session's admission, do so
             // first - writing the proof into `control` before its namespace is ever
             // announced - and only then proceed to the pre-Stage-14F sequence
@@ -244,18 +282,28 @@ impl SubscribeTransport for MoqSubscribeNode {
                         .context("presenting an admission proof requires a connected session")?;
                     // Build the proof FIRST (pin, own agent, binding, one signer call, identity
                     // and self-verification checks): on any failure nothing has been sent.
-                    let proof =
-                        match present_proof(pinned, pin.as_ref(), session_id, &identity).await {
-                            Ok(proof) => proof,
-                            Err(err) => {
-                                if admission_setup_error(&err).is_some() {
-                                    // Local, terminal setup failure: do not hold the publisher's
-                                    // pre-admission slot until its deadline.
-                                    pinned.closer.close(0, "hm-admission/viewer-abort");
-                                }
-                                return Err(err.context("presenting the admission proof"));
+                    let built = tokio::select! {
+                        biased;
+                        _ = cancel.as_mut() => None,
+                        r = present_proof(pinned, pin.as_ref(), session_id, &identity) => Some(r),
+                    };
+                    let Some(built) = built else {
+                        // Cancelled while the signer was working: nothing was sent, and the
+                        // connection is closed so the publisher can never admit it.
+                        pinned.closer.close(0, "hm-setup/cancelled");
+                        return Err(anyhow::Error::new(SetupError::Cancelled));
+                    };
+                    let proof = match built {
+                        Ok(proof) => proof,
+                        Err(err) => {
+                            if admission_setup_error(&err).is_some() {
+                                // Local, terminal setup failure: do not hold the publisher's
+                                // pre-admission slot until its deadline.
+                                pinned.closer.close(0, "hm-admission/viewer-abort");
                             }
-                        };
+                            return Err(err.context("presenting the admission proof"));
+                        }
+                    };
                     write_proof(&control_for_task, proof)
                         .context("presenting the admission proof")?;
                     // Wait for the publisher's content-namespace announcement before
@@ -265,7 +313,16 @@ impl SubscribeTransport for MoqSubscribeNode {
                     // `publish_namespace` for the main content is now gated on
                     // successful admission, so it can genuinely lag the session being
                     // accepted; a public session (no `admission`) never hits this path.
-                    let Some(mut announced) = subscriber.published_namespace().await else {
+                    let waited = tokio::select! {
+                        biased;
+                        _ = cancel.as_mut() => None,
+                        r = subscriber.published_namespace() => Some(r),
+                    };
+                    let Some(waited) = waited else {
+                        pinned.closer.close(0, "hm-setup/cancelled");
+                        return Err(anyhow::Error::new(SetupError::Cancelled));
+                    };
+                    let Some(mut announced) = waited else {
                         bail!("the publisher never announced its content namespace");
                     };
                     announced
@@ -401,11 +458,6 @@ impl SubscribeTransport for MoqSubscribeNode {
             _session_task: session_task,
             _forward_task: forward_task,
         })
-    }
-
-    async fn disconnect(mut self) -> Result<()> {
-        self.active = None;
-        Ok(())
     }
 }
 
@@ -595,6 +647,8 @@ enum End {
     Retryable(u32, &'static str),
     /// A local admission setup failure: terminal, nothing was sent.
     Setup(AdmissionSetupError),
+    /// The caller cancelled admission (`subscribe_with_cancel`): not a transport loss.
+    Cancelled,
 }
 
 impl End {
@@ -606,6 +660,7 @@ impl End {
                 Err(anyhow::Error::new(RetryableAdmission::new(*code, reason)))
             }
             End::Setup(err) => Err(anyhow::Error::new(*err)),
+            End::Cancelled => Err(anyhow::Error::new(SetupError::Cancelled)),
             End::Failed(msg) => Err(anyhow::Error::new(TransportLost(msg.clone()))),
         }
     }
@@ -616,6 +671,11 @@ impl End {
             End::Refused(reason)
         } else if let Some(r) = retryable_admission(err) {
             End::Retryable(r.code, r.reason)
+        } else if err
+            .chain()
+            .any(|e| e.downcast_ref::<SetupError>() == Some(&SetupError::Cancelled))
+        {
+            End::Cancelled
         } else if let Some(setup) = admission_setup_error(err) {
             End::Setup(setup)
         } else {

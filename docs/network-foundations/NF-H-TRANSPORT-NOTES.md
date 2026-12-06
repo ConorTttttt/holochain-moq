@@ -28,12 +28,15 @@ Facts established from the pinned sources:
 
 * **moq-transport control messages** carry a 16-bit length (`message/mod.rs`), so one control message is
   at most 65 535 bytes.
-* **Request IDs** are flow-controlled by `MAX_REQUEST_ID`: moq-transport's default advertised value is 100
-  outstanding requests per session (`session/mod.rs`). SUBSCRIBE / PUBLISH_NAMESPACE bookkeeping is a
-  `HashMap` keyed by request id, so queueing per session is bounded by that number, not by bytes.
-  `SessionConfig { max_request_id }` is public; `quic_transport::accept_moq` and `accept_publisher`
-  advertise `PREADMISSION_MAX_REQUEST_ID = 16` (a viewer needs about 3). `MoqPublishNode` uses it;
-  `live.rs` still calls `Session::accept` (default 100) and should switch to `accept_moq`.
+* **Request IDs** are a *lifetime* budget, not an outstanding-request limit: moq-transport 0.16.2 sends
+  `MAX_REQUEST_ID` once in SETUP (default 100) and never raises it, a peer's ids advance by 2, and ids are
+  not reused after an unsubscribe. SUBSCRIBE / PUBLISH_NAMESPACE bookkeeping is a `HashMap` keyed by request
+  id, so state per session is bounded by that number, not by bytes. `SessionConfig { max_request_id }` is
+  public and can only be chosen at session creation, so there is no "small before admission, larger after":
+  `accept_moq` / `accept_publisher` advertise `SESSION_MAX_REQUEST_ID = 64` for the whole session (about 32
+  viewer requests; a viewer needs about 3 per subscription, tested with 10 subscribe/unsubscribe cycles on
+  one admitted session; 16 fails at the 8th cycle). A long-lived viewer that re-subscribes more than that
+  must reconnect (a fresh session). `live.rs` and `MoqPublishNode` both use `accept_moq`/`accept_publisher`.
 * **Object payloads** (data streams) are written by moq-transport into in-memory serve caches as they are
   read, with no per-object or per-session byte cap. moq-transport reads continuously, which returns flow
   control credit to the peer. Therefore **QUIC receive windows are not a memory cap** for anything
@@ -48,13 +51,22 @@ Enforceable bounds added (transport layer):
    including handshake): a watchdog polls `Connection::stats().udp_rx.bytes` every 20 ms and closes an
    unadmitted connection (code 0x4146 `hm-admission/overload`) once exceeded; it stops as soon as the
    permit is admitted or dropped. This bounds what moq-transport can buffer for an unadmitted peer to
-   roughly the budget plus what the peer can deliver in one polling interval (rate x 20 ms, itself capped
-   by the windows). It is an approximation, not a hard cap. A legitimate pre-admission exchange (TLS,
+   roughly the budget plus what the peer can deliver while the check is pending: link rate x (20 ms
+   interval + any timer or scheduling delay of the runtime), NOT one receive window. It is an
+   approximation, not a hard cap. A legitimate pre-admission exchange (TLS,
    H3 SETTINGS, MoQ SETUP, announce, ~200-byte proof) is a few KiB.
-2. **Request-id limit** 16 (above) caps queued SUBSCRIBE/announce state per unadmitted session.
+2. **Request-id budget** 64 per session (above) caps SUBSCRIBE/announce state per session.
 3. Existing: handshake deadline 3 s, admission deadline 5 s (carried in `AcceptedSession`, enforced by the
    admission owner), pending-handshake cap, Retry for unvalidated sources under pressure or from a busy
    source, pre-admission pool 128, per-IPv4/IPv6-/64 8, per-IPv6-/48 32, admitted pool separate.
+   Admitted sessions are capped per source too (`max_admitted_per_source` 64 per IPv4 / IPv6 /64,
+   `max_admitted_per_v6_48` 128), so one host cannot fill the 1024-session pool; excess admissions are
+   closed 0x4146 `hm-admission/overload`. A session that is accepted but never taken by the application
+   (`ServerEndpoint::accept`) is closed 0x4146 `hm-admission/deadline` at its admission deadline and its
+   pool slots are released.
+4. **Receive windows**: server per-stream 64 KiB / connection 256 KiB pre-admission (1 MiB admitted);
+   client per-stream 2 MiB / connection 8 MiB (the client receives the media; about 5x the bandwidth-delay
+   product of 40 Mbit/s at 300 ms RTT). Engineering defaults, not benchmarked.
 
 Oversize admission objects: the transport cannot see object boundaries. Bound = rx budget + stream window
 (64 KiB). The exact object size check (`MAX_PROOF_OBJECT_BYTES`, bounded proof read) is in `admission.rs`.
@@ -67,7 +79,14 @@ Residual limits (not solved here):
   Retry, per-source and /48 caps, separate admitted pool (admitted viewers are unaffected). Possible
   future mitigations: reserve capacity for previously admitted agents, relay-issued tokens, per-source rate limits.
 * The rx budget is polled and counts UDP payload bytes (QUIC overhead included).
-* No hard memory cap on admitted sessions; that is trust-based.
+* **Admitted sessions are bounded, but not by a byte cap.** What is bounded: the number of admitted
+  sessions (1024 total, 64 per IPv4/IPv6-/64, 128 per IPv6-/48), request ids per session (64), per-stream
+  and connection receive windows for data quinn has not yet handed to moq-transport (64 KiB / 1 MiB), and
+  the session's lifetime by the admission/revocation machinery. What is not bounded: the bytes
+  moq-transport buffers from an admitted peer once it has read them (object payloads have no per-object or
+  per-session cap), and a public session admits any peer within the source caps. A hostile *admitted*
+  viewer (public session) can therefore still cause moq-transport buffering up to what its link delivers
+  until it is closed; the mitigation is closing it (revocation, `SessionCloser::close`), not a transport cap.
 
 ## NF-H6 follow-up: "RSS does not recover" is allocator retention, not a leak
 

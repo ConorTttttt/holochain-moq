@@ -48,40 +48,50 @@ let identity = AdmissionIdentity::new(my_agent_b64, signer); // signer wraps Hol
 let mut node = MoqSubscribeNode::new_with_pinned_identity(url, namespace, expected_transport_identity)?
     .with_setup_timeout(Duration::from_secs(5))
     .with_admission_proof(session_id, identity);
-node.connect_with_cancel(cancel_future).await?;
+node.connect_with_cancel(cancel_future).await?;   // transport + WebTransport + MoQ SETUP only
+let subscription = node.subscribe(track).await?;  // the proof is signed and sent inside this phase
 ```
-Rules: pinning applies on every dial (resumption and 0-RTT are disabled, so there is no cached
-bypass). Build a fresh `MoqSubscribeNode` per attempt; a proof is bound to one connection and is
-never reusable. Public sessions need no identity. An unpinned node cannot present a proof.
-`PinnedConnection`/`ChannelBinding` fields are private (accessors only); application code cannot
-manufacture trusted transport state.
+`subscribe()` returning `Ok` does NOT mean admitted: a refusal surfaces later, at `recv()`, as an
+admission error. Cancelling while the signer is slow: see section 6 for the exact API (the reviewed
+commit's cancellation entry point is listed there).
+Pinning applies on every dial (resumption and 0-RTT are disabled). Build a fresh node per attempt;
+a proof is bound to one connection and is never reusable. Public sessions need no identity. An
+unpinned node cannot present a proof. `PinnedConnection`/`ChannelBinding` fields are private.
+`MoqPublishNode` has no `AccessControl`: it is always unauthenticated and must never carry private media.
 
-## 5. Admitted audio/video track attachment
+## 5. Audio and video tracks
 
-Audio and video stay separate MoQ tracks on one admitted connection. Attach the audio track only
-through the subscription returned after a successful `connect`/`subscribe`. No protected track is
-reachable before admission. Do not open a second connection to "retry" audio; reuse the admitted
-session so one revocation closes both.
+`MoqLivePublication` creates exactly one track per bind (one endpoint, one admission). Audio and video
+therefore need two publications, two connections and two admissions. Share ONE `AccessControl` between
+them (`bind_with_access_control(..., access.clone())`): one `set_policy` then revokes or closes both
+(regression test required, section 11). No protected track is reachable before admission.
 
-## 6. Connection ownership, watch cancellation, revocation
+## 6. Connection ownership, cancellation, revocation
 
-- Dropping `MoqSubscribeNode`/`MoqSubscription` tears the connection down and the publisher frees
-  the registration and pool slot (tested).
-- `connect_with_cancel(cancel)` cancels every setup phase including a slow signer; a cancelled or
-  expired connection is never registered later (`cancelled_viewer_with_slow_signer_is_never_admitted_afterwards`).
-- Browser watch cancellation is Codex's. The offered hook is: drop the node / fire `cancel`. Do not
-  add a second competing mechanism inside `crates/realtime`.
+- Dropping `MoqSubscribeNode`/`MoqSubscription` tears down the connection; the publisher frees the registration and pool slot (tested).
+- Cancellation: `connect_with_cancel` cancels only the connect phase. To cancel during signing or admission use the
+  cancel-aware subscribe entry point recorded in the Reviewed commit table below, or drop the subscription/node.
+  A cancelled or expired connection is never registered later (publisher-side guard, tested).
+- Browser watch cancellation belongs to Codex; the only supported hooks are drop and cancel. Do not add a second mechanism inside `crates/realtime`.
 - Revocation: `AccessControl::set_policy` closes revoked viewers (`0x4144 hm-admission/revoked`) and
-  closes all viewers on public-to-private (`0x4147`). The viewer must treat `0x4144` as terminal
-  (stop retrying) and `0x4147` as "re-admit".
-- GAP: no maximum admission age. Admitted sessions live until revoked or disconnected. An
-  application timer may call `set_policy` to enforce one; `0x4145` is reserved and unused.
+  closes all viewers on public-to-private (`0x4147`). Objects already queued may be delivered for up to the 50 ms close grace.
+- GAP: no maximum admission age; an application timer may call `set_policy` (`0x4145` is reserved, unused).
 
-## 7. Reconnect
+## 7. Reconnect and error classification (two phases)
 
-A reconnect builds a new node and a new signature. Use `crates/node` `RetryPolicy::jittered_delay_before`
-for waves. Retry only on `SetupError::TransportUnavailable`, `AdmissionTimeout`, and `0x4146`.
-Never retry `AuthRejected`, `UnsupportedPeerVersion`, or `0x4144`.
+Connect-time (`SetupError` in the error chain): `TransportUnavailable` (retry, jittered), `AdmissionTimeout`
+(retry, bounded), `Cancelled` (do not retry), `UnsupportedPeerVersion` (do not retry; actionable message),
+`AuthRejected` (pin mismatch or TLS rejection: do not retry blindly; an endpoint may have rotated, so
+re-resolve the advertisement first, then retry at most once).
+Stream-time (from `recv()`): `0x4144` terminal refusals (`not-allowed`, `invalid-proof`, `wrong-verifier`,
+`v1-unsupported`, `version-unsupported`, `revoked`): never retry. `0x4146` retry with jitter.
+`0x4147` re-admit once. Signer failure (conductor down) and plain transport loss surface as
+`TransportLost` and ARE retried, which re-calls the zome signer. Local `AdmissionSetupError`
+(identity mismatch, unpinned, self-verify failure) is terminal.
+KNOWN MISMATCH: `crates/node/src/reconnect.rs` currently retries every `NodeError` except
+`AdmissionRefused`, including `AuthRejected`/`UnsupportedPeerVersion`. Codex must not rely on the
+reconnect loop for terminal classification until that is reconciled (joint review item).
+Do not show transport failures as "access denied".
 
 ## 8. Generation fencing and timeline
 
@@ -99,6 +109,8 @@ not know about audio/video generations. Keep audio position = `start_sample / sa
 | Admission timeout | `SetupError::AdmissionTimeout`, `0x4146` | yes, bounded |
 | Local cancellation | `SetupError::Cancelled` | no |
 | Unsupported peer / legacy v1 | `SetupError::UnsupportedPeerVersion`, `hm-admission/v1-unsupported`, `version-unsupported` | no; show actionable message |
+
+(The section 7 two-phase rules are authoritative; this table is a summary.)
 
 Transport failures are not evidence that access control worked; do not display them as "denied".
 

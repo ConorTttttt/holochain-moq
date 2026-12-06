@@ -63,7 +63,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use url::Url;
@@ -107,6 +107,16 @@ pub const MAX_PREADMISSION_SESSIONS: usize = 128;
 pub const MAX_PREADMISSION_PER_SOURCE: usize = 8;
 /// DEF: admitted pool (matches `MAX_SUBSCRIBER_SESSIONS`).
 pub const MAX_ADMITTED_SESSIONS: usize = 1024;
+/// DEF: admitted sessions per IPv4 address / IPv6 /64 (a NAT or one host cannot fill the pool).
+pub const MAX_ADMITTED_PER_SOURCE: usize = 64;
+/// DEF: admitted sessions per IPv6 /48 (aggregate above the /64).
+pub const MAX_ADMITTED_PER_V6_48: usize = 128;
+/// DEF: client connection receive window. The client RECEIVES the media: 8 MiB is about 5 x the
+/// bandwidth-delay product of a 40 Mbit/s stream at 300 ms RTT (1.5 MB). Engineering default.
+pub const CLIENT_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+/// DEF: client per-stream receive window: one MoQ group (a keyframe plus its delta frames) per
+/// stream; 2 MiB covers a multi-hundred-KiB AV1 keyframe in flight. Engineering default.
+pub const CLIENT_STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 /// DEF: pre-admission concurrent bidirectional streams the peer may open.
 pub const PREADMISSION_BIDI_STREAMS: u32 = 4;
 /// DEF: pre-admission concurrent unidirectional streams the peer may open.
@@ -166,10 +176,13 @@ pub enum TransportError {
     #[error("peer closed the session at its handshake deadline")]
     PeerDeadline,
     /// A TLS alert other than no_application_protocol (certificate / pin / handshake rejected).
-    /// The text keeps the stable marker the node crate classifies identity mismatches by.
-    #[error("transport identity mismatch or TLS handshake rejected")]
+    /// Sent BY THE PEER (so not a pin failure of ours).
+    #[error("TLS handshake rejected by the peer")]
     TlsRejected,
-    #[error("peer certificate does not match the pinned transport identity")]
+    /// Our verifier rejected the peer's certificate (pin mismatch or invalid handshake
+    /// signature). The ONLY variant whose text carries the marker the node crate classifies
+    /// identity mismatches by.
+    #[error("transport identity mismatch: peer certificate does not match the pinned identity")]
     PinMismatch,
     #[error("TLS exporter unavailable")]
     ExporterUnavailable,
@@ -191,20 +204,20 @@ pub enum StartupError {
 /// Map a quinn handshake failure to a typed error. TLS alerts arrive as QUIC crypto errors
 /// (`0x100 + alert`), either local (our verifier rejected the peer) or peer-sent.
 fn classify_connection_error(e: &quinn::ConnectionError) -> TransportError {
-    let code = match e {
-        quinn::ConnectionError::TransportError(te) => Some(u64::from(te.code)),
-        quinn::ConnectionError::ConnectionClosed(cc) => Some(u64::from(cc.error_code)),
-        _ => None,
+    // (code, sent by the peer?)
+    let (code, from_peer) = match e {
+        quinn::ConnectionError::TransportError(te) => (u64::from(te.code), false),
+        quinn::ConnectionError::ConnectionClosed(cc) => (u64::from(cc.error_code), true),
+        _ => return TransportError::Connect,
     };
-    match code {
-        Some(c) if (0x100..=0x1ff).contains(&c) => {
-            if c - 0x100 == 120 {
-                TransportError::UnsupportedPeerVersion
-            } else {
-                TransportError::TlsRejected
-            }
-        }
-        _ => TransportError::Connect,
+    if !(0x100..=0x1ff).contains(&code) {
+        return TransportError::Connect;
+    }
+    match (code - 0x100, from_peer) {
+        (120, _) => TransportError::UnsupportedPeerVersion,
+        // A local TLS failure is our own verifier rejecting the peer: a pin failure.
+        (_, false) => TransportError::PinMismatch,
+        (_, true) => TransportError::TlsRejected,
     }
 }
 
@@ -222,6 +235,33 @@ fn peer_close(conn: &quinn::Connection) -> Option<(u32, Vec<u8>)> {
     }
 }
 
+/// The QUIC application close code for `code` in `mode`: WebTransport clients decode close codes
+/// from the HTTP/3-mapped space, so a connection-level close in that mode uses the mapped value
+/// (exactly what `Session::close` does); raw QUIC carries the code as is.
+fn wire_code(mode: Option<TransportMode>, code: u32) -> quinn::VarInt {
+    match mode {
+        Some(TransportMode::WebTransport) => {
+            quinn::VarInt::try_from(web_transport_quinn::proto::error_to_http3(code))
+                .unwrap_or(quinn::VarInt::from_u32(0))
+        }
+        _ => quinn::VarInt::from_u32(code),
+    }
+}
+
+fn alpn_mode(conn: &quinn::Connection) -> Option<TransportMode> {
+    let alpn = conn
+        .handshake_data()
+        .and_then(|d| d.downcast::<HandshakeData>().ok())
+        .and_then(|d| d.protocol)?;
+    if alpn == WT_ALPN {
+        Some(TransportMode::WebTransport)
+    } else if alpn == moq_transport::setup::ALPN {
+        Some(TransportMode::RawQuic)
+    } else {
+        None
+    }
+}
+
 fn classify_peer_close(conn: &quinn::Connection) -> Option<TransportError> {
     let (code, reason) = peer_close(conn)?;
     if code == crate::admission::ADMISSION_REFUSED_CODE {
@@ -233,23 +273,25 @@ fn classify_peer_close(conn: &quinn::Connection) -> Option<TransportError> {
     }
 }
 
-/// Release builds refuse to start when `SSLKEYLOGFILE` or `HM_DEV_TLS_KEYLOG_FILE` is set. Debug
-/// builds accept them (this module never installs `KeyLogFile` regardless). Binaries call this first
-/// thing in `main`.
+/// Refuse to start when `SSLKEYLOGFILE` or `HM_DEV_TLS_KEYLOG_FILE` is set, in every build except
+/// the explicit development case (feature `dev-tls-keylog` in a debug build). This module never
+/// installs `KeyLogFile` regardless. Binaries call this first thing in `main`.
 pub fn refuse_if_sslkeylogfile_set() -> Result<(), StartupError> {
     check_keylog_env(
         std::env::var_os("SSLKEYLOGFILE").as_deref(),
         std::env::var_os("HM_DEV_TLS_KEYLOG_FILE").as_deref(),
-        !cfg!(debug_assertions),
+        cfg!(all(feature = "dev-tls-keylog", debug_assertions)),
     )
 }
 
 fn check_keylog_env(
     sslkeylogfile: Option<&std::ffi::OsStr>,
     dev_keylog: Option<&std::ffi::OsStr>,
-    release: bool,
+    dev_case: bool,
 ) -> Result<(), StartupError> {
-    if release {
+    // Refused in EVERY build except the explicit development case (feature `dev-tls-keylog` in a
+    // debug build): the decision does not rest on `debug_assertions` alone.
+    if !dev_case {
         if sslkeylogfile.is_some() {
             return Err(StartupError::KeyLogEnvSet("SSLKEYLOGFILE"));
         }
@@ -266,9 +308,14 @@ fn check_keylog_env(
 
 /// DEF: bound on the MoQ SETUP exchange (after transport + WebTransport CONNECT succeeded).
 pub const MOQ_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// DEF: `max_request_id` the publisher side advertises (quinn-independent MoQ flow control).
-/// moq-transport defaults to 100 outstanding requests per session; a viewer needs about 3.
-pub const PREADMISSION_MAX_REQUEST_ID: u64 = 16;
+/// DEF: `max_request_id` advertised at session creation. This is a LIFETIME budget of request
+/// ids for the session, not a limit on outstanding requests: moq-transport 0.16.2 never raises it
+/// (no MAX_REQUEST_ID is sent after SETUP), and a peer's request ids advance by 2, so 64 gives a
+/// viewer about 32 SUBSCRIBE/PUBLISH_NAMESPACE requests per session (moq-transport's own default
+/// is 100). It is the same before and after admission because it cannot be changed later.
+pub const SESSION_MAX_REQUEST_ID: u64 = 64;
+/// Former name of [`SESSION_MAX_REQUEST_ID`].
+pub const PREADMISSION_MAX_REQUEST_ID: u64 = SESSION_MAX_REQUEST_ID;
 const SETUP_ABORT_REASON: &str = "hm-setup/aborted";
 
 /// Why client setup failed. Distinct, caller-matchable classes.
@@ -277,10 +324,13 @@ pub enum SetupError {
     /// Could not reach or talk QUIC/WebTransport to the peer (retryable).
     #[error("transport unavailable")]
     TransportUnavailable,
-    /// Pin mismatch, TLS rejection, or the peer refused admission. Carries the stable marker the
-    /// node crate classifies identity mismatches by.
-    #[error("authentication rejected: transport identity mismatch or admission refused")]
+    /// The peer refused us (admission refused, or it rejected the TLS handshake).
+    #[error("authentication rejected by the peer")]
     AuthRejected,
+    /// Our verifier rejected the peer's certificate. Carries the stable marker the node crate
+    /// classifies identity mismatches by.
+    #[error("transport identity mismatch: peer certificate does not match the pinned identity")]
+    PinMismatch,
     /// A setup phase did not finish in time (connect timeout, SETUP timeout, or peer deadline).
     #[error("admission setup timed out")]
     AdmissionTimeout,
@@ -295,9 +345,10 @@ pub enum SetupError {
 impl SetupError {
     pub fn from_transport(e: &TransportError) -> Self {
         match e {
-            TransportError::PinMismatch
-            | TransportError::TlsRejected
-            | TransportError::AdmissionRefused => SetupError::AuthRejected,
+            TransportError::PinMismatch => SetupError::PinMismatch,
+            TransportError::TlsRejected | TransportError::AdmissionRefused => {
+                SetupError::AuthRejected
+            }
             TransportError::ConnectTimeout | TransportError::PeerDeadline => {
                 SetupError::AdmissionTimeout
             }
@@ -367,7 +418,7 @@ pub async fn establish_moq_client(
 }
 
 /// Server-side MoQ setup with a bounded SETUP exchange and a reduced `max_request_id`
-/// ([`PREADMISSION_MAX_REQUEST_ID`]) so an unadmitted peer cannot queue up to 100 outstanding
+/// ([`SESSION_MAX_REQUEST_ID`], a lifetime budget) so an unadmitted peer cannot queue unbounded
 /// requests. On timeout the session is closed with `hm-admission/deadline` (0x4146).
 pub async fn accept_moq(
     accepted_session: web_transport::Session,
@@ -423,7 +474,7 @@ pub async fn accept_publisher(
 
 fn moq_session_config() -> moq_transport::session::SessionConfig {
     moq_transport::session::SessionConfig {
-        max_request_id: PREADMISSION_MAX_REQUEST_ID,
+        max_request_id: SESSION_MAX_REQUEST_ID,
     }
 }
 
@@ -630,6 +681,10 @@ pub struct PreAdmissionLimits {
     /// Aggregate cap per IPv6 /48 (the /64 bucket is `max_per_source`).
     pub max_per_v6_48: usize,
     pub max_admitted_sessions: usize,
+    /// Admitted sessions per IPv4 address / IPv6 /64.
+    pub max_admitted_per_source: usize,
+    /// Admitted sessions per IPv6 /48.
+    pub max_admitted_per_v6_48: usize,
     /// Server per-stream receive window (fixed for the connection's life).
     pub stream_receive_window: u32,
     /// Server connection-level receive window before admission.
@@ -658,6 +713,8 @@ impl Default for PreAdmissionLimits {
             max_per_source: MAX_PREADMISSION_PER_SOURCE,
             max_per_v6_48: MAX_PREADMISSION_PER_V6_48,
             max_admitted_sessions: MAX_ADMITTED_SESSIONS,
+            max_admitted_per_source: MAX_ADMITTED_PER_SOURCE,
+            max_admitted_per_v6_48: MAX_ADMITTED_PER_V6_48,
             stream_receive_window: STREAM_RECEIVE_WINDOW,
             receive_window: PREADMISSION_RECEIVE_WINDOW,
             admitted_receive_window: ADMITTED_RECEIVE_WINDOW,
@@ -708,6 +765,8 @@ struct LimiterState {
     admitted: usize,
     pre_by_source: HashMap<SourceKey, usize>,
     pre_by_v6_48: HashMap<Prefix48, usize>,
+    admitted_by_source: HashMap<SourceKey, usize>,
+    admitted_by_v6_48: HashMap<Prefix48, usize>,
 }
 
 /// Observable counters (no peer data). One counter per refusal reason.
@@ -727,6 +786,12 @@ pub struct TransportCounters {
     pub retries_source_busy: AtomicU64,
     pub handshake_deadline_closes: AtomicU64,
     pub handshake_failures: AtomicU64,
+    /// Admission refused because the source already holds its share of ADMITTED sessions.
+    pub refused_admitted_per_source: AtomicU64,
+    /// Same, for the IPv6 /48 aggregate.
+    pub refused_admitted_per_prefix: AtomicU64,
+    /// Accepted sessions nobody took before their admission deadline (closed 0x4146).
+    pub accept_queue_deadline_closes: AtomicU64,
     /// Unadmitted connections closed for exceeding the pre-admission receive budget.
     pub preadmission_rx_budget_closes: AtomicU64,
 }
@@ -773,6 +838,8 @@ impl Limiter {
             && s.admitted == 0
             && s.pre_by_source.is_empty()
             && s.pre_by_v6_48.is_empty()
+            && s.admitted_by_source.is_empty()
+            && s.admitted_by_v6_48.is_empty()
     }
 
     pub(crate) fn pending_now(&self) -> usize {
@@ -896,14 +963,39 @@ impl PreAdmissionPermit {
     pub fn admit(self) -> Result<AdmittedPermit, Overload> {
         self.done.store(true, Ordering::SeqCst);
         let limiter = self.limiter.clone();
+        let key = self.key;
+        let p48 = key.prefix48();
         let mut s = limiter.state.lock().unwrap();
         if s.admitted >= limiter.limits.max_admitted_sessions {
             // `self` drops below, releasing the pre-admission slot.
             return Err(Overload);
         }
+        // The per-source cap applies to ADMITTED sessions too: a host cannot fill the pool.
+        if s.admitted_by_source.get(&key).copied().unwrap_or(0)
+            >= limiter.limits.max_admitted_per_source
+        {
+            limiter
+                .counters
+                .refused_admitted_per_source
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(Overload);
+        }
+        if let Some(p) = p48 {
+            if s.admitted_by_v6_48.get(&p).copied().unwrap_or(0)
+                >= limiter.limits.max_admitted_per_v6_48
+            {
+                limiter
+                    .counters
+                    .refused_admitted_per_prefix
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(Overload);
+            }
+            *s.admitted_by_v6_48.entry(p).or_insert(0) += 1;
+        }
         s.admitted += 1;
+        *s.admitted_by_source.entry(key).or_insert(0) += 1;
         drop(s);
-        Ok(AdmittedPermit { limiter })
+        Ok(AdmittedPermit { limiter, key })
     }
 }
 
@@ -932,11 +1024,26 @@ impl Drop for PreAdmissionPermit {
 /// RAII slot in the admitted pool (separate from the pre-admission pool).
 pub struct AdmittedPermit {
     limiter: Arc<Limiter>,
+    key: SourceKey,
 }
 impl Drop for AdmittedPermit {
     fn drop(&mut self) {
         let mut s = self.limiter.state.lock().unwrap();
         s.admitted = s.admitted.saturating_sub(1);
+        if let Some(n) = s.admitted_by_source.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                s.admitted_by_source.remove(&self.key);
+            }
+        }
+        if let Some(p) = self.key.prefix48() {
+            if let Some(n) = s.admitted_by_v6_48.get_mut(&p) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    s.admitted_by_v6_48.remove(&p);
+                }
+            }
+        }
     }
 }
 
@@ -998,8 +1105,7 @@ impl SessionCloser {
             // `Session::close` already closed the QUIC connection in raw mode.
             return;
         }
-        let wire = quinn::VarInt::try_from(web_transport_quinn::proto::error_to_http3(code))
-            .unwrap_or(quinn::VarInt::from_u32(0));
+        let wire = wire_code(Some(self.mode), code);
         let conn = self.conn.clone();
         let grace = self.grace;
         match tokio::runtime::Handle::try_current() {
@@ -1067,6 +1173,14 @@ pub(crate) fn server_transport_config(limits: &PreAdmissionLimits) -> quinn::Tra
     t.max_concurrent_uni_streams(quinn::VarInt::from_u32(limits.preadmission_uni_streams));
     t.stream_receive_window(quinn::VarInt::from_u32(limits.stream_receive_window));
     t.receive_window(quinn::VarInt::from_u32(limits.receive_window));
+    t
+}
+
+/// Client transport config: explicit receive windows sized for media (the client receives it).
+pub(crate) fn client_transport_config() -> quinn::TransportConfig {
+    let mut t = transport_config();
+    t.stream_receive_window(quinn::VarInt::from_u32(CLIENT_STREAM_RECEIVE_WINDOW));
+    t.receive_window(quinn::VarInt::from_u32(CLIENT_RECEIVE_WINDOW));
     t
 }
 
@@ -1212,7 +1326,7 @@ pub struct ServerEndpoint {
     endpoint: quinn::Endpoint,
     local_addr: SocketAddr,
     shared: Arc<ServerShared>,
-    rx: mpsc::Receiver<AcceptedSession>,
+    queue: Arc<AcceptQueue>,
     task: JoinHandle<()>,
 }
 
@@ -1248,13 +1362,13 @@ impl ServerEndpoint {
             limits,
             identity,
         });
-        let (tx, rx) = mpsc::channel(shared.limits.max_preadmission_sessions.max(1));
-        let task = tokio::spawn(accept_loop(endpoint.clone(), shared.clone(), tx));
+        let queue = Arc::new(AcceptQueue::default());
+        let task = tokio::spawn(accept_loop(endpoint.clone(), shared.clone(), queue.clone()));
         Ok(Self {
             endpoint,
             local_addr,
             shared,
-            rx,
+            queue,
             task,
         })
     }
@@ -1270,8 +1384,31 @@ impl ServerEndpoint {
 
     /// Next fully handshaken connection (QUIC + TLS + WebTransport CONNECT / raw QUIC), or `None`
     /// once the endpoint has shut down.
+    ///
+    /// A connection nobody takes before its admission deadline is closed with 0x4146
+    /// `hm-admission/deadline` and its pool slots are released; it is never returned.
     pub async fn accept(&mut self) -> Option<AcceptedSession> {
-        self.rx.recv().await
+        loop {
+            let notified = self.queue.notify.notified();
+            tokio::pin!(notified);
+            // Register interest before checking, so a push between check and await is not missed.
+            notified.as_mut().enable();
+            let slot = self.queue.items.lock().unwrap().pop_front();
+            match slot {
+                Some(slot) => {
+                    if let Some(accepted) = slot.take() {
+                        return Some(accepted);
+                    }
+                    // Expired (already closed): look at the next one.
+                }
+                None => {
+                    if self.queue.closed.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    notified.await;
+                }
+            }
+        }
     }
 
     /// Counters for refusals / retries / deadline closes.
@@ -1299,17 +1436,61 @@ impl Drop for ServerEndpoint {
     }
 }
 
+/// Accepted sessions waiting for `ServerEndpoint::accept`, each with its own deadline timer.
+#[derive(Default)]
+struct AcceptQueue {
+    items: Mutex<std::collections::VecDeque<Arc<QueuedSession>>>,
+    notify: Notify,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl AcceptQueue {
+    fn push(&self, slot: Arc<QueuedSession>) {
+        let mut q = self.items.lock().unwrap();
+        // Drop entries that already expired so the queue stays bounded by live permits.
+        q.retain(|s| s.is_live());
+        q.push_back(slot);
+        drop(q);
+        self.notify.notify_one();
+    }
+}
+
+/// One queued session: whoever takes it first (the acceptor or the deadline timer) wins.
+struct QueuedSession {
+    inner: Mutex<Option<AcceptedSession>>,
+}
+
+impl QueuedSession {
+    fn take(&self) -> Option<AcceptedSession> {
+        self.inner.lock().unwrap().take()
+    }
+    fn is_live(&self) -> bool {
+        self.inner.lock().unwrap().is_some()
+    }
+}
+
+/// Marks the queue closed when the accept loop ends, so `accept()` returns `None`.
+struct CloseQueueOnDrop(Arc<AcceptQueue>);
+impl Drop for CloseQueueOnDrop {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+        self.0.notify.notify_one();
+    }
+}
+
 async fn accept_loop(
     endpoint: quinn::Endpoint,
     shared: Arc<ServerShared>,
-    tx: mpsc::Sender<AcceptedSession>,
+    queue: Arc<AcceptQueue>,
 ) {
+    let _close = CloseQueueOnDrop(queue.clone());
     let mut tasks: JoinSet<()> = JoinSet::new();
     loop {
         tokio::select! {
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                on_incoming(incoming, &shared, &tx, &mut tasks);
+                on_incoming(incoming, &shared, &queue, &mut tasks);
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
@@ -1319,7 +1500,7 @@ async fn accept_loop(
 fn on_incoming(
     incoming: quinn::Incoming,
     shared: &Arc<ServerShared>,
-    tx: &mpsc::Sender<AcceptedSession>,
+    queue: &Arc<AcceptQueue>,
     tasks: &mut JoinSet<()>,
 ) {
     let started = Instant::now();
@@ -1349,7 +1530,7 @@ fn on_incoming(
     };
 
     let shared = shared.clone();
-    let tx = tx.clone();
+    let queue = queue.clone();
     tasks.spawn(async move {
         let deadline = started + shared.limits.handshake_deadline;
         let outcome = server_handshake(connecting, deadline, &shared).await;
@@ -1378,7 +1559,25 @@ fn on_incoming(
                     deadline: started + shared.limits.admission_deadline,
                     permit,
                 };
-                let _ = tx.send(accepted).await;
+                let deadline = accepted.deadline;
+                let slot = Arc::new(QueuedSession {
+                    inner: Mutex::new(Some(accepted)),
+                });
+                queue.push(slot.clone());
+                // Nobody may take it in time (a publisher busy with another peer): the deadline
+                // timer closes it and releases its pool slots instead of leaving it queued.
+                let timer_shared = shared.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(deadline).await;
+                    if let Some(expired) = slot.take() {
+                        timer_shared
+                            .limiter
+                            .counters
+                            .accept_queue_deadline_closes
+                            .fetch_add(1, Ordering::Relaxed);
+                        expired.closer.close(OVERLOAD_CODE, DEADLINE_REASON);
+                    }
+                });
             }
             Err(()) => drop(permit),
         }
@@ -1386,14 +1585,15 @@ fn on_incoming(
 }
 
 /// Closes an unadmitted connection that has received more than `preadmission_rx_budget` bytes.
-/// Polled, so the overshoot is bounded by the peer's rate over one interval (and by the receive
-/// windows), not zero; it ends as soon as the permit is admitted or dropped.
+/// Polled, so the overshoot is the link rate times (the 20 ms interval plus any timer or scheduling
+/// delay), not zero and not "one window"; it ends as soon as the permit is admitted or dropped.
 fn spawn_rx_watchdog(
     conn: quinn::Connection,
     done: Arc<std::sync::atomic::AtomicBool>,
     shared: Arc<ServerShared>,
 ) {
     let budget = shared.limits.preadmission_rx_budget;
+    let mode = alpn_mode(&conn);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -1409,7 +1609,7 @@ fn spawn_rx_watchdog(
                     .counters
                     .preadmission_rx_budget_closes
                     .fetch_add(1, Ordering::Relaxed);
-                conn.close(OVERLOAD_CODE.into(), OVERLOAD_REASON.as_bytes());
+                conn.close(wire_code(mode, OVERLOAD_CODE), OVERLOAD_REASON.as_bytes());
                 return;
             }
         }
@@ -1451,14 +1651,20 @@ async fn server_handshake(
         }),
         Ok(Err(_)) => {
             counters.handshake_failures.fetch_add(1, Ordering::Relaxed);
-            conn.close(0u32.into(), HANDSHAKE_FAILED_REASON.as_bytes());
+            conn.close(
+                wire_code(alpn_mode(&conn), 0),
+                HANDSHAKE_FAILED_REASON.as_bytes(),
+            );
             Err(())
         }
         Err(_) => {
             counters
                 .handshake_deadline_closes
                 .fetch_add(1, Ordering::Relaxed);
-            conn.close(OVERLOAD_CODE.into(), DEADLINE_REASON.as_bytes());
+            conn.close(
+                wire_code(alpn_mode(&conn), OVERLOAD_CODE),
+                DEADLINE_REASON.as_bytes(),
+            );
             Err(())
         }
     }
@@ -1609,7 +1815,7 @@ impl ClientEndpoint {
         Ok(Self {
             endpoint,
             tls: Arc::new(tls),
-            transport: Arc::new(transport_config()),
+            transport: Arc::new(client_transport_config()),
             ipv6,
             connect_timeout: CONNECT_TIMEOUT,
             expected,
@@ -1820,14 +2026,15 @@ mod tests {
     fn sslkeylogfile_release_refusal() {
         use std::ffi::OsStr;
         let x = Some(OsStr::new("/x"));
-        assert!(check_keylog_env(None, None, true).is_ok());
-        assert!(check_keylog_env(x, x, false).is_ok());
+        // `true` = the explicit dev-tls-keylog debug case: nothing is refused there.
+        assert!(check_keylog_env(None, None, false).is_ok());
+        assert!(check_keylog_env(x, x, true).is_ok());
         for (a, b, name) in [
             (x, None, "SSLKEYLOGFILE"),
             (None, x, "HM_DEV_TLS_KEYLOG_FILE"),
             (x, x, "SSLKEYLOGFILE"),
         ] {
-            let err = check_keylog_env(a, b, true).unwrap_err();
+            let err = check_keylog_env(a, b, false).unwrap_err();
             assert!(matches!(err, StartupError::KeyLogEnvSet(n) if n == name));
             assert!(err.to_string().starts_with(name), "{err}");
         }
@@ -2123,13 +2330,14 @@ mod tests {
             .await
             .expect("server must close the stalled connection");
         let elapsed = t0.elapsed();
-        match err {
-            quinn::ConnectionError::ApplicationClosed(ac) => {
-                assert_eq!(u64::from(ac.error_code), u64::from(OVERLOAD_CODE));
-                assert_eq!(ac.reason.as_ref(), DEADLINE_REASON.as_bytes());
-            }
-            other => panic!("unexpected close: {other:?}"),
-        }
+        // h3 ALPN: the code is in the HTTP/3-mapped space, exactly as `Session::close` sends it.
+        assert!(
+            matches!(err, quinn::ConnectionError::ApplicationClosed(_)),
+            "{err:?}"
+        );
+        let (code, reason) = peer_close(&conn).expect("application close");
+        assert_eq!(code, OVERLOAD_CODE);
+        assert_eq!(reason, DEADLINE_REASON.as_bytes());
         assert!(
             elapsed < Duration::from_millis(2500),
             "closed within the deadline window: {elapsed:?}"
@@ -2782,5 +2990,159 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[test]
+    fn admitted_sessions_are_capped_per_source_and_per_prefix() {
+        let l = Limiter::new(PreAdmissionLimits {
+            max_admitted_per_source: 3,
+            max_admitted_per_v6_48: 4,
+            max_per_source: 100,
+            max_per_v6_48: 100,
+            max_preadmission_sessions: 100,
+            ..Default::default()
+        });
+        let a: IpAddr = "203.0.113.1".parse().unwrap();
+        let b: IpAddr = "203.0.113.2".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(l.try_pre(a).ok().unwrap().admit().ok().unwrap());
+        }
+        // A fourth admission from the same source is refused (and frees its pre-admission slot)...
+        let pre = l.try_pre(a).ok().unwrap();
+        assert!(pre.admit().is_err());
+        assert_eq!(
+            l.counters
+                .refused_admitted_per_source
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(l.pre_now(), 0);
+        // ...while a second source is still admitted.
+        held.push(l.try_pre(b).ok().unwrap().admit().ok().unwrap());
+        // Releasing one slot lets the first source in again.
+        held.remove(0);
+        held.push(l.try_pre(a).ok().unwrap().admit().ok().unwrap());
+        drop(held);
+        assert!(l.is_idle());
+        // IPv6: /64 shares the per-source cap, the /48 aggregate caps across /64s.
+        let v: Vec<IpAddr> = ["2001:db8:1:1::1", "2001:db8:1:2::1", "2001:db8:1:3::1"]
+            .iter()
+            .map(|x| x.parse().unwrap())
+            .collect();
+        let mut h = Vec::new();
+        for ip in [v[0], v[0], v[1], v[2]] {
+            h.push(l.try_pre(ip).ok().unwrap().admit().ok().unwrap());
+        }
+        assert!(
+            l.try_pre(v[1]).ok().unwrap().admit().is_err(),
+            "/48 aggregate"
+        );
+        assert_eq!(
+            l.counters
+                .refused_admitted_per_prefix
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
+    fn client_windows_are_explicit_and_server_windows_unchanged() {
+        let c = format!("{:?}", client_transport_config());
+        assert!(c.contains(" receive_window: 8388608,"), "{c}");
+        assert!(c.contains("stream_receive_window: 2097152,"), "{c}");
+        let sv = format!(
+            "{:?}",
+            server_transport_config(&PreAdmissionLimits::default())
+        );
+        assert!(sv.contains(" receive_window: 262144,"), "{sv}");
+    }
+
+    #[test]
+    fn only_a_real_pin_failure_carries_the_identity_mismatch_marker() {
+        const MARKER: &str = "transport identity mismatch";
+        assert!(TransportError::PinMismatch.to_string().contains(MARKER));
+        assert!(SetupError::PinMismatch.to_string().contains(MARKER));
+        for e in [
+            TransportError::TlsRejected,
+            TransportError::AdmissionRefused,
+            TransportError::PeerDeadline,
+            TransportError::Connect,
+            TransportError::UnsupportedPeerVersion,
+        ] {
+            assert!(!e.to_string().contains(MARKER), "{e}");
+            assert!(
+                !SetupError::from_transport(&e).to_string().contains(MARKER),
+                "{e}"
+            );
+        }
+        assert_eq!(
+            SetupError::from_transport(&TransportError::PinMismatch),
+            SetupError::PinMismatch
+        );
+        assert_eq!(
+            SetupError::from_transport(&TransportError::TlsRejected),
+            SetupError::AuthRejected
+        );
+    }
+
+    #[test]
+    fn webtransport_close_codes_are_http3_mapped() {
+        let wt = wire_code(Some(TransportMode::WebTransport), OVERLOAD_CODE);
+        assert_eq!(
+            u64::from(wt),
+            web_transport_quinn::proto::error_to_http3(OVERLOAD_CODE)
+        );
+        assert_eq!(
+            u64::from(wire_code(Some(TransportMode::RawQuic), OVERLOAD_CODE)),
+            u64::from(OVERLOAD_CODE)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_session_nobody_takes_is_closed_at_its_deadline() {
+        let (c, k, id) = fixture("queue-deadline");
+        let limits = PreAdmissionLimits {
+            admission_deadline: Duration::from_millis(400),
+            ..Default::default()
+        };
+        let mut server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        let client = ClientEndpoint::new_pinned(id).unwrap();
+        // The connection completes, but the application never calls `accept()`.
+        let pc = client
+            .connect(&url(server.local_addr(), "moqt"))
+            .await
+            .unwrap();
+        let t0 = Instant::now();
+        tokio::time::timeout(Duration::from_secs(3), pc.session().closed())
+            .await
+            .expect("an untaken session must be closed at its admission deadline");
+        assert!(t0.elapsed() < Duration::from_millis(2500));
+        let (code, reason) = peer_close(&pc.closer().conn).expect("application close");
+        assert_eq!(code, OVERLOAD_CODE);
+        assert_eq!(reason, DEADLINE_REASON.as_bytes());
+        assert_eq!(
+            server
+                .counters()
+                .accept_queue_deadline_closes
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            server.shared.limiter.pre_now(),
+            0,
+            "its pool slot is released"
+        );
+        // The expired session is never handed out afterwards.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), server.accept())
+                .await
+                .is_err()
+        );
+        // A session accepted in time is still delivered.
+        let u2 = url(server.local_addr(), "moqt");
+        let (pc2, acc) = tokio::join!(client.connect(&u2), server.accept());
+        pc2.unwrap();
+        assert!(acc.is_some());
     }
 }

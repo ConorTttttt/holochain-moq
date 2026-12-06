@@ -102,7 +102,7 @@ async fn cancel_during_transport_connect() {
 }
 
 #[tokio::test]
-async fn wrong_pin_is_auth_rejected() {
+async fn wrong_pin_is_pin_mismatch_with_the_node_marker() {
     let (c, k, id) = certs_for("auth");
     let server = ServerEndpoint::bind(loopback(), &c, &k, PreAdmissionLimits::default()).unwrap();
     let mut wrong = id;
@@ -115,8 +115,10 @@ async fn wrong_pin_is_auth_rejected() {
         std::future::pending(),
     )
     .await;
-    assert_eq!(res.err(), Some(SetupError::AuthRejected));
-    assert!(SetupError::AuthRejected
+    let err = res.err();
+    assert_eq!(err, Some(SetupError::PinMismatch));
+    assert!(err
+        .unwrap()
         .to_string()
         .contains("transport identity mismatch"));
 }

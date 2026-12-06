@@ -23,6 +23,12 @@ use holochain_moq_protocol::{agent_verifying_key, AgentPubKeyB64, SessionId};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+/// DEF: most concurrently admitted sessions one agent (canonical key) may hold. A viewer needs
+/// one; a few allow for reconnect overlap and several devices. Beyond it a connection is refused
+/// retryably (`0x4146 hm-admission/overload`), so one allowed or compromised agent cannot take the
+/// publication's whole admitted pool.
+pub const MAX_SESSIONS_PER_AGENT: usize = 8;
+
 /// Who may be served. `Private` holds the allow-list; the publisher's own agent is always allowed
 /// in addition (it is not part of the set).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,19 +111,47 @@ struct Inner {
     session_id: SessionId,
     self_agent: AgentPubKeyB64,
     self_key: Key,
+    max_per_agent: usize,
     state: Mutex<RegistryState>,
 }
 
-/// Shared, cheaply cloneable access registry for one publication.
+/// Shared, cheaply cloneable access registry (one per access policy; several publications, e.g.
+/// audio and video of one session, may share ONE so a single `set_policy` revokes them all).
+///
+/// Registration is crate-internal: only the publisher's own session task, after verifying a proof
+/// (or deciding a session is public), can create registry entries. External code cannot:
+///
+/// ```compile_fail
+/// use holochain_moq_realtime::{AccessControl, AccessPolicy};
+/// let ac = AccessControl::new(
+///     holochain_moq_protocol::SessionId(uuid::Uuid::nil()),
+///     "agent".to_string(),
+///     AccessPolicy::Public,
+/// );
+/// struct C;
+/// impl holochain_moq_realtime::Closer for C { fn close(&self, _: u32, _: &'static str) {} }
+/// let _ = ac.register_admitted(1, "agent".to_string(), std::sync::Arc::new(C));
+/// ```
 #[derive(Clone)]
 pub struct AccessControl(Arc<Inner>);
 
 impl AccessControl {
     /// A registry for `session_id` published by `self_agent` (always allowed).
     pub fn new(session_id: SessionId, self_agent: AgentPubKeyB64, policy: AccessPolicy) -> Self {
+        Self::with_max_sessions_per_agent(session_id, self_agent, policy, MAX_SESSIONS_PER_AGENT)
+    }
+
+    /// [`Self::new`] with an explicit per-agent cap on concurrently admitted sessions.
+    pub fn with_max_sessions_per_agent(
+        session_id: SessionId,
+        self_agent: AgentPubKeyB64,
+        policy: AccessPolicy,
+        max_per_agent: usize,
+    ) -> Self {
         Self(Arc::new(Inner {
             session_id,
             self_key: canon(&self_agent),
+            max_per_agent,
             self_agent,
             state: Mutex::new(RegistryState {
                 epoch: 0,
@@ -140,6 +174,11 @@ impl AccessControl {
     /// A snapshot of the current policy.
     pub fn policy(&self) -> AccessPolicy {
         self.0.state.lock().unwrap().policy.clone()
+    }
+
+    /// Is the CURRENT policy public? (No allow-list clone.)
+    pub fn is_public(&self) -> bool {
+        self.0.state.lock().unwrap().policy.is_public()
     }
 
     /// The current epoch (incremented by every [`Self::set_policy`], even a no-op).
@@ -226,12 +265,15 @@ impl AccessControl {
     /// Register a session that is served without a proof. Succeeds only if the CURRENT policy is
     /// `Public`; otherwise the caller closes with [`Refusal::PolicyChanged`]
     /// (`0x4147`, retryable: the viewer reconnects and proves itself if it has an identity).
-    pub fn register_public(
+    pub(crate) fn register_public(
         &self,
         conn_seq: u64,
         closer: Arc<dyn Closer>,
     ) -> Result<RegisteredSession, Refusal> {
         let mut st = self.0.state.lock().unwrap();
+        if st.sessions.contains_key(&conn_seq) {
+            return Err(Refusal::Overload);
+        }
         if !st.policy.is_public() {
             return Err(Refusal::PolicyChanged);
         }
@@ -255,13 +297,17 @@ impl AccessControl {
     /// Register a cryptographically proven `agent`. The agent is checked against the CURRENT
     /// policy under the lock (so a `set_policy` that raced the verification is honoured): not
     /// allowed -> `NotAllowed`. A `Public` current policy admits any proven agent.
-    pub fn register_admitted(
+    pub(crate) fn register_admitted(
         &self,
         conn_seq: u64,
         agent: AgentPubKeyB64,
         closer: Arc<dyn Closer>,
-    ) -> Result<RegisteredSession, RefusalReason> {
+    ) -> Result<RegisteredSession, Refusal> {
         let mut st = self.0.state.lock().unwrap();
+        if st.sessions.contains_key(&conn_seq) {
+            // A connection sequence number is registered at most once.
+            return Err(Refusal::Overload);
+        }
         let entry = Entry {
             key: canon(&agent),
             kind: SessionKind::Admitted(agent),
@@ -269,7 +315,16 @@ impl AccessControl {
             closer,
         };
         if !Self::entry_allowed(&self.0.self_key, &st.resolved, &entry) {
-            return Err(RefusalReason::NotAllowed);
+            return Err(Refusal::Admission(RefusalReason::NotAllowed));
+        }
+        let same_agent = st
+            .sessions
+            .values()
+            .filter(|e| matches!(e.kind, SessionKind::Admitted(_)) && e.key == entry.key)
+            .count();
+        if same_agent >= self.0.max_per_agent {
+            // One allowed (or compromised) agent cannot take the whole admitted pool.
+            return Err(Refusal::Overload);
         }
         let epoch = st.epoch;
         st.sessions.insert(conn_seq, entry);
@@ -411,7 +466,7 @@ mod tests {
         assert_eq!(
             a.register_admitted(1, "mallory".into(), Arc::new(Rec::default()))
                 .unwrap_err(),
-            RefusalReason::NotAllowed
+            Refusal::Admission(RefusalReason::NotAllowed)
         );
         assert_eq!(
             a.register_public(2, Arc::new(Rec::default())).unwrap_err(),
@@ -518,7 +573,7 @@ mod tests {
                     assert_eq!(closed.load(Ordering::SeqCst), 1, "iteration {iteration}");
                     assert_eq!(a.registered_count(), 0);
                 }
-                Err(RefusalReason::NotAllowed) => {
+                Err(Refusal::Admission(RefusalReason::NotAllowed)) => {
                     assert_eq!(closed.load(Ordering::SeqCst), 0, "iteration {iteration}");
                 }
                 Err(other) => panic!("unexpected refusal {other:?}"),

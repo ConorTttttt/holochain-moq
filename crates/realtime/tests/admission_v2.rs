@@ -1363,3 +1363,165 @@ async fn cancelled_viewer_with_slow_signer_is_never_admitted_afterwards() {
     ));
     assert_eq!(access.admitted_agents(), vec![bob]);
 }
+
+// ------------------------------------------------------------------------------------------
+// Per-agent cap, shared registry across publications
+// ------------------------------------------------------------------------------------------
+
+/// One allowed agent cannot take every admitted slot: past the per-agent cap its connections are
+/// refused retryably (`0x4146`), while another allowed agent is still admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_agent_cannot_take_all_admitted_sessions() {
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let (ck, carol) = keypair(3);
+    let dir = temp_dir("agentcap");
+    let (cert, key, pin) =
+        holochain_moq_realtime::certs::generate_localhost_cert_with_identity(&dir).unwrap();
+    let access = holochain_moq_realtime::AccessControl::with_max_sessions_per_agent(
+        session,
+        alice,
+        AccessPolicy::private([bob.clone(), carol.clone()]),
+        2,
+    );
+    let mut publication = MoqLivePublication::bind_configured(
+        "127.0.0.1:0".parse().unwrap(),
+        &cert,
+        &key,
+        "alice",
+        "t",
+        Default::default(),
+        Some(access.clone()),
+        lim(2000),
+    )
+    .unwrap();
+    publication
+        .send(Bytes::from_static(b"media-x"))
+        .await
+        .unwrap();
+    let addr = publication.local_addr();
+
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut s = try_join(addr, pin, session, Some(identity(bk.clone(), bob.clone())))
+            .await
+            .unwrap();
+        assert!(is_media(
+            &timeout(T, s.recv()).await.unwrap().unwrap().unwrap()
+        ));
+        held.push(s);
+    }
+    // The third bob connection is refused retryably, and receives nothing.
+    let err =
+        refusal_of(try_join(addr, pin, session, Some(identity(bk.clone(), bob.clone()))).await)
+            .await;
+    assert_eq!(retryable_admission_code(&err), Some(0x4146), "{err:#}");
+    assert!(!is_admission_refused(&err));
+    assert_eq!(
+        access
+            .admitted_agents()
+            .iter()
+            .filter(|a| **a == bob)
+            .count(),
+        2
+    );
+    // Another allowed agent still gets in.
+    let mut c = try_join(addr, pin, session, Some(identity(ck, carol.clone())))
+        .await
+        .unwrap();
+    assert!(is_media(
+        &timeout(T, c.recv()).await.unwrap().unwrap().unwrap()
+    ));
+    // And a slot frees when one of bob's sessions ends.
+    drop(held.pop());
+    wait_until("bob below the cap", || {
+        access
+            .admitted_agents()
+            .iter()
+            .filter(|a| **a == bob)
+            .count()
+            == 1
+    })
+    .await;
+    let mut again = try_join(addr, pin, session, Some(identity(bk, bob)))
+        .await
+        .unwrap();
+    assert!(is_media(
+        &timeout(T, again.recv()).await.unwrap().unwrap().unwrap()
+    ));
+}
+
+/// Audio and video publications of one session share ONE `AccessControl`: a single revocation
+/// closes the viewer on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_publications_sharing_one_registry_are_both_revoked_by_one_set_policy() {
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let access = holochain_moq_realtime::AccessControl::new(
+        session,
+        alice,
+        AccessPolicy::private([bob.clone()]),
+    );
+    let mut pubs = Vec::new();
+    for label in ["video", "audio"] {
+        let dir = temp_dir(label);
+        let (cert, key, pin) =
+            holochain_moq_realtime::certs::generate_localhost_cert_with_identity(&dir).unwrap();
+        let publication = MoqLivePublication::bind_with_access_control(
+            "127.0.0.1:0".parse().unwrap(),
+            &cert,
+            &key,
+            "alice",
+            "t",
+            Default::default(),
+            access.clone(),
+        )
+        .unwrap();
+        let addr = publication.local_addr();
+        let (stop, task) = spawn_sender(publication, Duration::from_millis(20));
+        pubs.push((addr, pin, stop, task));
+    }
+    let mut subs = Vec::new();
+    for (addr, pin, _, _) in &pubs {
+        let mut s = try_join(
+            *addr,
+            *pin,
+            session,
+            Some(identity(bk.clone(), bob.clone())),
+        )
+        .await
+        .unwrap();
+        assert!(is_media(
+            &timeout(T, s.recv()).await.unwrap().unwrap().unwrap()
+        ));
+        subs.push(s);
+    }
+    assert_eq!(
+        access.admitted_agents().len(),
+        2,
+        "one registry entry per publication"
+    );
+    access.set_policy(AccessPolicy::private([]));
+    assert!(access.admitted_agents().is_empty());
+    for (i, sub) in subs.iter_mut().enumerate() {
+        let err = loop {
+            match timeout(Duration::from_secs(2), sub.recv()).await {
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => panic!("publication {i}: clean end"),
+                Ok(Err(e)) => break e,
+                Err(_) => panic!("publication {i}: not revoked"),
+            }
+        };
+        assert_eq!(
+            refusal_reason(&err),
+            Some(RefusalReason::Revoked),
+            "publication {i}: {err:#}"
+        );
+    }
+    for (_, _, stop, task) in pubs {
+        let _ = stop.send(());
+        task.await.unwrap().finish(Duration::from_millis(20)).await;
+    }
+}

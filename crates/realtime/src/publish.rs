@@ -85,11 +85,24 @@ impl PublishTransport for MoqPublishNode {
         .context("QUIC endpoint closed before a peer connected")?;
         tracing::info!(peer = %accepted.remote, "accepted QUIC connection");
 
+        // The accepted session carries its admission deadline: never spend more than what is left
+        // of it (a peer that waited in the queue has already used part of its time).
+        let remaining = accepted
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            accepted.closer.close(
+                crate::quic_transport::OVERLOAD_CODE,
+                crate::quic_transport::DEADLINE_REASON,
+            );
+            return Err(crate::quic_transport::SetupError::AdmissionTimeout)
+                .context("accepted session passed its admission deadline");
+        }
         let (session, publisher) = crate::quic_transport::accept_publisher(
             accepted.session,
             accepted.transport,
             &accepted.closer,
-            self.setup_timeout,
+            self.setup_timeout.min(remaining),
         )
         .await
         .context("MoQT publisher handshake failed")?;
