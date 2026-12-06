@@ -63,3 +63,15 @@ Session agents (IDs valid only while the session lives; context large, treat as 
 - `a9786f529d8b8b3cc` wrapper owner and `ac437a8784970baff` admission owner: reusable for follow-ups inside their own files (flake fix, field privacy) if still alive.
 - `aa942cdb1fac5397b`, `a63c1259318370096` G1 reviewers: they saw the fixes; use FRESH reviewers for G2 and for any new code (independence).
 - Fresh contexts required: any NF-3/NF-4 implementation, G2 review, dependency-upgrade proposal (OD-7), capability-format standards review (OD-6).
+
+
+## Sprint 3.5B outcome (2026-12-06)
+
+- PR #16 (`fix/network-admission-v2`) head `0bd29d8ad0ae825db0aacbf523bd8406bb759126`, pushed non-force; base unchanged. Code-reviewed SHA `faa19bc69d9ff442187a36d83b61d54efc441ec4`; later commit is docs only. Start was `97bb839`.
+- Authoritative records live on the PR #16 branch under `docs/network-foundations/`: `SPRINT-3.5B-REPORT.md` (work packages, findings register, release gates, honest test ledger),
+  `NF-H-VERIFICATION.md`, `NF-H-VERIFICATION-2.md`, `NF-H-TRANSPORT-NOTES.md`, `F05-AND-SIGNING-EXPOSURE.md`, `AUDIOVISUAL-INTEGRATION-HANDOFF.md` (Codex).
+- Lead-detected regression (task leak, passes on e169df2, failed at 1be6488) fixed in faa19bc; do not describe it as flakiness.
+- Gate status: independent reviewers A and B found no unresolved Critical/High at the final code. Open Mediums R1 (admitted-pool exhaustion by many sources), R2 (viewer memory vs hostile publisher), P1 (distinct-source pool pressure unmeasured), P2 (no max admission age). These and F-05/signing exposure block internet exposure.
+- Not executed: holochain-e2e, real conductors, distinct-source/hosted tests, release-profile RSS. Not approved/started: NF-3, NF-4, relays, dependency upgrades, merging, deployment.
+- Codex-facing shared edits: `crates/node/src/reconnect.rs` (jitter; its retry classification mismatches the handoff rules), `crates/node/Cargo.toml` (tokio `test-util` dev-dependency), `crates/hdk-bridge` (error text, no agent keys). Codex's published branches touch only `crates/app-web`.
+- Agent reuse: transport owner (`a9786f529d8b8b3cc`) and admission owner (`ac437a8784970baff`) are reusable for follow-ups in their files; reviewers A (`af479436b15a7b60b`) and B (`a648fd286ee7a6696`) have now seen the fixes and must be replaced with fresh contexts for any future review.
