@@ -1,0 +1,125 @@
+# Audiovisual integration handoff (Claude networking -> Codex application work)
+
+Status: DRAFT for the final reviewed commit. The exact reviewed commit is recorded in the
+"Reviewed commit" table at the end; do not integrate against any other SHA.
+Source of truth is committed code on `fix/network-admission-v2` (PR #16). Examples below are
+copied from the real signatures; if they differ from the code, the code wins.
+
+## 1. Ownership
+
+| Area | Owner | Notes |
+|---|---|---|
+| `crates/realtime/src/{quic_transport,publish,subscribe,live,admission,access}.rs` | Claude | Security-sensitive. Changes need joint review. |
+| `crates/realtime/tests/{nf*,admission*}.rs`, `tests/support` | Claude | Regression gate, see section 11. |
+| `crates/node/src/reconnect.rs` | Shared | Claude added `jittered_delay_before` only. Codex may extend the reconnect loop; keep the jitter and the error classification. |
+| `crates/app-web/**`, browser watch lifecycle, UI, `crates/app`, `crates/av-reconnect`, `crates/hdk-bridge` | Codex | Released for integration. |
+| `crates/screenshare`, `crates/holochain-e2e` | Codex | Released; Claude has not changed them. |
+| `crates/protocol`, `dna/`, `dnas/`, root dependency versions | Nobody | Frozen. Directory DNA hash `uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`, social `uhC0kvGzdqQD0-sn5KkbXuUa38ZQ7FxnHEgvLzts9xM98AlW9V4YQ`. |
+
+Shared build lock (proposal, not yet agreed by Codex): wrap heavy cargo runs in
+`flock /mnt/holochain/build-cache/shared-build.lock cargo ... -j2`, with `TMPDIR` under
+`/mnt/holochain`, never `/tmp`.
+
+## 2. Stable interfaces (do not change without joint review)
+
+- `MoqPublishNode::bind(addr, cert_path, key_path, namespace)`, `with_setup_timeout`, `with_accept_wait`.
+- `MoqLivePublication::bind_with_access_control(addr, cert, key, namespace, track, keyframe_requests, access)`.
+- `AccessControl::new(session_id, self_agent, policy)`, `set_policy`, `epoch`, `registered_count`.
+- `MoqSubscribeNode::new_with_pinned_identity(url, namespace, expected)`, `with_admission_proof(session_id, identity)`, `with_setup_timeout`, `connect_with_cancel`.
+- `AdmissionIdentity::new(agent, signer)`; `AdmissionSigner` = `Arc<dyn Fn(AppSessionId, Challenge) -> BoxFuture<Result<(AgentPubKeyB64, [u8;64])>>>`.
+- Error helpers: `is_admission_refused`, `refusal_reason`, `retryable_admission`, `admission_setup_error`, `is_transport_lost`, `quic_transport::SetupError`.
+- Close codes: `0x4144` terminal, `0x4146` retryable (deadline/overload), `0x4147` policy changed. Wire format: `ADMISSION-V2-SPEC.md` revision 2.
+
+## 3. Publisher construction
+
+```rust
+let access = AccessControl::new(session_id, self_agent_b64, AccessPolicy::private(allowed_agents));
+let publication = MoqLivePublication::bind_with_access_control(
+    addr, &cert_path, &key_path, namespace, track, keyframe_requests, access.clone(),
+)?;
+```
+The certificate fingerprint (SHA-256 of the complete DER cert) is the transport identity published
+through Holochain. The publisher owns `access`; keep the clone to change policy later.
+
+## 4. Subscriber and private admission
+
+```rust
+let identity = AdmissionIdentity::new(my_agent_b64, signer); // signer wraps HolochainPeerDirectory::sign_admission_proof
+let mut node = MoqSubscribeNode::new_with_pinned_identity(url, namespace, expected_transport_identity)?
+    .with_setup_timeout(Duration::from_secs(5))
+    .with_admission_proof(session_id, identity);
+node.connect_with_cancel(cancel_future).await?;
+```
+Rules: pinning applies on every dial (resumption and 0-RTT are disabled, so there is no cached
+bypass). Build a fresh `MoqSubscribeNode` per attempt; a proof is bound to one connection and is
+never reusable. Public sessions need no identity. An unpinned node cannot present a proof.
+`PinnedConnection`/`ChannelBinding` fields are private (accessors only); application code cannot
+manufacture trusted transport state.
+
+## 5. Admitted audio/video track attachment
+
+Audio and video stay separate MoQ tracks on one admitted connection. Attach the audio track only
+through the subscription returned after a successful `connect`/`subscribe`. No protected track is
+reachable before admission. Do not open a second connection to "retry" audio; reuse the admitted
+session so one revocation closes both.
+
+## 6. Connection ownership, watch cancellation, revocation
+
+- Dropping `MoqSubscribeNode`/`MoqSubscription` tears the connection down and the publisher frees
+  the registration and pool slot (tested).
+- `connect_with_cancel(cancel)` cancels every setup phase including a slow signer; a cancelled or
+  expired connection is never registered later (`cancelled_viewer_with_slow_signer_is_never_admitted_afterwards`).
+- Browser watch cancellation is Codex's. The offered hook is: drop the node / fire `cancel`. Do not
+  add a second competing mechanism inside `crates/realtime`.
+- Revocation: `AccessControl::set_policy` closes revoked viewers (`0x4144 hm-admission/revoked`) and
+  closes all viewers on public-to-private (`0x4147`). The viewer must treat `0x4144` as terminal
+  (stop retrying) and `0x4147` as "re-admit".
+- GAP: no maximum admission age. Admitted sessions live until revoked or disconnected. An
+  application timer may call `set_policy` to enforce one; `0x4145` is reserved and unused.
+
+## 7. Reconnect
+
+A reconnect builds a new node and a new signature. Use `crates/node` `RetryPolicy::jittered_delay_before`
+for waves. Retry only on `SetupError::TransportUnavailable`, `AdmissionTimeout`, and `0x4146`.
+Never retry `AuthRejected`, `UnsupportedPeerVersion`, or `0x4144`.
+
+## 8. Generation fencing and timeline
+
+Each reconnect must carry a new generation in the application layer; discard audio/video objects
+from earlier generations. `crates/realtime` fences its own sessions (global `conn_seq`) but does
+not know about audio/video generations. Keep audio position = `start_sample / sample_rate` and use
+`crates/media-timeline` for skew; arrival time must not drive sync.
+
+## 9. Error classification
+
+| Class | Source | Retry |
+|---|---|---|
+| Transport unavailable | `SetupError::TransportUnavailable` | yes, jittered |
+| Authentication rejected / identity mismatch | `SetupError::AuthRejected` ("transport identity mismatch" marker), `0x4144` not-allowed / invalid-proof / wrong-verifier / revoked | no |
+| Admission timeout | `SetupError::AdmissionTimeout`, `0x4146` | yes, bounded |
+| Local cancellation | `SetupError::Cancelled` | no |
+| Unsupported peer / legacy v1 | `SetupError::UnsupportedPeerVersion`, `hm-admission/v1-unsupported`, `version-unsupported` | no; show actionable message |
+
+Transport failures are not evidence that access control worked; do not display them as "denied".
+
+## 10. Outstanding security limitations
+
+See `GATE-G1-REPORT.md`, `NF-H-TRANSPORT-NOTES.md`, `NF-H-VERIFICATION.md`, `F05-AND-SIGNING-EXPOSURE.md`.
+Notably: no hard pre-admission memory cap (moq-transport buffers without a byte cap), pool
+exhaustion from many distinct sources, no maximum admission age, local signing oracle reachable by
+holders of app-interface credentials, allowlist visible in the DHT (F-05). This work does not
+authorise internet-facing deployment.
+
+## 11. Regression requirements for integration
+
+Before merging any change touching the files in section 1: `admission`, `admission_v2`,
+`admission_v2_dos`, `admission_v2_redaction`, `nf1_quic_transport`, `nf_h1_setup`, `live_fanout` and
+`reconnect*` test targets pass, and the DNA hashes above are unchanged. `admission_v2_impaired` has a
+documented residual flake (see `NF-H-VERIFICATION.md`).
+
+## Reviewed commit
+
+| Item | Value |
+|---|---|
+| Branch | `fix/network-admission-v2` |
+| Reviewed SHA | TO BE FILLED after independent review |
