@@ -21,3 +21,20 @@ For ST-02, have the transport owner review registering the public namespace befo
 Local initial checkout `c3fa85b79c889bb19807b6769267e08d0a494baf`, Linux host, persistent scratch. `REQUIRE_HC=1 ./scripts/ci/verify-dna-artifacts.sh` and `./scripts/ci/verify-supply-chain-pins.sh` **PASS** (combined wall time under one second). `hc` 0.7.0 verified both exact DNA hashes. All three committed SHA-256 artifact checks passed and the comparison to Alpha 2 for `dna/` and `dnas/` was empty. No zome rebuild or conductor interaction occurred.
 
 Hosted compilation and execution evidence for corrective commits is recorded separately from this baseline. No local heavyweight build was scheduled. Host preflight found 4.3 GiB available RAM, effectively full swap and 331 GiB persistent disk. Read-only listener inspection confirmed physical conductor PID 2345024 still owned loopback TCP 4444. Shared Claude/Codex build lock participation remains unconfirmed.
+
+## Reviewed correction and hosted verification
+
+PR #10 received reviewed commit `f02869110963fffa3b5fd037e1b0990706c743d6` by non-force push. GitHub created four pull-request runs for this exact head on 2026-12-06 16:01:31 UTC. The initial snapshot found zero duplicate push runs.
+
+| Scope | Hosted run |
+| --- | --- |
+| Native Windows x64 MSVC | [47670469643](https://github.com/ConorTttttt/holochain-moq/actions/runs/47670469643) |
+| Fast PR | [47670469636](https://github.com/ConorTttttt/holochain-moq/actions/runs/47670469636) |
+| Chromium and Firefox live QA | [47670469628](https://github.com/ConorTttttt/holochain-moq/actions/runs/47670469628) |
+| Holochain DNA and serial E2E | [47670469629](https://github.com/ConorTttttt/holochain-moq/actions/runs/47670469629) |
+
+Local Linux exact-commit checks **PASS**: `python3 scripts/ci/validate-workflows.py` (4), actionlint 1.7.12, `bash -n scripts/ci/run-screenshare-with-backtrace.sh`, `node --check scripts/live-qa/run.mjs`, `node --test crates/app-web/src/static/*.test.js` (4 files, 83 ms), both artifact hashes and supply-chain scripts above, and committed diff scope and whitespace. Combined wall time 0.41s. The guarded diagnostic helper preserved the test exit status. The Windows worker and fresh reviewer independently matched the pinned archive hashes, verified the upstream libsodium minisign signature, and inspected the x64 v143 static library. Windows-native execution remains hosted-only.
+
+The browser harness now launches the Ubuntu hosted runner's Chrome package under its shipped AppArmor profile with sandboxing enabled and logs the exact browser version. The tab test validates the active watch ID, no owner credential or affordance, real unowned UI, zero second-tab media sockets and canvas paints and uninterrupted owner playback. The same-DNA follow test precedes propagation checks for the exact profile action, with status-only evidence. Browser images change over time, and the hosted run records the selected Chrome version. [Chromium AppArmor guidance](https://raw.githubusercontent.com/chromium/chromium/main/docs/security/apparmor-userns-restrictions.md) · [GitHub Ubuntu runner inventory](https://github.com/actions/runner-images/blob/ubuntu24/20261129.29/images/ubuntu/Ubuntu2404-Readme.md)
+
+The same-repository PR E2E workflow can capture the screenshare process's faulting stack and library names with bounded private scratch on the disposable GitHub runner. The script restores the core setting, removes the dump, and propagates the test exit status. A large or uncapturable dump may yield only a warning. No raw dumps are uploaded. Local mock cleanup and exit tests **PASS** for the diagnostic worker's implementation. Kernel capture remains conditional on a renewed crash and the live runner.

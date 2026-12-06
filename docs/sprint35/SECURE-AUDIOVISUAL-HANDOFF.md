@@ -10,7 +10,29 @@
 4. Bring in #8 at `516fafa273fca0c25f2fcda9c96298e6b2cc9c1b`, retaining both its audio module declarations and #16's identity, key-log and logging changes in `crates/app-web/src/main.rs`. A read-only three-way comparison of these exact heads auto-combined that file. Recheck it and the workflow triggers at the selected heads.
 5. Bring in #13's increment above #8 at `6c11b5f18755dfbb0622c902d1e48f50ad27a5e5`. Use local merges of the pinned topic tips in the isolated candidate to preserve merge ancestry and record each resulting commit. Leave the existing PR bases and branches intact. Verify git ancestry and review the diff at each integration boundary.
 
-No local candidate was created during planning. The direct incremental file intersection of #16 with #10, #13 and #15 was empty at the preflight heads. A clean file merge does not establish compatibility. [Branch inventory](BRANCH-CONSOLIDATION.md)
+The actual #8/#16 merge base is `674cc8faac1dbdd1c5a60f5a70f4a666725755a9`. PR #8 targets #7, whose later Alpha 2 report commit is on a parallel tip. Preserve both report commits by merging the exact pinned topics into the isolated candidate. No local candidate was created during planning. The direct incremental file intersection of #16 with #10, #13 and #15 was empty at the preflight heads. A clean file merge does not establish compatibility. [Branch inventory](BRANCH-CONSOLIDATION.md)
+
+## Reproduce after the integration gate opens
+
+Set `reviewed_ci_sha` and `reviewed_network_sha` to the approved full commit IDs. The latter must be the agreed Claude revision, with #16 compatibility and ownership recorded. These commands create only the isolated local candidate. Apply any other approved regression commits in recorded order before the networking merge.
+
+```bash
+set -e
+git fetch --no-tags origin
+git cat-file -e "${reviewed_ci_sha:?Set the approved CI revision}^{commit}"
+git cat-file -e "${reviewed_network_sha:?Set the approved networking revision}^{commit}"
+candidate=/mnt/holochain/moq-codex-sprint3/.codex-worktrees/sprint36-secure-av
+git worktree add -b integration/sprint36-secure-audiovisual "$candidate" \
+  e169df221b27079c4ff5f46eff2bb683bab0021c
+git -C "$candidate" merge --no-ff "$reviewed_ci_sha"
+git -C "$candidate" merge --no-ff "$reviewed_network_sha"
+git -C "$candidate" merge --no-ff 516fafa273fca0c25f2fcda9c96298e6b2cc9c1b
+git -C "$candidate" merge --no-ff 6c11b5f18755dfbb0622c902d1e48f50ad27a5e5
+git -C "$candidate" diff --exit-code e169df221b27079c4ff5f46eff2bb683bab0021c -- dna dnas
+git -C "$candidate" log --first-parent --format='%H %s'
+```
+
+Resolve any conflict by joint ownership and rerun the protected-file diff and artifact checks before adding application cancellation, then live Opus. Commit each correction independently and verify the resulting head in hosted CI.
 
 ## Application and networking handshake
 
