@@ -204,9 +204,9 @@ impl MoqSubscribeNode {
     /// to admit us. When `cancel` resolves first, the proof is dropped unsent, the connection is
     /// closed, and the subscription's first `recv()` returns a
     /// [`crate::quic_transport::SetupError::Cancelled`] (downcast the error chain). A cancelled
-    /// signer can therefore never be admitted afterwards. `cancel` is no longer observed once the
-    /// publisher has announced its content (admission is complete); after that the subscription
-    /// ends by being dropped, as before.
+    /// signer can therefore never be admitted afterwards. `cancel` is observed in EVERY phase,
+    /// public or private: namespace discovery, signing, the admission wait and media reception
+    /// (`recv()` then returns `SetupError::Cancelled`, never a clean end or a transport loss).
     ///
     /// **`Ok` does not mean admitted**: a refusal or admission timeout shows at `recv()`.
     pub async fn subscribe_with_cancel(
@@ -230,6 +230,21 @@ impl MoqSubscribeNode {
         let presenting_proof = admission.is_some();
         let pinned = self.pinned.take();
         let pin = self.pin;
+        // `cancel` is observed in EVERY phase (signing, admission wait, namespace discovery,
+        // subscription setup and media reception, public or private) through one watch channel the
+        // session task and its inner phases all listen to. The watcher task ends as soon as the
+        // session task (the only receiver holder) is gone.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let fired = tokio::select! {
+                _ = cancel => true,
+                _ = cancel_tx.closed() => false,
+            };
+            if fired {
+                cancel_tx.send_replace(true);
+            }
+        });
+        let outer_closer = pinned.as_ref().map(|p| p.closer().clone());
 
         let track_namespace = TrackNamespace::from_utf8_path(&self.namespace);
         let (track_writer, track_reader) = serve::Track::new(track_namespace, track).produce();
@@ -254,7 +269,8 @@ impl MoqSubscribeNode {
         let (control, control_reader) = ControlWriter::new()?;
         let control_for_task = control.clone();
         let session_task: JoinHandle<Result<()>> = tokio::spawn(async move {
-            tokio::pin!(cancel);
+            let mut outer_cancel = cancel_rx.clone();
+            let mut cancel_rx = cancel_rx;
             // Stage 14F: if this node was told to prove a session's admission, do so
             // first - writing the proof into `control` before its namespace is ever
             // announced - and only then proceed to the pre-Stage-14F sequence
@@ -284,7 +300,7 @@ impl MoqSubscribeNode {
                     // and self-verification checks): on any failure nothing has been sent.
                     let built = tokio::select! {
                         biased;
-                        _ = cancel.as_mut() => None,
+                        _ = cancelled(&mut cancel_rx) => None,
                         r = present_proof(pinned, pin.as_ref(), session_id, &identity) => Some(r),
                     };
                     let Some(built) = built else {
@@ -315,7 +331,7 @@ impl MoqSubscribeNode {
                     // accepted; a public session (no `admission`) never hits this path.
                     let waited = tokio::select! {
                         biased;
-                        _ = cancel.as_mut() => None,
+                        _ = cancelled(&mut cancel_rx) => None,
                         r = subscriber.published_namespace() => Some(r),
                     };
                     let Some(waited) = waited else {
@@ -418,6 +434,14 @@ impl MoqSubscribeNode {
                 };
             tokio::select! {
                 biased;
+                // Cancel wins any race with admission completing or media flowing: the connection
+                // is closed now, so a cancelled viewer is never (or no longer) registered.
+                _ = cancelled(&mut outer_cancel) => {
+                    if let Some(c) = &outer_closer {
+                        c.close(0, "hm-setup/cancelled");
+                    }
+                    Err(anyhow::Error::new(SetupError::Cancelled))
+                }
                 res = &mut work => match res {
                     // While presenting a proof, the work can fail (the publisher never
                     // announced its content namespace) at the very moment the publisher's
@@ -459,6 +483,11 @@ impl MoqSubscribeNode {
             _forward_task: forward_task,
         })
     }
+}
+
+/// Resolves once the caller's cancel future has fired.
+async fn cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
 }
 
 /// Reads every ephemeral object delivered on `track_reader`, in whichever
