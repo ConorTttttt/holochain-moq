@@ -112,6 +112,18 @@ impl PublishTransport for MoqPublishNode {
         Ok(())
     }
 
+    /// Announce `track` under this node's namespace and start serving the session.
+    ///
+    /// **Namespace-readiness contract.** (1) The namespace is registered with the transport
+    /// before the session processes any message from the peer, so a SUBSCRIBE the viewer sent
+    /// *before* this call (right after its own `connect()`) is held by the connection and served
+    /// as soon as this call has run; it is never answered "not found". (2) Until `publish()` is
+    /// called nothing is announced and a viewer's `subscribe()` (which returns without waiting)
+    /// simply sees no objects yet; moq-transport parks a SUBSCRIBE for an unannounced namespace
+    /// instead of rejecting it, so a publisher that never calls `publish()` leaves viewers
+    /// waiting, and viewers must bound that wait themselves (their setup timeout covers SETUP only).
+    /// (3) `MoqLivePublication` announces during session setup, before it reads the peer, so its
+    /// viewers can subscribe immediately after `connect()`.
     async fn publish(&mut self, track: &str) -> Result<MoqPublication> {
         let (session, mut publisher) = self
             .active
@@ -143,9 +155,17 @@ impl PublishTransport for MoqPublishNode {
         // returned (and dropped `tracks_writer`) by the time it arrived.
         let task: JoinHandle<Result<()>> = tokio::spawn(async move {
             let _keep_tracks_writer_alive = tracks_writer;
+            // `biased`, announce FIRST: `publish_namespace` registers the namespace with the
+            // transport synchronously on its first poll, and only then may `session.run()` start
+            // reading the peer's messages. With the default random branch order, a SUBSCRIBE that
+            // was already waiting (the viewer subscribed before the application called
+            // `publish()`) was read first about half the time, found no announced namespace, and
+            // was parked in moq-transport's "unknown subscription" queue that nothing drains: the
+            // viewer then waited forever (61 of 250 attempts in `ns_readiness_race`).
             tokio::select! {
-                res = session.run() => res.context("session error"),
+                biased;
                 res = publisher.publish_namespace(tracks_reader) => res.context("failed to serve namespace"),
+                res = session.run() => res.context("session error"),
             }
         });
 
