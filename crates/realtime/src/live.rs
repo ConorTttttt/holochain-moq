@@ -55,7 +55,7 @@ use moq_transport::{
         self, Subgroup, SubgroupReader, SubgroupWriter, SubgroupsReader, SubgroupsWriter,
         TrackReader, TrackReaderMode, TracksReader, TracksWriter,
     },
-    session::{PublishedNamespace, Session, Subscribe, Subscriber},
+    session::{PublishedNamespace, Subscribe, Subscriber},
 };
 use std::{
     net::SocketAddr,
@@ -608,8 +608,18 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
     let waiter = session.clone();
 
     // MOQ_SETUP, bounded by the admission deadline (`Session::accept` has no timeout of its own).
-    let accepted =
-        tokio::time::timeout_at(deadline, Session::accept(session, None, transport.moq())).await;
+    // `accept_moq` adds the SETUP bound (`MOQ_SETUP_TIMEOUT`, closing 0x4146 itself) and the
+    // reduced pre-admission request-id limit; the admission deadline stays the outer bound.
+    let accepted = tokio::time::timeout_at(
+        deadline,
+        quic_transport::accept_moq(
+            session,
+            transport,
+            &closer,
+            quic_transport::MOQ_SETUP_TIMEOUT,
+        ),
+    )
+    .await;
     let (moq_session, publisher, subscriber) = match accepted {
         Ok(r) => r.context("MoQT session handshake failed")?,
         Err(_) => {
@@ -700,6 +710,16 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
                         );
                     }
                 };
+                // A connection that was cancelled (closed by anyone) or whose admission deadline
+                // passed while we were verifying must NEVER be registered afterwards: a slow
+                // signer or a late proof cannot revive it.
+                if closer.is_closing() {
+                    bail!("session was closed before it could be registered");
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    refuse(&closer, &waiter, Refusal::Deadline).await;
+                    bail!("admission deadline passed before the session was registered");
+                }
                 // REGISTER re-checks the CURRENT policy under the lock.
                 match ac.register_admitted(conn_seq, agent, Arc::new(closer.clone())) {
                     Ok(r) => _registered = Some(r),

@@ -106,7 +106,7 @@ async fn redaction_debug_and_logs() {
         &ck,
         session,
         &pin,
-        &raw.pinned.binding.exporter,
+        raw.pinned.binding().exporter(),
     );
     secrets.lock().unwrap().push(forged.to_vec());
     raw.send_control(forged);
@@ -115,7 +115,9 @@ async fn redaction_debug_and_logs() {
     texts.push(format!("{closed:?}"));
     texts.push(format!(
         "{:?} {:?} {:?}",
-        raw.pinned, raw.pinned.binding, raw.pinned.verified_peer
+        raw.pinned,
+        raw.pinned.binding(),
+        raw.pinned.verified_peer()
     ));
     p.access.set_policy(AccessPolicy::private([]));
     tokio::time::sleep(Duration::from_millis(300)).await;

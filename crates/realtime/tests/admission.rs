@@ -464,7 +464,7 @@ async fn forged_identity_and_revoked_allowlist_on_reconnect_deliver_zero_objects
         &mallory_key,
         session_id,
         &identity,
-        &raw.pinned.binding.exporter,
+        raw.pinned.binding().exporter(),
     );
     raw.send_control(forged);
     raw.announce_control();

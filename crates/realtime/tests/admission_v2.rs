@@ -173,7 +173,7 @@ async fn wrong_exporter_rejected_and_matching_exporter_admitted() {
         &bob_key,
         session,
         &p.identity,
-        &other.binding.exporter,
+        other.binding().exporter(),
     );
     a.send_control(wrong);
     a.announce_control();
@@ -190,7 +190,7 @@ async fn wrong_exporter_rejected_and_matching_exporter_admitted() {
         &bob_key,
         session,
         &p.identity,
-        &b.pinned.binding.exporter,
+        b.pinned.binding().exporter(),
     );
     b.send_control(right);
     b.announce_control();
@@ -219,7 +219,7 @@ async fn wrong_verifier_fp_rejected() {
         &bob_key,
         session,
         &other_fp,
-        &a.pinned.binding.exporter,
+        a.pinned.binding().exporter(),
     );
     a.send_control(proof);
     a.announce_control();
@@ -267,7 +267,7 @@ async fn unknown_version_refused() {
             &bob_key,
             session,
             &p.identity,
-            &a.pinned.binding.exporter,
+            a.pinned.binding().exporter(),
         );
         let mut obj = good.to_vec();
         obj[0] = version;
@@ -498,7 +498,7 @@ async fn deadline_covers_setup_for_private_and_public_sessions() {
             .connect(&format!("https://{}", p.addr).parse().unwrap())
             .await
             .unwrap();
-        let err = timeout(Duration::from_secs(4), stalled.session.closed())
+        let err = timeout(Duration::from_secs(4), stalled.session().closed())
             .await
             .unwrap_or_else(|_| panic!("{label}: stalled connection not closed"));
         assert_eq!(
@@ -1019,7 +1019,7 @@ async fn flood(label: &str, limits: PreAdmissionLimits, expect_ok_at_most: usize
     }
     // Stalled clients are closed at the deadline with the retryable overload/deadline code.
     for pc in &held {
-        let err = timeout(deadline + Duration::from_secs(3), pc.session.closed())
+        let err = timeout(deadline + Duration::from_secs(3), pc.session().closed())
             .await
             .unwrap_or_else(|_| panic!("{label}: stalled client not closed"));
         assert_eq!(
@@ -1291,4 +1291,75 @@ async fn admission_deadline_includes_signing_latency() {
         started.elapsed() < Duration::from_millis(4400),
         "closed at the deadline, not after signing"
     );
+}
+
+/// The node crate classifies a connect failure as an identity mismatch by the text marker
+/// "transport identity mismatch" anywhere in the error chain (`NodeError::
+/// is_transport_identity_mismatch`). Pin it against the REAL viewer path (wrong pin, real QUIC).
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_pin_error_chain_carries_the_identity_mismatch_marker() {
+    let (_ak, alice) = keypair(1);
+    let p = bind_with_policy("wrongpin", sid(), &alice, AccessPolicy::Public, lim(2000));
+    let mut wrong = p.identity;
+    wrong.fingerprint[0] ^= 0xFF;
+    let err = try_join(p.addr, wrong, sid(), None)
+        .await
+        .err()
+        .expect("a wrong pin must not connect");
+    assert!(
+        err.chain()
+            .any(|c| c.to_string().contains("transport identity mismatch")),
+        "{err:#}"
+    );
+    assert!(!is_admission_refused(&err), "{err:#}");
+}
+
+// ------------------------------------------------------------------------------------------
+// Cancelled / expired connections are never admitted afterwards
+// ------------------------------------------------------------------------------------------
+
+/// A viewer that is cancelled (dropped) while its signer is still working never shows up as
+/// admitted, its pool slot is released promptly, and a later attempt is unaffected.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_viewer_with_slow_signer_is_never_admitted_afterwards() {
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let p = bind_private_with("cancel", session, &alice, vec![bob.clone()], lim(4000));
+    let (addr, pin, access) = (p.addr, p.identity, p.access.clone());
+    let stats = p.publication.stats();
+
+    // The signer takes 1.5 s; the viewer is torn down after 300 ms.
+    let slow = delayed(
+        identity(bk.clone(), bob.clone()),
+        Duration::from_millis(1500),
+    );
+    let url: url::Url = format!("https://{addr}").parse().unwrap();
+    let mut node = MoqSubscribeNode::new_with_pinned_identity(url, "alice", pin)
+        .unwrap()
+        .with_admission_proof(session, slow);
+    node.connect().await.unwrap();
+    let sub = node.subscribe("t").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(sub);
+    drop(node);
+    wait_until("publisher session released", || stats.session_count() == 0).await;
+    // Well past the point the signer would have finished: still nobody admitted or registered.
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert!(access.admitted_agents().is_empty());
+    assert_eq!(access.registered_count(), 0);
+
+    // A fresh, fast attempt is admitted normally (nothing stale interferes).
+    let mut p = p;
+    p.publication
+        .send(Bytes::from_static(b"media-x"))
+        .await
+        .unwrap();
+    let mut ok = try_join(addr, pin, session, Some(identity(bk, bob.clone())))
+        .await
+        .unwrap();
+    assert!(is_media(
+        &timeout(T, ok.recv()).await.unwrap().unwrap().unwrap()
+    ));
+    assert_eq!(access.admitted_agents(), vec![bob]);
 }
