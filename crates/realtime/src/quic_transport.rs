@@ -1458,11 +1458,18 @@ impl AcceptQueue {
 /// One queued session: whoever takes it first (the acceptor or the deadline timer) wins.
 struct QueuedSession {
     inner: Mutex<Option<AcceptedSession>>,
+    /// Signalled when the session is taken (by the acceptor or the timer), so its deadline timer
+    /// ends at once instead of sleeping until the deadline.
+    gone: Notify,
 }
 
 impl QueuedSession {
     fn take(&self) -> Option<AcceptedSession> {
-        self.inner.lock().unwrap().take()
+        let taken = self.inner.lock().unwrap().take();
+        if taken.is_some() {
+            self.gone.notify_one();
+        }
+        taken
     }
     fn is_live(&self) -> bool {
         self.inner.lock().unwrap().is_some()
@@ -1560,22 +1567,34 @@ fn on_incoming(
                     permit,
                 };
                 let deadline = accepted.deadline;
+                let closer = accepted.closer.clone();
                 let slot = Arc::new(QueuedSession {
                     inner: Mutex::new(Some(accepted)),
+                    gone: Notify::new(),
                 });
                 queue.push(slot.clone());
                 // Nobody may take it in time (a publisher busy with another peer): the deadline
                 // timer closes it and releases its pool slots instead of leaving it queued.
                 let timer_shared = shared.clone();
+                // The timer must not outlive the session: it ends when the session is taken, when
+                // the connection goes away (the untaken session is then dropped, freeing its
+                // permit), or at the deadline.
                 tokio::spawn(async move {
-                    tokio::time::sleep_until(deadline).await;
-                    if let Some(expired) = slot.take() {
-                        timer_shared
-                            .limiter
-                            .counters
-                            .accept_queue_deadline_closes
-                            .fetch_add(1, Ordering::Relaxed);
-                        expired.closer.close(OVERLOAD_CODE, DEADLINE_REASON);
+                    tokio::select! {
+                        _ = slot.gone.notified() => {}
+                        _ = closer.cancelled() => {
+                            drop(slot.take());
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            if let Some(expired) = slot.take() {
+                                timer_shared
+                                    .limiter
+                                    .counters
+                                    .accept_queue_deadline_closes
+                                    .fetch_add(1, Ordering::Relaxed);
+                                expired.closer.close(OVERLOAD_CODE, DEADLINE_REASON);
+                            }
+                        }
                     }
                 });
             }
@@ -2935,6 +2954,8 @@ mod tests {
         let (c, k, _id) = fixture("noleak");
         let limits = PreAdmissionLimits {
             handshake_deadline: Duration::from_millis(300),
+            // Long: a task that only ends at the admission deadline must show up as a leak here.
+            admission_deadline: Duration::from_secs(60),
             max_per_source: 64,
             ..Default::default()
         };
@@ -3144,5 +3165,77 @@ mod tests {
         let (pc2, acc) = tokio::join!(client.connect(&u2), server.accept());
         pc2.unwrap();
         assert!(acc.is_some());
+    }
+
+    /// Regression for the app-web soak failure ("tasks grow by ~1 per refused viewer"): per-connection
+    /// helper tasks (the accept-queue deadline timer, the rx watchdog, closer grace tasks) must end
+    /// when the connection is closed / taken / admitted, NOT at their deadline. The admission
+    /// deadline is 60 s here, so any task that waits for it is still alive when we look.
+    /// The earlier `held_then_closed...` test missed it because its loop waited up to the (default
+    /// 5 s) deadline for the count to settle.
+    #[tokio::test]
+    async fn per_connection_tasks_end_on_close_without_waiting_for_deadlines() {
+        let (c, k, id) = fixture("tasks-prompt");
+        let limits = PreAdmissionLimits {
+            admission_deadline: Duration::from_secs(60),
+            handshake_deadline: Duration::from_secs(60),
+            max_per_source: 1000,
+            max_preadmission_sessions: 1000,
+            ..Default::default()
+        };
+        let mut server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        let addr = server.local_addr();
+        let client = ClientEndpoint::new_pinned(id).unwrap();
+        let alive = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let baseline = alive();
+        for scheme in ["https", "moqt"] {
+            let u = url(addr, scheme);
+            for round in 0..25 {
+                let (pc, acc) = tokio::join!(client.connect(&u), server.accept());
+                let (pc, acc) = (pc.unwrap(), acc.unwrap());
+                match round % 3 {
+                    // refused: the server closes it with an application code
+                    0 => acc.closer.close(OVERLOAD_CODE, OVERLOAD_REASON),
+                    // admitted, then the peer goes away
+                    1 => {
+                        let _adm = acc.permit.admit().ok();
+                        pc.closer().close(0, "hm-test/done");
+                    }
+                    // taken and simply dropped by both sides
+                    _ => drop(acc),
+                }
+                drop(pc);
+            }
+        }
+        // A session accepted by the endpoint but never taken, whose peer disappears.
+        let u = url(addr, "moqt");
+        for _ in 0..10 {
+            let pc = client.connect(&u).await.unwrap();
+            pc.closer().close(0, "hm-test/gone");
+        }
+        // Everything must settle far inside the 60 s deadlines.
+        let t0 = Instant::now();
+        loop {
+            if alive() <= baseline + 2 && server.open_connections() == 0 {
+                break;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "tasks still alive long before any deadline: {} (baseline {baseline}), connections {}",
+                alive(),
+                server.open_connections()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Drain what was queued but never taken, then everything is gone too.
+        while let Ok(Some(_)) =
+            tokio::time::timeout(Duration::from_millis(50), server.accept()).await
+        {}
+        assert!(server.shared.limiter.is_idle());
     }
 }
