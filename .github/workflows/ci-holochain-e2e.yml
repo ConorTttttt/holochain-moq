@@ -2,9 +2,7 @@ name: CI — Holochain 0.7.0 DNA & E2E
 
 on:
   push:
-    branches:
-      - main
-      - fix/sprint3-ci-activation
+    branches: [main]
   pull_request:
     branches:
       - main
@@ -53,7 +51,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang libclang-dev cmake nasm pkg-config perl libssl-dev curl ca-certificates
+            build-essential clang libclang-dev cmake nasm pkg-config perl libssl-dev curl ca-certificates gdb
 
       - name: Install pinned Rust toolchain and wasm32 target
         run: |
@@ -83,6 +81,8 @@ jobs:
             linux-hc070-e2e-${{ env.RUST_TOOLCHAIN }}-
 
       - name: Run non-social_dna Holochain E2E binaries serially
+        env:
+          MOQ_SCREENSHARE_CORE_CAPTURE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           unset CARGO_TARGET_DIR
           mkdir -p "${RUNNER_TEMP}/moq-e2e-tmp"
@@ -99,6 +99,9 @@ jobs:
             live_fanout \
             screenshare; do
             echo "==> Running holochain-moq-e2e binary: ${bin}"
+            if [[ "${bin}" == screenshare && "${MOQ_SCREENSHARE_CORE_CAPTURE}" == true ]]; then
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="bash ${GITHUB_WORKSPACE}/scripts/ci/run-screenshare-with-backtrace.sh"
+            fi
             cargo test --locked --target-dir target-e2e -p holochain-moq-e2e --test "${bin}" -- --test-threads=1
           done
 

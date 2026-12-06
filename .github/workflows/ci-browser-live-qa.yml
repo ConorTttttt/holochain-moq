@@ -2,9 +2,7 @@ name: CI — Browser Live QA (Chromium & Firefox)
 
 on:
   push:
-    branches:
-      - main
-      - fix/sprint3-ci-activation
+    branches: [main]
   pull_request:
     branches:
       - main
@@ -127,16 +125,17 @@ jobs:
           npm ci --prefix frontend
           npm ci --prefix scripts/live-qa
 
-      - name: Install Playwright Chromium with OS deps
-        run: node scripts/live-qa/node_modules/playwright-core/cli.js install --with-deps chromium
-
       - name: Run two-conductor Live QA (Chromium)
         env:
           QA_BROWSER: chromium
+          # The runner's Chrome package uses Ubuntu's AppArmor profile for this
+          # path. Playwright still launches it with the Chromium sandbox enabled.
+          QA_BROWSER_BIN: /opt/google/chrome/chrome
           QA_APP_WEB: ${{ github.workspace }}/target/debug/holochain-moq-app-web
           QA_SYNTHETIC_PROFILE: ${{ inputs.synthetic_profile || 'compact' }}
           QA_ARTIFACT_ROOT: ${{ runner.temp }}/qa-artifacts-chromium
         run: |
+          "${QA_BROWSER_BIN}" --version
           export TMPDIR="${RUNNER_TEMP}"
           mkdir -p "${QA_ARTIFACT_ROOT}"
           node scripts/live-qa/run.mjs
@@ -153,6 +152,7 @@ jobs:
             ${{ runner.temp }}/qa-artifacts-chromium/*/browser-console.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/browser-video-recovery.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/browser-refresh.json
+            ${{ runner.temp }}/qa-artifacts-chromium/*/profile-discovery.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/synthetic-profile.txt
             ${{ runner.temp }}/qa-artifacts-chromium/*/*.log
           retention-days: 14
@@ -216,6 +216,7 @@ jobs:
             ${{ runner.temp }}/qa-artifacts-firefox/*/browser-console.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/browser-video-recovery.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/browser-refresh.json
+            ${{ runner.temp }}/qa-artifacts-firefox/*/profile-discovery.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/synthetic-profile.txt
             ${{ runner.temp }}/qa-artifacts-firefox/*/*.log
           retention-days: 14

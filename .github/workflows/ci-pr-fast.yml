@@ -8,9 +8,7 @@ on:
       - integration/sprint25-alpha2-convergence
       - integration/sprint3-browser-audio-foundation
   push:
-    branches:
-      - main
-      - fix/sprint3-ci-activation
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -121,18 +119,22 @@ jobs:
             linux-rust-${{ env.RUST_TOOLCHAIN }}-
 
       - name: Workspace check (--locked)
+        id: workspace-check
         run: cargo check --locked --workspace --all-targets
 
       - name: Non-E2E workspace tests (--locked)
         run: cargo test --locked --workspace --exclude holochain-moq-e2e --exclude holochain-moq-app-web
 
       - name: Run app-web regression tests serially (--locked)
+        if: ${{ !cancelled() && steps.workspace-check.outcome == 'success' }}
         run: cargo test --locked -p holochain-moq-app-web -- --test-threads=1
 
       - name: Read-only WASM zome check (moq_directory)
+        if: ${{ !cancelled() && steps.workspace-check.outcome == 'success' }}
         working-directory: dna
         run: cargo check --locked --target wasm32-unknown-unknown --workspace
 
       - name: Read-only WASM zome check (moq_social)
+        if: ${{ !cancelled() && steps.workspace-check.outcome == 'success' }}
         working-directory: dnas/moq_social
         run: cargo check --locked --target wasm32-unknown-unknown -p moq_social_integrity -p moq_social_coordinator

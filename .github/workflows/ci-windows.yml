@@ -15,9 +15,7 @@ on:
       - "scripts/ci/**"
       - ".github/workflows/ci-windows.yml"
   push:
-    branches:
-      - main
-      - fix/sprint3-ci-activation
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -62,7 +60,11 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           rustup toolchain install "$env:RUST_TOOLCHAIN-$env:RUST_TARGET" --profile minimal
           rustup default "$env:RUST_TOOLCHAIN-$env:RUST_TARGET"
-          rustc --version
+          $RustVersion = rustc --version --verbose
+          $RustVersion | Write-Output
+          if ($RustVersion -notcontains "host: $env:RUST_TARGET") {
+            throw "Expected native Rust host $env:RUST_TARGET"
+          }
           cargo --version
 
       - name: Install SHA-256-verified NASM 3.02
@@ -98,18 +100,46 @@ jobs:
           restore-keys: |
             windows-msvc-${{ env.RUST_TOOLCHAIN }}-
 
-      - name: Preload signed libsodium archives for SODIUM_DIST_DIR
+      - name: Provision signature-verified libsodium for x64 MSVC
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $SodiumDir = Join-Path $env:RUNNER_TEMP 'moq-sodium'
           New-Item -ItemType Directory -Force $SodiumDir | Out-Null
-          $Base = 'https://download.libsodium.org/libsodium/releases'
-          foreach ($File in 'libsodium-1.0.22-stable-msvc.zip', 'libsodium-1.0.22-stable-msvc.zip.minisig') {
-            Invoke-WebRequest "$Base/$File" -OutFile (Join-Path $SodiumDir $File)
+
+          $MinisignZip = Join-Path $SodiumDir 'minisign-2.0.0-win64.zip'
+          $MinisignUri = 'https://github.com/jedisct1/minisign/releases/download/2.0.0/minisign-2.0.0-win64.zip'
+          Invoke-WebRequest $MinisignUri -OutFile $MinisignZip
+          $MinisignSha256 = '36853768a2b621f8b8366837563e16cdab8425ee94dafd921acb9f364774442a'
+          if ((Get-FileHash $MinisignZip -Algorithm SHA256).Hash -ne $MinisignSha256) {
+            throw 'Minisign archive SHA-256 mismatch'
           }
-          "SODIUM_DIST_DIR=$SodiumDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Expand-Archive -LiteralPath $MinisignZip -DestinationPath $SodiumDir
+          $Minisign = Join-Path $SodiumDir 'minisign-win64/x86_64/minisign.exe'
+
+          $Base = 'https://download.libsodium.org/libsodium/releases'
+          $File = 'libsodium-1.0.22-stable-msvc.zip'
+          $Archive = Join-Path $SodiumDir $File
+          $Signature = "$Archive.minisig"
+          Invoke-WebRequest "$Base/$File" -OutFile $Archive
+          Invoke-WebRequest "$Base/$File.minisig" -OutFile $Signature
+          # Use the same signing key as libsodium-sys-stable v1.24.0.
+          $SodiumKey = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
+          & $Minisign -Vm $Archive -x $Signature -P $SodiumKey
+          $SodiumSha256 = '6260d1a3338183940aa4f9cd060b0725c8f5b3e3af07501ca4354f9dd72ab715'
+          if ((Get-FileHash $Archive -Algorithm SHA256).Hash -ne $SodiumSha256) {
+            throw 'Libsodium stable archive changed. Review the new signed artifact before updating the pin.'
+          }
+
+          # The crate tries Autotools before the MSVC ZIP fallback. Point its
+          # documented static-link override at the verified v143 release library.
+          Expand-Archive -LiteralPath $Archive -DestinationPath $SodiumDir
+          $SodiumLib = Join-Path $SodiumDir 'libsodium/x64/Release/v143/static'
+          if (-not (Test-Path -LiteralPath (Join-Path $SodiumLib 'libsodium.lib') -PathType Leaf)) {
+            throw 'Verified libsodium archive is missing the x64 v143 static library'
+          }
+          "SODIUM_LIB_DIR=$SodiumLib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build holochain-moq-app-web (native Windows MSVC)
         shell: pwsh
