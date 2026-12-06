@@ -21,6 +21,7 @@ use crate::admission::{Refusal, RefusalReason};
 use crate::quic_transport::SessionCloser;
 use holochain_moq_protocol::{agent_verifying_key, AgentPubKeyB64, SessionId};
 use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -111,6 +112,10 @@ fn resolve(policy: &AccessPolicy) -> Option<BTreeSet<Key>> {
 struct Entry {
     kind: SessionKind,
     key: Key,
+    source: Option<IpAddr>,
+    /// Set once a replacement has taken this session as its predecessor (each predecessor is
+    /// consumed by exactly one replacement).
+    consumed_by: Option<u64>,
     epoch: u64,
     admitted_at: Instant,
     closer: Arc<dyn Closer>,
@@ -132,6 +137,7 @@ struct Inner {
     max_admission_age_ms: AtomicU64,
     refusals: AtomicU64,
     overlap_admissions: AtomicU64,
+    peak_admitted: AtomicU64,
     state: Mutex<RegistryState>,
 }
 
@@ -150,7 +156,7 @@ struct Inner {
 /// );
 /// struct C;
 /// impl holochain_moq_realtime::Closer for C { fn close(&self, _: u32, _: &'static str) {} }
-/// let _ = ac.register_admitted(1, "agent".to_string(), std::sync::Arc::new(C));
+/// let _ = ac.register_admitted(1, "agent".to_string(), std::sync::Arc::new(C), None);
 /// ```
 #[derive(Clone)]
 pub struct AccessControl(Arc<Inner>);
@@ -175,6 +181,7 @@ impl AccessControl {
             max_admission_age_ms: AtomicU64::new(DEFAULT_MAX_ADMISSION_AGE.as_millis() as u64),
             refusals: AtomicU64::new(0),
             overlap_admissions: AtomicU64::new(0),
+            peak_admitted: AtomicU64::new(0),
             self_agent,
             state: Mutex::new(RegistryState {
                 epoch: 0,
@@ -209,6 +216,12 @@ impl AccessControl {
     /// The enforced maximum admission age of private connections (always finite).
     pub fn max_admission_age(&self) -> Duration {
         Duration::from_millis(self.0.max_admission_age_ms.load(Ordering::SeqCst))
+    }
+
+    /// High-water mark of simultaneously registered ADMITTED sessions (exact, updated under the
+    /// registry lock; unlike a sampler it cannot miss a short overlap).
+    pub fn peak_admitted(&self) -> u64 {
+        self.0.peak_admitted.load(Ordering::SeqCst)
     }
 
     /// Registrations admitted ABOVE the per-agent cap through the bounded renewal overlap.
@@ -342,16 +355,14 @@ impl AccessControl {
             Entry {
                 kind: SessionKind::PublicViewer,
                 key: Key::Opaque(String::new()),
+                source: None,
+                consumed_by: None,
                 epoch,
                 admitted_at: Instant::now(),
                 closer,
             },
         );
-        Ok(RegisteredSession {
-            access: self.clone(),
-            conn_seq,
-            epoch,
-        })
+        Ok(RegisteredSession::new(self.clone(), conn_seq, epoch))
     }
 
     /// Register a cryptographically proven `agent`. The agent is checked against the CURRENT
@@ -362,6 +373,7 @@ impl AccessControl {
         conn_seq: u64,
         agent: AgentPubKeyB64,
         closer: Arc<dyn Closer>,
+        source: Option<IpAddr>,
     ) -> Result<RegisteredSession, Refusal> {
         let mut st = self.0.state.lock().unwrap();
         if st.sessions.contains_key(&conn_seq) {
@@ -371,6 +383,8 @@ impl AccessControl {
         let entry = Entry {
             key: canon(&agent),
             kind: SessionKind::Admitted(agent),
+            source,
+            consumed_by: None,
             epoch: st.epoch,
             admitted_at: Instant::now(),
             closer,
@@ -379,39 +393,67 @@ impl AccessControl {
             self.0.refusals.fetch_add(1, Ordering::SeqCst);
             return Err(Refusal::Admission(RefusalReason::NotAllowed));
         }
-        // Per-agent cap, with ONE bounded renewal overlap: a replacement connection (renewal is a
-        // new connection with a fresh proof) may exceed the cap while its predecessor is in its
-        // RENEWAL PHASE (older than `RENEWAL_PHASE` of the admission age, i.e. about to expire).
-        // So the agent can hold at most `cap` normal sessions plus one replacement per
-        // old-enough session: never more than 2 x cap, and only while those old sessions last.
+        // Per-agent cap, with a bounded RENEWAL overlap. A replacement connection (renewal is a new
+        // connection with a fresh proof) may exceed the cap only by TAKING a predecessor: a session
+        // of the same agent that is in its RENEWAL PHASE (older than `RENEWAL_PHASE` of the
+        // admission age) and has not been taken by another replacement yet. Each predecessor is
+        // consumed by exactly one replacement, so the agent holds at most `cap` normal sessions
+        // plus one replacement per old-enough session: never more than 2 x cap, and not
+        // indefinitely (the predecessors expire; a replacement must itself grow old to be taken).
         let renewal_after = self.max_admission_age().mul_f64(RENEWAL_PHASE);
-        let (same_agent, renewing) = st
-            .sessions
-            .values()
-            .filter(|e| matches!(e.kind, SessionKind::Admitted(_)) && e.key == entry.key)
-            .fold((0usize, 0usize), |(n, r), e| {
-                (
-                    n + 1,
-                    r + usize::from(e.admitted_at.elapsed() >= renewal_after),
-                )
-            });
+        let mut same_agent = 0usize;
+        let mut same_source_pred: Option<u64> = None;
+        let mut any_pred: Option<u64> = None;
+        for (seq, e) in st.sessions.iter() {
+            if !(matches!(e.kind, SessionKind::Admitted(_)) && e.key == entry.key) {
+                continue;
+            }
+            same_agent += 1;
+            if e.consumed_by.is_none() && e.admitted_at.elapsed() >= renewal_after {
+                any_pred = Some(match any_pred {
+                    Some(prev) => prev.min(*seq),
+                    None => *seq,
+                });
+                if source.is_some() && e.source == source {
+                    same_source_pred = Some(match same_source_pred {
+                        Some(prev) => prev.min(*seq),
+                        None => *seq,
+                    });
+                }
+            }
+        }
         let cap = self.0.max_per_agent;
-        let allowed = same_agent < cap || (same_agent < 2 * cap && renewing > same_agent - cap);
+        let overlap = same_agent >= cap;
+        let allowed = !overlap || (same_agent < 2 * cap && any_pred.is_some());
         if !allowed {
             // One allowed (or compromised) agent cannot take the whole admitted pool.
             self.0.refusals.fetch_add(1, Ordering::SeqCst);
             return Err(Refusal::Overload);
         }
-        if same_agent >= cap {
-            self.0.overlap_admissions.fetch_add(1, Ordering::SeqCst);
+        // The predecessor this connection replaces: the same-source one if there is one (that is
+        // also what lets the limiter's reserve treat it as a renewal), else, when the cap needs
+        // one, any.
+        let pred = same_source_pred.or(if overlap { any_pred } else { None });
+        if let Some(p) = pred {
+            if let Some(e) = st.sessions.get_mut(&p) {
+                e.consumed_by = Some(conn_seq);
+            }
         }
         let epoch = st.epoch;
         st.sessions.insert(conn_seq, entry);
-        Ok(RegisteredSession {
-            access: self.clone(),
-            conn_seq,
-            epoch,
-        })
+        let admitted_now = st
+            .sessions
+            .values()
+            .filter(|e| matches!(e.kind, SessionKind::Admitted(_)))
+            .count() as u64;
+        self.0
+            .peak_admitted
+            .fetch_max(admitted_now, Ordering::SeqCst);
+        let mut reg = RegisteredSession::new(self.clone(), conn_seq, epoch);
+        reg.predecessor = pred;
+        reg.overlap = overlap;
+        reg.renewal_same_source = same_source_pred.is_some();
+        Ok(reg)
     }
 
     /// Debug/test invariant: every registered entry satisfies the current policy.
@@ -420,10 +462,6 @@ impl AccessControl {
         st.sessions
             .values()
             .all(|e| Self::entry_allowed(&self.0.self_key, &st.resolved, e))
-    }
-
-    fn unregister(&self, conn_seq: u64) {
-        self.0.state.lock().unwrap().sessions.remove(&conn_seq);
     }
 }
 
@@ -443,18 +481,61 @@ pub struct RegisteredSession {
     access: AccessControl,
     conn_seq: u64,
     epoch: u64,
+    predecessor: Option<u64>,
+    overlap: bool,
+    renewal_same_source: bool,
+    confirmed: std::sync::atomic::AtomicBool,
 }
 
 impl RegisteredSession {
+    fn new(access: AccessControl, conn_seq: u64, epoch: u64) -> Self {
+        Self {
+            access,
+            conn_seq,
+            epoch,
+            predecessor: None,
+            overlap: false,
+            renewal_same_source: false,
+            confirmed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     /// The registry epoch the session was registered under.
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// This registration replaces a still-registered session of the same agent from the same
+    /// source (a renewal): the transport's first-session reserve does not apply to it.
+    pub(crate) fn is_renewal(&self) -> bool {
+        self.renewal_same_source
+    }
+
+    /// The transport admitted the session: count an overlap admission only now (a registration
+    /// whose pool admission failed never counts, and gives its predecessor back).
+    pub(crate) fn confirm(&self) {
+        if !self.confirmed.swap(true, Ordering::SeqCst) && self.overlap {
+            self.access
+                .0
+                .overlap_admissions
+                .fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
 impl Drop for RegisteredSession {
     fn drop(&mut self) {
-        self.access.unregister(self.conn_seq);
+        let mut st = self.access.0.state.lock().unwrap();
+        st.sessions.remove(&self.conn_seq);
+        if !self.confirmed.load(Ordering::SeqCst) {
+            if let Some(p) = self.predecessor {
+                if let Some(e) = st.sessions.get_mut(&p) {
+                    if e.consumed_by == Some(self.conn_seq) {
+                        e.consumed_by = None;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -496,7 +577,9 @@ mod tests {
         let a = ac(AccessPolicy::Public);
         let (pv, ad) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
         let _r1 = a.register_public(1, pv.clone()).unwrap();
-        let _r2 = a.register_admitted(2, "bob".into(), ad.clone()).unwrap();
+        let _r2 = a
+            .register_admitted(2, "bob".into(), ad.clone(), None)
+            .unwrap();
         a.set_policy(set(&["bob"]));
         assert_eq!(
             *pv.0.lock().unwrap(),
@@ -514,9 +597,15 @@ mod tests {
             Arc::new(Rec::default()),
             Arc::new(Rec::default()),
         );
-        let _rb = a.register_admitted(1, "bob".into(), b.clone()).unwrap();
-        let _rc = a.register_admitted(2, "carol".into(), c.clone()).unwrap();
-        let _rs = a.register_admitted(3, "self".into(), s.clone()).unwrap();
+        let _rb = a
+            .register_admitted(1, "bob".into(), b.clone(), None)
+            .unwrap();
+        let _rc = a
+            .register_admitted(2, "carol".into(), c.clone(), None)
+            .unwrap();
+        let _rs = a
+            .register_admitted(3, "self".into(), s.clone(), None)
+            .unwrap();
         a.set_policy(set(&["carol"]));
         assert_eq!(*b.0.lock().unwrap(), vec![(0x4144, "hm-admission/revoked")]);
         assert!(c.0.lock().unwrap().is_empty());
@@ -531,7 +620,9 @@ mod tests {
     fn private_to_public_keeps_admitted_and_same_set_is_a_noop_that_bumps_the_epoch() {
         let a = ac(set(&["bob"]));
         let b = Arc::new(Rec::default());
-        let _rb = a.register_admitted(1, "bob".into(), b.clone()).unwrap();
+        let _rb = a
+            .register_admitted(1, "bob".into(), b.clone(), None)
+            .unwrap();
         assert_eq!(a.epoch(), 0);
         assert_eq!(a.set_policy(set(&["bob"])), 1);
         assert_eq!(a.set_policy(AccessPolicy::Public), 2);
@@ -543,7 +634,7 @@ mod tests {
     fn register_rechecks_the_current_policy() {
         let a = ac(set(&["bob"]));
         assert_eq!(
-            a.register_admitted(1, "mallory".into(), Arc::new(Rec::default()))
+            a.register_admitted(1, "mallory".into(), Arc::new(Rec::default()), None)
                 .unwrap_err(),
             Refusal::Admission(RefusalReason::NotAllowed)
         );
@@ -552,7 +643,7 @@ mod tests {
             Refusal::PolicyChanged
         );
         let _self_handle = a
-            .register_admitted(3, "self".into(), Arc::new(Rec::default()))
+            .register_admitted(3, "self".into(), Arc::new(Rec::default()), None)
             .unwrap();
         assert_eq!(a.registered_count(), 1);
     }
@@ -582,7 +673,9 @@ mod tests {
         // allowed under one encoding, presented under the other
         let ac = ac(set(&[&a]));
         let rec = Arc::new(Rec::default());
-        let _r = ac.register_admitted(1, b.clone(), rec.clone()).unwrap();
+        let _r = ac
+            .register_admitted(1, b.clone(), rec.clone(), None)
+            .unwrap();
         // removing it under a third spelling/another form revokes the session
         ac.set_policy(set(&[&real_agent(8)]));
         assert_eq!(
@@ -592,7 +685,7 @@ mod tests {
         // the publisher's own agent is matched canonically too
         let own = AccessControl::new(sid(), a.clone(), set(&[]));
         assert!(own
-            .register_admitted(2, b, Arc::new(Rec::default()))
+            .register_admitted(2, b, Arc::new(Rec::default()), None)
             .is_ok());
     }
 
@@ -629,7 +722,7 @@ mod tests {
             let (a2, b2, c2) = (a.clone(), barrier.clone(), closed.clone());
             let reg = std::thread::spawn(move || {
                 b2.wait();
-                a2.register_admitted(1, "bob".into(), Arc::new(Count(c2)))
+                a2.register_admitted(1, "bob".into(), Arc::new(Count(c2)), None)
             });
             let (a3, b3) = (a.clone(), barrier);
             let pol = std::thread::spawn(move || {
@@ -680,19 +773,89 @@ mod overlap_tests {
             AccessPolicy::private(["bob".to_string()]),
             2,
         )
-        .with_max_admission_age(Duration::from_millis(400));
-        let reg = |n| ac.register_admitted(n, "bob".into(), Arc::new(C));
+        .with_max_admission_age(Duration::from_millis(2000));
+        let reg = |n| ac.register_admitted(n, "bob".into(), Arc::new(C), None);
         let _a = reg(1).unwrap();
         let _b = reg(2).unwrap();
         // At the cap and nothing is old enough: refused.
         assert!(matches!(reg(3), Err(Refusal::Overload)));
-        std::thread::sleep(Duration::from_millis(160)); // > 0.35 * 400 ms
+        std::thread::sleep(Duration::from_millis(750)); // > 0.35 * 2000 ms (young sessions stay young for 700 ms: margin against a slow host)
                                                         // Both are now renewing: two replacements fit, a third (beyond 2 x cap) does not.
         let _c = reg(3).unwrap();
         let _d = reg(4).unwrap();
         assert!(matches!(reg(5), Err(Refusal::Overload)));
         assert_eq!(ac.admitted_agents().len(), 4);
         assert!(ac.registration_refusals() >= 2);
+    }
+
+    #[test]
+    fn each_predecessor_is_consumed_by_exactly_one_replacement() {
+        let ac = AccessControl::with_max_sessions_per_agent(
+            SessionId(uuid::Uuid::from_u128(1)),
+            "self".into(),
+            AccessPolicy::private(["bob".to_string()]),
+            2,
+        )
+        .with_max_admission_age(Duration::from_millis(2000));
+        let src: Option<IpAddr> = Some("10.0.0.1".parse().unwrap());
+        let _a = ac
+            .register_admitted(1, "bob".into(), Arc::new(C), src)
+            .unwrap();
+        let b = ac
+            .register_admitted(2, "bob".into(), Arc::new(C), src)
+            .unwrap();
+        assert!(!b.is_renewal(), "nothing old yet");
+        std::thread::sleep(Duration::from_millis(750));
+        // c replaces the OLDEST old same-source session (a): a is consumed.
+        let c = ac
+            .register_admitted(3, "bob".into(), Arc::new(C), src)
+            .unwrap();
+        assert!(c.is_renewal());
+        c.confirm();
+        drop(b); // sessions: a (consumed), c (young) = at the cap
+                 // Another replacement has NO unconsumed old predecessor: refused, a is not reusable.
+        assert!(matches!(
+            ac.register_admitted(4, "bob".into(), Arc::new(C), src),
+            Err(Refusal::Overload)
+        ));
+        assert_eq!(
+            ac.overlap_admissions(),
+            1,
+            "c exceeded the cap while b still existed, counted once confirmed"
+        );
+    }
+
+    #[test]
+    fn a_registration_that_is_dropped_before_confirmation_gives_its_predecessor_back_and_is_not_counted(
+    ) {
+        let ac = AccessControl::with_max_sessions_per_agent(
+            SessionId(uuid::Uuid::from_u128(1)),
+            "self".into(),
+            AccessPolicy::private(["bob".to_string()]),
+            1,
+        )
+        .with_max_admission_age(Duration::from_millis(2000));
+        let _a = ac
+            .register_admitted(1, "bob".into(), Arc::new(C), None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(750));
+        // Overlap registration whose transport admission "fails": never confirmed, then dropped.
+        let r = ac
+            .register_admitted(2, "bob".into(), Arc::new(C), None)
+            .unwrap();
+        drop(r);
+        assert_eq!(
+            ac.overlap_admissions(),
+            0,
+            "counted only after the pool admitted it"
+        );
+        // The predecessor is available again to the next (real) replacement.
+        let r = ac
+            .register_admitted(3, "bob".into(), Arc::new(C), None)
+            .unwrap();
+        r.confirm();
+        assert_eq!(ac.overlap_admissions(), 1);
+        assert_eq!(ac.peak_admitted(), 2);
     }
 
     #[test]
@@ -703,14 +866,20 @@ mod overlap_tests {
             AccessPolicy::private(["bob".to_string()]),
             2,
         )
-        .with_max_admission_age(Duration::from_millis(400));
-        let _a = ac.register_admitted(1, "bob".into(), Arc::new(C)).unwrap();
-        std::thread::sleep(Duration::from_millis(160));
-        let _b = ac.register_admitted(2, "bob".into(), Arc::new(C)).unwrap(); // young
-                                                                              // 2 sessions == cap, only ONE of them is old: exactly one extra replacement.
-        let _c = ac.register_admitted(3, "bob".into(), Arc::new(C)).unwrap();
+        .with_max_admission_age(Duration::from_millis(2000));
+        let _a = ac
+            .register_admitted(1, "bob".into(), Arc::new(C), None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(750));
+        let _b = ac
+            .register_admitted(2, "bob".into(), Arc::new(C), None)
+            .unwrap(); // young
+                       // 2 sessions == cap, only ONE of them is old: exactly one extra replacement.
+        let _c = ac
+            .register_admitted(3, "bob".into(), Arc::new(C), None)
+            .unwrap();
         assert!(matches!(
-            ac.register_admitted(4, "bob".into(), Arc::new(C)),
+            ac.register_admitted(4, "bob".into(), Arc::new(C), None),
             Err(Refusal::Overload)
         ));
     }

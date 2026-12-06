@@ -365,6 +365,14 @@ async fn a_watch_with_audio_and_video_renewing_together_stays_within_the_per_age
     sampler.abort();
     let peak = peak.load(Ordering::SeqCst);
     assert!(peak <= 8, "peak {peak} exceeds the per-agent cap of 8");
+    // Deterministic (registry high-water mark, not a sampler): the overlap WAS exercised -
+    // 4 connections plus at least one replacement registered before its predecessor went away.
+    assert!(
+        access.peak_admitted() >= 5,
+        "peak_admitted {}",
+        access.peak_admitted()
+    );
+    assert!(access.peak_admitted() <= 8);
     for s in &subs {
         assert!(s.renewal_attempts() >= 2);
     }
@@ -859,6 +867,12 @@ async fn four_watches_with_a_short_age_all_renew_within_twice_the_cap() {
     // (The sampler may miss a ~50 ms overlap; the registry's own counter does not.)
     assert!(peak <= 16, "peak {peak}: never above 2 x cap");
     assert!(
+        access.peak_admitted() > 8,
+        "overlap above the plain cap, peak {}",
+        access.peak_admitted()
+    );
+    assert!(access.peak_admitted() <= 16);
+    assert!(
         access.overlap_admissions() >= 1,
         "the overlap above the cap was actually needed and used"
     );
@@ -1009,4 +1023,232 @@ async fn long_running_playback_over_many_renewal_cycles_does_not_leak() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     p.finish().await;
+}
+
+/// M1: a full-ish admitted pool (16, first-session reserve line 14) must not refuse a
+/// make-before-break renewal AFTER the viewer has signed: the replacement is not a newcomer.
+#[tokio::test(flavor = "multi_thread")]
+async fn renewal_with_the_pool_at_the_reserve_line_swaps_without_a_gap_and_signs_once_per_swap() {
+    let age = Duration::from_millis(1600);
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let (ck, carol) = keypair(3);
+    let dir = temp_dir("reserve");
+    let (cert, key, pin) =
+        holochain_moq_realtime::certs::generate_localhost_cert_with_identity(&dir).unwrap();
+    let access = AccessControl::with_max_sessions_per_agent(
+        session,
+        alice,
+        AccessPolicy::private([bob.clone(), carol.clone()]),
+        100,
+    );
+    let mut publication = MoqLivePublication::bind_configured(
+        "127.0.0.1:0".parse().unwrap(),
+        &cert,
+        &key,
+        "alice",
+        "t",
+        Default::default(),
+        Some(access.clone()),
+        holochain_moq_realtime::quic_transport::PreAdmissionLimits {
+            max_admitted_sessions: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = publication.local_addr();
+    let task = tokio::spawn(async move {
+        let mut i = 0u64;
+        loop {
+            let _ = publication.send(Bytes::from(format!("media-{i}"))).await;
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    // 13 long-lived viewers of ANOTHER agent from the same source (age still the 15-minute default).
+    let mut held = Vec::new();
+    for _ in 0..13 {
+        let mut s = try_join(
+            addr,
+            pin,
+            session,
+            Some(identity(ck.clone(), carol.clone())),
+        )
+        .await
+        .unwrap();
+        assert!(is_media(
+            &timeout(T, s.recv()).await.unwrap().unwrap().unwrap()
+        ));
+        held.push(s);
+    }
+    access.set_max_admission_age(age);
+    let (id, times) = scripted_signer(identity(bk, bob), |_| true);
+    let mut sub = RenewingSubscription::start(
+        connector_to(addr, pin, session, id, Arc::new(AtomicUsize::new(0))),
+        fast_policy(age),
+    )
+    .await
+    .unwrap();
+    // 14 admitted: the pool is AT the reserve line, and this source already holds sessions.
+    assert!(is_media(
+        &timeout(T, sub.recv()).await.unwrap().unwrap().unwrap()
+    ));
+    assert_eq!(access.admitted_agents().len(), 14);
+    let (mut last, mut max_gap) = (Instant::now(), Duration::ZERO);
+    let run = Instant::now();
+    while run.elapsed() < Duration::from_millis(5000) {
+        let o = timeout(Duration::from_secs(3), sub.recv())
+            .await
+            .expect("gap")
+            .expect("renewal must not be refused by the reserve")
+            .unwrap();
+        assert!(is_media(&o));
+        max_gap = max_gap.max(last.elapsed());
+        last = Instant::now();
+    }
+    assert!(max_gap < Duration::from_millis(500), "max gap {max_gap:?}");
+    assert!(sub.swaps() >= 2, "swaps {}", sub.swaps());
+    assert_eq!(access.registration_refusals(), 0);
+    // One signature per connection: the initial one plus exactly one per swap (no wasted signing).
+    assert_eq!(times.lock().unwrap().len() as u32, sub.swaps() + 1);
+    assert_eq!(sub.renewal_attempts(), sub.swaps());
+    drop(held);
+    drop(sub);
+    task.abort();
+}
+
+/// L2/L6: terminal outcomes keep their kind (not TransportLost) and a clean end is latched.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_setup_failed_and_clean_end_are_distinct_latched_outcomes() {
+    use holochain_moq_realtime::quic_transport::SetupError;
+    let age = Duration::from_millis(3000);
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+
+    // Cancelled: the application's cancel ends the subscription as Cancelled, forever.
+    let session = sid();
+    let p = publisher(
+        "term-cancel",
+        session,
+        &alice,
+        AccessPolicy::private([bob.clone()]),
+        age,
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel = futures::FutureExt::shared(async move {
+        let _ = rx.await;
+    });
+    let (addr, pin) = (p.addr, p.pin);
+    let id = identity(bk.clone(), bob.clone());
+    let mut sub = RenewingSubscription::start(
+        move || {
+            let (id, cancel) = (id.clone(), cancel.clone());
+            Box::pin(async move {
+                let mut node = MoqSubscribeNode::new_with_pinned_identity(
+                    format!("https://{addr}").parse().unwrap(),
+                    "alice",
+                    pin,
+                )?
+                .with_admission_proof(session, id);
+                node.connect().await?;
+                node.subscribe_with_cancel("t", cancel).await
+            })
+        },
+        fast_policy(age),
+    )
+    .await
+    .unwrap();
+    assert!(is_media(
+        &timeout(T, sub.recv()).await.unwrap().unwrap().unwrap()
+    ));
+    tx.send(()).unwrap();
+    for _ in 0..3 {
+        let e = loop {
+            match timeout(Duration::from_secs(2), sub.recv()).await.unwrap() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("clean end"),
+                Err(e) => break e,
+            }
+        };
+        assert!(
+            e.chain()
+                .any(|c| c.downcast_ref::<SetupError>() == Some(&SetupError::Cancelled)),
+            "{e:#}"
+        );
+        assert!(
+            !is_transport_lost(&e),
+            "cancel is not a transport loss: {e:#}"
+        );
+    }
+    p.finish().await;
+
+    // Local setup failure (identity mismatch): terminal AdmissionSetupError, nothing sent.
+    let session = sid();
+    let p = publisher(
+        "term-setup",
+        session,
+        &alice,
+        AccessPolicy::private([bob.clone()]),
+        age,
+    );
+    let (ck, carol) = keypair(3);
+    let mismatched = AdmissionIdentity::new(bob.clone(), signer(ck, carol));
+    let mut sub = RenewingSubscription::start(
+        connector(&p, session, mismatched, Arc::new(AtomicUsize::new(0))),
+        fast_policy(age),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let e = timeout(Duration::from_secs(3), sub.recv())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            holochain_moq_realtime::admission_setup_error(&e),
+            Some(holochain_moq_realtime::AdmissionSetupError::IdentityMismatch),
+            "{e:#}"
+        );
+        assert!(!is_transport_lost(&e), "{e:#}");
+    }
+    p.finish().await;
+
+    // Clean end: the publisher finishes the track; every later recv() is still Ok(None).
+    let session = sid();
+    let p = publisher(
+        "term-clean",
+        session,
+        &alice,
+        AccessPolicy::private([bob.clone()]),
+        age,
+    );
+    let mut sub = RenewingSubscription::start(
+        connector(
+            &p,
+            session,
+            identity(bk, bob),
+            Arc::new(AtomicUsize::new(0)),
+        ),
+        fast_policy(age),
+    )
+    .await
+    .unwrap();
+    assert!(is_media(
+        &timeout(T, sub.recv()).await.unwrap().unwrap().unwrap()
+    ));
+    p.finish().await;
+    loop {
+        match timeout(Duration::from_secs(4), sub.recv()).await.unwrap() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => panic!("{e:#}"),
+        }
+    }
+    for _ in 0..3 {
+        assert!(
+            sub.recv().await.unwrap().is_none(),
+            "a clean end is latched"
+        );
+    }
 }

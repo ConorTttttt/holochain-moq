@@ -136,9 +136,18 @@ Refusals are `0x4146 hm-admission/overload`, with counters `refused_admitted_per
 `..._per_v4_24`, `..._reserve`.
 Effect on a shared NAT (one IPv4 address): unchanged while the pool is below 896 (tested: 14 of 14 users admitted in a
 16-slot pool whose reserve starts at 14); a NAT user who joins once the pool is above that line is refused if his
-NAT already holds a session. Honest limit: an attacker with >= 14 distinct /24 blocks (896 / 64) and then 128 more
-distinct addresses (ESTIMATED from the caps) still fills the pool; nothing short of authentication prevents that.
-Tests: `r1_reserve_keeps_room_for_new_sources_and_v4_24_caps_a_block` (limiter), `r1_distinct_loopback_sources_over_real_quic`
+NAT already holds a session.
+CORRECTION (3.6A fix pass 2): the earlier "14 /24 blocks" estimate was wrong. Honest limit: the heavy part of the
+pool (896 of 1024) can be filled from only about 4 /24 blocks (256 each) or 14 addresses (64 each), and the 128
+reserve slots from about 128 further addresses. The reserve therefore now also counts NEWCOMERS AT THE AGGREGATE
+LEVEL: inside the reserve a newcomer is admitted only if its IPv4 /24 (or IPv6 /48) holds fewer than
+`admitted_reserve_aggregate_cap` (4) admitted sessions, so one block supplies at most 4 reserve slots and draining 128
+needs about 32 distinct blocks. IPv6 is the weak spot the caps alone leave open: ONE /48 holds 2^16 /64 "newcomers"
+(128 admitted per /48 is the only other cap); the aggregate check is what stops a single /48 from supplying the whole
+reserve. An attacker with a few dozen /24 or /48 blocks and 128+ addresses still fills the pool; nothing short of
+authentication prevents that. A RENEWAL of a same-source session that is still registered (`admit_renewal`) is exempt
+from the reserve (it is not a newcomer) but not from any other cap.
+Tests: `r1_reserve_keeps_room_for_new_sources_and_v4_24_caps_a_block` (limiter), `r1_reserve_is_not_drained_by_fresh_addresses_in_four_v4_24_blocks` and `r1_reserve_is_not_drained_by_fresh_64s_in_eight_v6_48_blocks` (limiter; each states its expected outcome), `r1_renewal_of_a_same_source_session_is_exempt_from_the_reserve_but_not_from_other_caps`, `r1_distinct_loopback_sources_over_real_quic`
 (real QUIC from 127.0.1.2 / .3 / .4 via `ClientEndpoint::new_pinned_bound`: the heavy source stops at 7 of 8, a second
 source gets in, a third finds the pool full).
 
@@ -164,12 +173,13 @@ chunk of an object and EVERY object of a subgroup/group until that group is fini
 fast the application reads; `SubgroupReader::read_next` additionally concatenates the whole object. There is no
 moq-transport setting for a receive budget. The viewer's `ObjectQueue` (256 objects / 32 MiB, drop-oldest) bounds only
 what is queued for the application, not what moq-transport retains.
-Implemented (`subscribe.rs`): `ReceiveLimits { max_object_bytes 16 MiB, max_group_bytes 64 MiB, max_group_objects 20 000 }`,
+Implemented (`subscribe.rs`): `ReceiveLimits { max_object_bytes 16 MiB, max_group_bytes 64 MiB, max_group_objects 20 000, max_subscription_bytes 128 MiB, max_subscription_objects 40 000 }`,
 `MoqSubscribeNode::with_receive_limits`, `ReceiveLimits::unlimited()`. The forwarder reads chunk by chunk, checks the
 DECLARED object size first, then the running object, group and object-count totals; on a breach it fails with
 `ReceiveLimitExceeded` and closes the connection (`hm-viewer/receive-limit`) - the only way to release moq-transport's
 retained memory. Overshoot before the check: what arrived since the last chunk was read (at most the client receive
-windows, 2 MiB per stream / 8 MiB per connection - ESTIMATED from the configured windows). Stream and subgroup tracks
+windows, 2 MiB per stream / 8 MiB per connection - ESTIMATED from the configured windows). NOTE: these windows do NOT
+bound retention - moq-transport reads continuously and returns flow-control credit - they only cap the overshoot. Stream and subgroup tracks
 are covered; datagram tracks are not (one datagram is at most one QUIC packet).
 MEASURED (`tests/nf_r2_viewer_memory.rs`, viewer in its own child process, glibc `mallinfo2`/VmRSS):
 
@@ -188,3 +198,26 @@ never-ending subgroup (the Phase-1 `MoqPublishNode` hello stream) will be cut at
 raises the limit.
 Release profile: NOT measured - the host had swap exhausted (4095/4095 MiB) and ~3 GiB available; the NF-H6 hold test and
 these figures are debug-build numbers.
+
+### 3.6A fix pass 2 (R1 reserve, R2 budget and surfacing, renewal)
+* **R2 / M3 per-subscription budget.** `forward_subgroups` now reads every subgroup in its own task and accounts bytes
+  and objects across ALL of them (`max_subscription_*`, released as objects are handed to the application queue);
+  delivery stays in subgroup arrival order. Deterministic in-process tests (`subscribe::budget_tests`): a stalled
+  subgroup at the front of the order cannot hide a flood on the next ones (trips `subscription objects`); without a
+  budget the same flood is buffered silently. MEASURED with a moq-transport PUBLISHER (`tests/nf_r2_viewer_memory.rs`,
+  60 subgroups held open and stalled mid-object): the viewer heap grows by well under 1 MiB with or without the budget,
+  because moq-transport streams only the newest subgroup and drops unread older ones. So the bypass is NOT reproducible
+  with the only publisher implementation in this repo; the budget is defence in depth against a wire-level hostile
+  publisher that opens many subgroup streams itself (not exercised over real QUIC: it would need a hand-written
+  publisher). Stream-mode tracks deliver groups in order on one QUIC stream, so only the current group can grow.
+* **R2 / M5 surfacing.** A breach is latched and `recv()` returns `ReceiveLimitExceeded` (downcastable, not a
+  `TransportLost`). The reconnect layer treats any non-transport-loss error as TERMINAL (`ReconnectError::Subscription`,
+  state `Failed`, no redial): a publisher that blows the ceiling will do so on every session, so there is no backoff
+  loop to tune (`crates/node/tests/reconnect_receive_limit.rs`). The R2 tests assert both the error text and the close
+  the publisher observed (`code=0 reason=hm-viewer/receive-limit`).
+* **L7.** `MoqPublishNode` (one never-ending subgroup) and direct codec users of `MoqSubscribeNode` need
+  `ReceiveLimits::unlimited()` or higher limits: the defaults cut a single-subgroup stream at `max_group_objects`.
+* **P1.** The pool-pressure test now asserts the MEASURED figures exactly (128 held, 40 refused with `refused_pool`).
+* **Admission age.** See `AUDIOVISUAL-INTEGRATION-HANDOFF.md`: a renewal replacement is exempt from the first-session
+  reserve when a same-source predecessor is registered; each predecessor is consumed by exactly one replacement; the
+  overlap counter counts only after the pool admitted the session.

@@ -291,6 +291,7 @@ impl MoqLivePublication {
                             transport,
                             binding,
                             conn_seq,
+                            remote,
                             deadline,
                             closer,
                             permit,
@@ -564,6 +565,7 @@ struct SessionCtx {
     transport: quic_transport::TransportMode,
     binding: quic_transport::ChannelBinding,
     conn_seq: u64,
+    remote: SocketAddr,
     deadline: tokio::time::Instant,
     closer: quic_transport::SessionCloser,
     permit: quic_transport::PreAdmissionPermit,
@@ -597,6 +599,7 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
         transport,
         binding,
         conn_seq,
+        remote,
         deadline,
         closer,
         permit,
@@ -724,21 +727,36 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
                     bail!("admission deadline passed before the session was registered");
                 }
                 // REGISTER re-checks the CURRENT policy under the lock.
-                match ac.register_admitted(conn_seq, agent, Arc::new(closer.clone())) {
-                    Ok(r) => _registered = Some(r),
+                let reg = match ac.register_admitted(
+                    conn_seq,
+                    agent,
+                    Arc::new(closer.clone()),
+                    Some(remote.ip()),
+                ) {
+                    Ok(r) => r,
                     Err(refusal) => {
                         refuse(&closer, &waiter, refusal).await;
                         bail!("admission refused at registration");
                     }
-                }
-                // Convert the pre-admission slot to an admitted one at REGISTER.
-                _admitted = match permit.admit() {
+                };
+                // Convert the pre-admission slot to an admitted one at REGISTER. A renewal of a
+                // still-registered same-source session is not a newcomer for the transport's
+                // first-session reserve (make-before-break must not be refused by it AFTER the
+                // viewer already signed).
+                let admitted = if reg.is_renewal() {
+                    permit.admit_renewal()
+                } else {
+                    permit.admit()
+                };
+                _admitted = match admitted {
                     Ok(p) => p,
                     Err(quic_transport::Overload) => {
                         refuse(&closer, &waiter, Refusal::Overload).await;
                         bail!("admitted pool exhausted");
                     }
                 };
+                reg.confirm();
+                _registered = Some(reg);
                 control = Some(ct);
                 admission_age = Some(ac.max_admission_age());
             }

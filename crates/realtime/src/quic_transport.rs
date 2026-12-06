@@ -118,6 +118,10 @@ pub const MAX_ADMITTED_PER_V4_24: usize = 256;
 /// 125 = 12.5% (128 of 1024). Once the pool is within this reserve of full, only a first session
 /// per source is admitted, so a few heavy sources cannot starve newcomers.
 pub const ADMITTED_FIRST_SESSION_RESERVE_PERMILLE: usize = 125;
+/// DEF: while the pool is inside the first-session reserve, a newcomer is admitted only if its
+/// network block (IPv4 /24, IPv6 /48) holds fewer than this many admitted sessions, so one block
+/// cannot supply many "newcomers" (a /48 holds 2^16 /64 sources) and drain the reserve.
+pub const ADMITTED_RESERVE_AGGREGATE_CAP: usize = 4;
 /// DEF: client connection receive window. The client RECEIVES the media: 8 MiB is about 5 x the
 /// bandwidth-delay product of a 40 Mbit/s stream at 300 ms RTT (1.5 MB). Engineering default.
 pub const CLIENT_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
@@ -696,6 +700,8 @@ pub struct PreAdmissionLimits {
     pub max_admitted_per_v4_24: usize,
     /// Per mille of `max_admitted_sessions` reserved for sources with no admitted session.
     pub admitted_first_session_reserve_permille: usize,
+    /// Admitted sessions an IPv4 /24 / IPv6 /48 may already hold for a newcomer to use the reserve.
+    pub admitted_reserve_aggregate_cap: usize,
     /// Server per-stream receive window (fixed for the connection's life).
     pub stream_receive_window: u32,
     /// Server connection-level receive window before admission.
@@ -728,6 +734,7 @@ impl Default for PreAdmissionLimits {
             max_admitted_per_v6_48: MAX_ADMITTED_PER_V6_48,
             max_admitted_per_v4_24: MAX_ADMITTED_PER_V4_24,
             admitted_first_session_reserve_permille: ADMITTED_FIRST_SESSION_RESERVE_PERMILLE,
+            admitted_reserve_aggregate_cap: ADMITTED_RESERVE_AGGREGATE_CAP,
             stream_receive_window: STREAM_RECEIVE_WINDOW,
             receive_window: PREADMISSION_RECEIVE_WINDOW,
             admitted_receive_window: ADMITTED_RECEIVE_WINDOW,
@@ -988,6 +995,17 @@ pub struct Overload;
 impl PreAdmissionPermit {
     /// Convert to an admitted slot (releases the pre-admission slot in all cases).
     pub fn admit(self) -> Result<AdmittedPermit, Overload> {
+        self.admit_inner(false)
+    }
+
+    /// [`admit`](Self::admit) for a RENEWAL replacement of a session from the SAME source that is
+    /// still admitted (make-before-break): it is exempt from the first-session reserve (the source
+    /// already holds the predecessor and is not a newcomer), but not from any other cap.
+    pub fn admit_renewal(self) -> Result<AdmittedPermit, Overload> {
+        self.admit_inner(true)
+    }
+
+    fn admit_inner(self, renewal: bool) -> Result<AdmittedPermit, Overload> {
         self.done.store(true, Ordering::SeqCst);
         let limiter = self.limiter.clone();
         let key = self.key;
@@ -997,18 +1015,27 @@ impl PreAdmissionPermit {
             // `self` drops below, releasing the pre-admission slot.
             return Err(Overload);
         }
-        // First-session reserve: near-full, only sources with NO admitted session get in.
+        // First-session reserve: near-full, only NEWCOMERS get in - sources with no admitted
+        // session whose network block (/24, /48) is not already well represented. A renewal of a
+        // same-source session is not a newcomer.
         let reserve = limiter.limits.max_admitted_sessions
             * limiter.limits.admitted_first_session_reserve_permille
             / 1000;
-        if s.admitted >= limiter.limits.max_admitted_sessions.saturating_sub(reserve)
-            && s.admitted_by_source.contains_key(&key)
-        {
-            limiter
-                .counters
-                .refused_admitted_reserve
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(Overload);
+        if !renewal && s.admitted >= limiter.limits.max_admitted_sessions.saturating_sub(reserve) {
+            let aggregate = match (key.prefix24(), p48) {
+                (Some(p), _) => s.admitted_by_v4_24.get(&p).copied().unwrap_or(0),
+                (None, Some(p)) => s.admitted_by_v6_48.get(&p).copied().unwrap_or(0),
+                (None, None) => 0,
+            };
+            if s.admitted_by_source.contains_key(&key)
+                || aggregate >= limiter.limits.admitted_reserve_aggregate_cap
+            {
+                limiter
+                    .counters
+                    .refused_admitted_reserve
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(Overload);
+            }
         }
         if let Some(p) = key.prefix24() {
             if s.admitted_by_v4_24.get(&p).copied().unwrap_or(0)
@@ -3350,6 +3377,111 @@ mod tests {
         Ok((ep, c))
     }
 
+    fn reserve_limiter(per_v4_24: usize, per_v6_48: usize) -> Arc<Limiter> {
+        Limiter::new(PreAdmissionLimits {
+            max_admitted_sessions: 32, // reserve = 32 * 125 / 1000 = 4, heavy line at 28
+            max_admitted_per_source: 100,
+            max_admitted_per_v4_24: per_v4_24,
+            max_admitted_per_v6_48: per_v6_48,
+            admitted_reserve_aggregate_cap: 1,
+            max_per_source: 100,
+            max_per_v6_48: 100,
+            max_preadmission_sessions: 200,
+            ..Default::default()
+        })
+    }
+
+    /// EXPECTED: an attacker who fills the non-reserved part of the pool from 4 IPv4 /24 blocks
+    /// (7 + 7 + 7 + 7 = 28 sessions) cannot use the 4 reserve slots through fresh ADDRESSES in
+    /// those same blocks (each block already holds >= the aggregate cap), while newcomers from
+    /// other blocks still fit exactly in the reserve.
+    #[test]
+    fn r1_reserve_is_not_drained_by_fresh_addresses_in_four_v4_24_blocks() {
+        let l = reserve_limiter(100, 100);
+        let admit = |a: &str| l.try_pre(a.parse().unwrap()).ok().unwrap().admit();
+        let mut held = Vec::new();
+        for block in 1..=4 {
+            for host in 1..=7 {
+                held.push(admit(&format!("10.0.{block}.{host}")).ok().unwrap());
+            }
+        }
+        assert_eq!(held.len(), 28);
+        for block in 1..=4 {
+            for host in 100..104 {
+                assert!(
+                    admit(&format!("10.0.{block}.{host}")).is_err(),
+                    "a fresh address in an already-represented /24 is refused inside the reserve"
+                );
+            }
+        }
+        assert_eq!(
+            l.counters.refused_admitted_reserve.load(Ordering::Relaxed),
+            16
+        );
+        // Four newcomers from four DIFFERENT blocks fill the reserve; then the pool is full.
+        for block in 11..=14 {
+            held.push(admit(&format!("10.0.{block}.1")).ok().unwrap());
+        }
+        assert!(admit("10.0.15.1").is_err(), "pool genuinely full");
+    }
+
+    /// EXPECTED (IPv6): 7 /48 blocks x 4 sessions fill the heavy part; a /48 holds 65 536 /64
+    /// sources, but each fresh /64 in a represented /48 is refused inside the reserve, so 8
+    /// attacker /48s do not drain it. Newcomers from other /48s do.
+    #[test]
+    fn r1_reserve_is_not_drained_by_fresh_64s_in_eight_v6_48_blocks() {
+        let l = reserve_limiter(100, 100);
+        let admit = |a: &str| l.try_pre(a.parse().unwrap()).ok().unwrap().admit();
+        let mut held = Vec::new();
+        for block in 1..=7u16 {
+            for host in 1..=4u16 {
+                // distinct /64 inside the block's /48
+                held.push(
+                    admit(&format!("2001:db8:{block:x}:{host:x}::1"))
+                        .ok()
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(held.len(), 28);
+        // 8 attacker /48s (the 7 above plus one more that already holds a session) try fresh /64s.
+        for block in 1..=7u16 {
+            for host in 0x100..0x104u16 {
+                assert!(admit(&format!("2001:db8:{block:x}:{host:x}::1")).is_err());
+            }
+        }
+        assert_eq!(
+            l.counters.refused_admitted_reserve.load(Ordering::Relaxed),
+            28
+        );
+        for block in 0x20..0x24u16 {
+            held.push(admit(&format!("2001:db8:{block:x}::1")).ok().unwrap());
+        }
+        assert!(admit("2001:db8:30::1").is_err(), "pool genuinely full");
+    }
+
+    #[test]
+    fn r1_renewal_of_a_same_source_session_is_exempt_from_the_reserve_but_not_from_other_caps() {
+        let l = reserve_limiter(100, 100);
+        let ip: IpAddr = "10.9.9.9".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..28 {
+            held.push(l.try_pre(ip).ok().unwrap().admit().ok().unwrap());
+        }
+        // Inside the reserve: a plain second session from the same source is refused ...
+        assert!(l.try_pre(ip).ok().unwrap().admit().is_err());
+        // ... but the replacement of one of its sessions (renewal) is admitted.
+        held.push(l.try_pre(ip).ok().unwrap().admit_renewal().ok().unwrap());
+        // The per-source cap still applies to renewals.
+        let capped = Limiter::new(PreAdmissionLimits {
+            max_admitted_per_source: 1,
+            max_per_source: 100,
+            ..Default::default()
+        });
+        let _a = capped.try_pre(ip).ok().unwrap().admit().ok().unwrap();
+        assert!(capped.try_pre(ip).ok().unwrap().admit_renewal().is_err());
+    }
+
     #[test]
     fn r1_reserve_keeps_room_for_new_sources_and_v4_24_caps_a_block() {
         // Pool of 16 with a 12.5% reserve (2): heavy sources can take 14, the last 2 are for
@@ -3450,11 +3582,12 @@ mod tests {
             keep.push((pc, acc.closer));
         }
         assert_eq!(admitted.len(), 7);
-        // A second, different source still gets in (reserve), a third finds the pool full.
-        let second = ClientEndpoint::new_pinned_bound(id, alias(1, 3)).unwrap();
+        // A second source in ANOTHER /24 still gets in (reserve; a newcomer from the heavy source's own
+        // /24 would be refused by the aggregate cap), a third finds the pool full.
+        let second = ClientEndpoint::new_pinned_bound(id, alias(3, 3)).unwrap();
         let (pc, acc) = tokio::join!(second.connect(&u), server.accept());
         let (pc, acc) = (pc.unwrap(), acc.unwrap());
-        assert_eq!(acc.remote.ip().to_string(), "127.0.1.3");
+        assert_eq!(acc.remote.ip().to_string(), "127.0.3.3");
         admitted.push(
             acc.permit
                 .admit()
@@ -3462,7 +3595,7 @@ mod tests {
                 .expect("first session of a new source fits"),
         );
         keep.push((pc, acc.closer));
-        let third = ClientEndpoint::new_pinned_bound(id, alias(1, 4)).unwrap();
+        let third = ClientEndpoint::new_pinned_bound(id, alias(4, 4)).unwrap();
         let (pc, acc) = tokio::join!(third.connect(&u), server.accept());
         let (_pc, acc) = (pc.unwrap(), acc.unwrap());
         assert!(acc.permit.admit().is_err(), "pool is full for everyone");
@@ -3474,7 +3607,7 @@ mod tests {
     /// DEFAULT limits. Prints `P1 MEASURED ...` lines (run with --nocapture).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn p1_distinct_source_pool_pressure_and_recovery() {
-        let (c, k, id) = fixture("p1");
+        let (c, k, _id) = fixture("p1");
         let limits = PreAdmissionLimits::default(); // pool 128, per-source 8, handshake 3 s
         let pool = limits.max_preadmission_sessions;
         let hs = limits.handshake_deadline;
@@ -3511,10 +3644,12 @@ mod tests {
             server.pending_handshakes()
         );
         assert!(held.len() <= pool, "never more than the pool");
-        assert!(
-            held.len() >= pool - 8,
-            "the pool was actually filled: {}",
-            held.len()
+        // The MEASURED figures of the notes: all 128 pool slots held, the other 40 refused.
+        assert_eq!(held.len(), pool, "the pool was exactly filled");
+        assert_eq!(
+            refused as usize,
+            n_sources - pool,
+            "the rest refused with `refused_pool`"
         );
         // A legitimate viewer from a fresh address is refused while the pool is full ...
         let fresh = alias(3, 1);

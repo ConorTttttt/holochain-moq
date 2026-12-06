@@ -40,12 +40,16 @@
 
 use crate::access::{MAX_ADMISSION_AGE, MIN_ADMISSION_AGE};
 use crate::admission::{
-    is_admission_refused, refusal_reason, retryable_admission, retryable_admission_code,
-    AdmissionRefused, RefusalReason, RetryableAdmission, ADMISSION_EXPIRED_CODE,
+    admission_setup_error, is_admission_refused, refusal_reason, retryable_admission,
+    retryable_admission_code, AdmissionRefused, AdmissionSetupError, RefusalReason,
+    RetryableAdmission, ADMISSION_EXPIRED_CODE,
 };
+use crate::quic_transport::SetupError;
 use crate::recovery::{KeyframeRequester, RecoveryError};
 use crate::stats::SubscriptionStats;
-use crate::subscribe::{MoqKeyframeRequester, MoqSubscription, TransportLost};
+use crate::subscribe::{
+    MoqKeyframeRequester, MoqSubscription, ReceiveLimitExceeded, TransportLost,
+};
 use crate::transport::Subscription;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -161,6 +165,14 @@ enum Terminal {
     Refused(RefusalReason),
     Retryable(u32, &'static str),
     RenewalFailed(AdmissionRenewalFailed),
+    /// The caller cancelled (`SetupError::Cancelled`): not a transport loss.
+    Cancelled,
+    /// A local admission setup failure (terminal, nothing was sent).
+    Setup(AdmissionSetupError),
+    /// The publisher exceeded the viewer's receive limits (not retried).
+    ReceiveLimit(&'static str),
+    /// The current connection ended cleanly (the publisher finished the track).
+    CleanEnd,
     Other(String),
 }
 
@@ -175,6 +187,18 @@ impl Terminal {
             .find_map(|c| c.downcast_ref::<AdmissionRenewalFailed>())
         {
             Terminal::RenewalFailed(f.clone())
+        } else if e
+            .chain()
+            .any(|c| c.downcast_ref::<SetupError>() == Some(&SetupError::Cancelled))
+        {
+            Terminal::Cancelled
+        } else if let Some(setup) = admission_setup_error(e) {
+            Terminal::Setup(setup)
+        } else if let Some(l) = e
+            .chain()
+            .find_map(|c| c.downcast_ref::<ReceiveLimitExceeded>())
+        {
+            Terminal::ReceiveLimit(l.what)
         } else {
             Terminal::Other(format!("{e:#}"))
         }
@@ -187,6 +211,10 @@ impl Terminal {
                 anyhow::Error::new(RetryableAdmission::new(*code, reason))
             }
             Terminal::RenewalFailed(f) => anyhow::Error::new(f.clone()),
+            Terminal::Cancelled => anyhow::Error::new(SetupError::Cancelled),
+            Terminal::Setup(e) => anyhow::Error::new(*e),
+            Terminal::ReceiveLimit(what) => anyhow::Error::new(ReceiveLimitExceeded { what }),
+            Terminal::CleanEnd => anyhow::anyhow!("the subscription ended cleanly"),
             Terminal::Other(m) => anyhow::Error::new(TransportLost(m.clone())),
         }
     }
@@ -405,8 +433,10 @@ impl Subscription for RenewingSubscription {
             Start,
         }
         loop {
-            if let Some(t) = &self.terminal {
-                return Err(t.to_error());
+            match &self.terminal {
+                Some(Terminal::CleanEnd) => return Ok(None),
+                Some(t) => return Err(t.to_error()),
+                None => {}
             }
             let now = Instant::now();
             let trigger = if self.pending.is_none() {
@@ -448,7 +478,12 @@ impl Subscription for RenewingSubscription {
                     }
                 }
                 Ev::Current(Ok(Some(object))) => return Ok(Some(object)),
-                Ev::Current(Ok(None)) => return Ok(None),
+                Ev::Current(Ok(None)) => {
+                    // Latched: the publisher finished the track; every later recv() says so too.
+                    self.pending = None;
+                    self.terminal = Some(Terminal::CleanEnd);
+                    return Ok(None);
+                }
                 Ev::Current(Err(e)) => {
                     if retryable_admission_code(&e) == Some(ADMISSION_EXPIRED_CODE) {
                         // Expired: the reserved attempt (and what is left of the budget) now apply.

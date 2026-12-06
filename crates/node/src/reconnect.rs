@@ -118,19 +118,26 @@ fn random_unit() -> f64 {
     (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Minimum pause before reconnecting after an admission-coded close (jittered 75-100%).
+/// Pause before reconnecting after the FIRST admission-coded close (jittered 75-100%).
 pub const ADMISSION_CLOSE_MIN_DELAY: Duration = Duration::from_secs(1);
-/// At most this many admission-coded closes are retried per minute; beyond it the subscription
-/// fails (each retry costs a signature, i.e. an application-side zome call).
-pub const MAX_ADMISSION_CLOSES_PER_MINUTE: usize = 6;
+/// Cap of the exponential backoff between reconnects after repeated admission-coded closes of
+/// sessions that did not live long (`0x4146` overload / deadline, `0x4147` policy changed): 1, 2, 4,
+/// ... up to this. Never terminal: an overloaded publisher recovers, and so does the viewer.
+pub const ADMISSION_CLOSE_MAX_DELAY: Duration = Duration::from_secs(60);
+/// A session that lived at least this long counts as healthy and resets the backoff.
+pub const HEALTHY_SESSION: Duration = Duration::from_secs(10);
 /// An age-expiry close (`0x4145`) is retried with a fresh proof; but if the NEW session is expired
-/// again within this long, the publisher's age is not workable for this viewer and it is terminal.
+/// again within this long, the publisher's age is not workable for this viewer and it is terminal
+/// ("retryable once in quick succession"). A normal expiry (a long-lived session) never is.
 pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
 
-/// Rate and recurrence gate for admission-coded closes (see the constants above).
+/// Backoff and recurrence gate for admission-coded closes. Every retry costs a signature (an
+/// application-side zome call), so the signer-call rate is bounded by the backoff: at most
+/// 1 + 1/2 + 1/4 ... i.e. about 7 calls in the first minute of continuous failure, then one per
+/// 60 s (about 0.9 per minute is the steady state; a healthy session resets the sequence).
 #[derive(Debug, Default)]
 pub struct AdmissionCloseGate {
-    closes: std::collections::VecDeque<tokio::time::Instant>,
+    consecutive: u32,
     session_started: Option<tokio::time::Instant>,
 }
 
@@ -139,27 +146,23 @@ impl AdmissionCloseGate {
         self.session_started = Some(at);
     }
 
-    /// `Ok(delay)`: reconnect after `delay`. `Err(())`: do not retry.
+    /// `Ok(delay)`: reconnect after `delay`. `Err(())`: do not retry (only an age expiry that
+    /// recurs within [`EXPIRY_RETRY_FLOOR`] of the new session starting).
     pub fn on_close(&mut self, code: u32, now: tokio::time::Instant) -> Result<Duration, ()> {
-        if code == ADMISSION_EXPIRED_CODE
-            && self
-                .session_started
-                .is_some_and(|t| now.saturating_duration_since(t) < EXPIRY_RETRY_FLOOR)
-        {
+        let lived = self
+            .session_started
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        if code == ADMISSION_EXPIRED_CODE && lived < EXPIRY_RETRY_FLOOR {
             return Err(());
         }
-        while self
-            .closes
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(60))
-        {
-            self.closes.pop_front();
+        if lived >= HEALTHY_SESSION {
+            self.consecutive = 0;
         }
-        if self.closes.len() >= MAX_ADMISSION_CLOSES_PER_MINUTE {
-            return Err(());
-        }
-        self.closes.push_back(now);
-        Ok(ADMISSION_CLOSE_MIN_DELAY.mul_f64(0.75 + 0.25 * (1.0 - random_unit())))
+        self.consecutive = self.consecutive.saturating_add(1);
+        let base = ADMISSION_CLOSE_MIN_DELAY
+            .saturating_mul(1u32 << (self.consecutive - 1).min(16))
+            .min(ADMISSION_CLOSE_MAX_DELAY);
+        Ok(base.mul_f64(0.75 + 0.25 * (1.0 - random_unit())))
     }
 }
 
@@ -630,35 +633,66 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn admission_closes_are_delayed_rate_limited_and_expiry_is_not_retried_in_a_loop() {
+    async fn overload_closes_back_off_exponentially_without_ever_becoming_terminal() {
         use tokio::time::{advance, Instant};
         let mut g = AdmissionCloseGate::default();
-        // A session that lived long expires: retried once, after a pause.
+        // 10 s of continuous 0x4146 closes: each new session is closed at once.
+        let t0 = Instant::now();
+        let mut calls = 0u32;
+        let mut delays = Vec::new();
+        while Instant::now() - t0 < Duration::from_secs(10) {
+            g.session_started(Instant::now());
+            advance(Duration::from_millis(100)).await; // the session lived 100 ms
+            let d = g.on_close(0x4146, Instant::now()).expect("never terminal");
+            delays.push(d);
+            calls += 1;
+            advance(d).await; // the reconnect (and its signature) happens after the delay
+        }
+        // 1, 2, 4, 8 s (each 75-100%): at most 5 signer-triggering reconnects in ~10 s.
+        assert!(calls <= 5, "{calls} reconnects in 10 s: {delays:?}");
+        assert!(
+            delays.windows(2).all(|w| w[1] >= w[0].mul_f64(1.0)),
+            "{delays:?}"
+        );
+        // Over a whole minute of continuous failure: bounded signer rate, and still never terminal.
+        let t1 = Instant::now();
+        let mut in_minute = 0;
+        while Instant::now() - t1 < Duration::from_secs(60) {
+            g.session_started(Instant::now());
+            advance(Duration::from_millis(100)).await;
+            let d = g.on_close(0x4147, Instant::now()).expect("never terminal");
+            assert!(d <= ADMISSION_CLOSE_MAX_DELAY);
+            in_minute += 1;
+            advance(d).await;
+        }
+        assert!(
+            in_minute <= 4,
+            "{in_minute} reconnects in the next 60 s (backoff already deep)"
+        );
+        // Recovery: a healthy session resets the sequence to the first delay.
         g.session_started(Instant::now());
         advance(Duration::from_secs(30)).await;
-        let d = g.on_close(ADMISSION_EXPIRED_CODE, Instant::now()).unwrap();
-        assert!(d >= ADMISSION_CLOSE_MIN_DELAY.mul_f64(0.75) && d <= ADMISSION_CLOSE_MIN_DELAY);
+        let d = g.on_close(0x4146, Instant::now()).unwrap();
+        assert!(d <= ADMISSION_CLOSE_MIN_DELAY, "{d:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_normal_fifteen_minute_expiry_is_not_terminal_but_a_quick_recurrence_is() {
+        use tokio::time::{advance, Instant};
+        let mut g = AdmissionCloseGate::default();
+        for _ in 0..3 {
+            g.session_started(Instant::now());
+            advance(Duration::from_secs(15 * 60)).await;
+            let d = g
+                .on_close(ADMISSION_EXPIRED_CODE, Instant::now())
+                .expect("normal expiry");
+            assert!(d <= ADMISSION_CLOSE_MIN_DELAY);
+            advance(d).await;
+        }
         // The replacement session is expired again within seconds: terminal.
         g.session_started(Instant::now());
         advance(Duration::from_secs(2)).await;
         assert!(g.on_close(ADMISSION_EXPIRED_CODE, Instant::now()).is_err());
-        // Overload / policy closes are retried but at most N per minute (signer calls bounded).
-        let mut allowed = 0;
-        for _ in 0..50 {
-            g.session_started(Instant::now());
-            advance(Duration::from_secs(1)).await;
-            if g.on_close(0x4146, Instant::now()).is_ok() {
-                allowed += 1;
-            }
-        }
-        assert_eq!(
-            allowed,
-            MAX_ADMISSION_CLOSES_PER_MINUTE - 1,
-            "{allowed} signer-triggering reconnects in 50 s"
-        );
-        // A minute later the budget is back.
-        advance(Duration::from_secs(61)).await;
-        assert!(g.on_close(0x4147, Instant::now()).is_ok());
     }
 
     #[test]

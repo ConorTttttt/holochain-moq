@@ -488,10 +488,17 @@ impl MoqSubscribeNode {
             res
         });
         let limits = self.receive_limits;
+        let breach: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+        let forward_breach = breach.clone();
         let forward_task: JoinHandle<Result<()>> = tokio::spawn(async move {
             let _close = CloseOnDrop(forward_queue.clone());
             let res = forward_objects(track_reader, forward_queue, limits, limit_closer).await;
             if let Err(err) = &res {
+                // Latch a breach BEFORE the queue closes (the guard drops after this block), so
+                // the application's `recv()` can report it instead of a generic session end.
+                if let Some(l) = err.downcast_ref::<ReceiveLimitExceeded>() {
+                    *forward_breach.lock().unwrap() = Some(l.what);
+                }
                 tracing::warn!(?err, "forwarding objects from track ended with an error");
             }
             res
@@ -501,6 +508,7 @@ impl MoqSubscribeNode {
             queue,
             control,
             end: None,
+            breach,
             _session_task: session_task,
             _forward_task: forward_task,
         })
@@ -547,16 +555,28 @@ async fn forward_objects(
     res
 }
 
-/// Ceiling on what a publisher can make this viewer buffer inside moq-transport.
+/// Ceiling on what a publisher can make this viewer buffer.
 ///
 /// moq-transport 0.16.2 retains every received chunk of an object, and every object of a
 /// subgroup/group, until that subgroup is finished and dropped, regardless of how fast the
-/// application reads. Per-object and per-group byte counts are therefore the only handle: when
-/// either is exceeded the subscription fails with [`ReceiveLimitExceeded`] and the connection is
-/// closed (`hm-viewer/receive-limit`). The overshoot before the check is whatever arrived since
-/// the last chunk was read (at most the client receive windows, 2 MiB per stream / 8 MiB per
-/// connection). Engineering defaults, not benchmarked. Datagram tracks are not affected (a
-/// datagram is at most one QUIC packet).
+/// application reads. QUIC flow-control windows do NOT bound that retention: moq-transport reads
+/// the stream continuously, which returns credit to the peer (windows only bound what quinn holds
+/// that the application layer has not yet read). Byte and object counts are therefore the only
+/// handle: when a limit is exceeded the subscription fails with [`ReceiveLimitExceeded`] (surfaced
+/// from `recv()`, see below) and the connection is closed (`hm-viewer/receive-limit`). The
+/// overshoot before the check is whatever arrived since the last chunk was read (at most the
+/// client receive windows, 2 MiB per stream / 8 MiB per connection). Engineering defaults, not
+/// benchmarked.
+///
+/// Scope. Subgroup tracks (what `MoqLivePublication` produces) are read by one task PER subgroup
+/// and accounted across ALL subgroups of the subscription (`max_subscription_*`), so a stalled
+/// subgroup cannot hide a flood on the next ones. A stream-mode track delivers its groups in
+/// order on one QUIC stream, so only the current group can grow (per-group limits apply).
+/// Datagram tracks are not accounted (a datagram is at most one QUIC packet).
+///
+/// `MoqPublishNode`-style publishers that put EVERY object of a long stream into one never-ending
+/// subgroup, and direct users of the codec crates, need [`ReceiveLimits::unlimited`] or higher
+/// limits: the defaults cut such a stream at `max_group_objects`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiveLimits {
     /// Largest single object, checked against the declared size first and then against the bytes
@@ -565,9 +585,15 @@ pub struct ReceiveLimits {
     /// Most bytes received in one subgroup / stream group (all its objects).
     pub max_group_bytes: usize,
     /// Most objects in one subgroup / stream group. Needed in addition to the byte limit:
-    /// MEASURED (nf_r2_viewer_memory): moq-transport spends about 2.2 KiB per retained 128-byte object (heap +105 MiB for 49 259 objects), so
-    /// many tiny objects cost far more memory than their bytes suggest.
+    /// MEASURED (nf_r2_viewer_memory): moq-transport spends about 2.2 KiB per retained 128-byte
+    /// object (heap +105 MiB for 49 259 objects), so many tiny objects cost far more memory than
+    /// their bytes suggest.
     pub max_group_objects: usize,
+    /// Most bytes buffered across ALL subgroups of one subscription (read but not yet handed to
+    /// the application queue).
+    pub max_subscription_bytes: usize,
+    /// Most objects buffered across ALL subgroups of one subscription.
+    pub max_subscription_objects: usize,
 }
 
 impl Default for ReceiveLimits {
@@ -576,6 +602,8 @@ impl Default for ReceiveLimits {
             max_object_bytes: 16 * 1024 * 1024,
             max_group_bytes: 64 * 1024 * 1024,
             max_group_objects: 20_000,
+            max_subscription_bytes: 128 * 1024 * 1024,
+            max_subscription_objects: 40_000,
         }
     }
 }
@@ -587,6 +615,8 @@ impl ReceiveLimits {
             max_object_bytes: usize::MAX,
             max_group_bytes: usize::MAX,
             max_group_objects: usize::MAX,
+            max_subscription_bytes: usize::MAX,
+            max_subscription_objects: usize::MAX,
         }
     }
 }
@@ -643,51 +673,184 @@ async fn forward_stream(
     Ok(())
 }
 
+/// Bytes/objects buffered across all subgroups of one subscription.
+#[derive(Default)]
+struct Budget {
+    bytes: std::sync::atomic::AtomicUsize,
+    objects: std::sync::atomic::AtomicUsize,
+}
+
+impl Budget {
+    fn add(
+        &self,
+        bytes: usize,
+        objects: usize,
+        limits: &ReceiveLimits,
+    ) -> Result<(), ReceiveLimitExceeded> {
+        let b = self
+            .bytes
+            .fetch_add(bytes, Ordering::SeqCst)
+            .saturating_add(bytes);
+        let o = self
+            .objects
+            .fetch_add(objects, Ordering::SeqCst)
+            .saturating_add(objects);
+        if b > limits.max_subscription_bytes {
+            return Err(ReceiveLimitExceeded {
+                what: "subscription bytes",
+            });
+        }
+        if o > limits.max_subscription_objects {
+            return Err(ReceiveLimitExceeded {
+                what: "subscription objects",
+            });
+        }
+        Ok(())
+    }
+
+    fn release(&self, bytes: usize, objects: usize) {
+        self.bytes.fetch_sub(bytes, Ordering::SeqCst);
+        self.objects.fetch_sub(objects, Ordering::SeqCst);
+    }
+}
+
+/// Aborts its task when dropped (a finished/abandoned subgroup reader must not linger).
+struct AbortOnDrop(JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct SubgroupFeed {
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<Bytes>>,
+    _task: AbortOnDrop,
+}
+
+/// Reads ONE subgroup to the end (concurrently with its siblings), enforcing the per-object,
+/// per-group and per-subscription ceilings. Ceiling breaches go out of band on `breach` so they
+/// are reported at once even while an earlier subgroup is stalled; stream errors are in order.
+async fn read_subgroup(
+    mut subgroup: moq_transport::serve::SubgroupReader,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<Bytes>>,
+    breach: tokio::sync::mpsc::UnboundedSender<ReceiveLimitExceeded>,
+    limits: ReceiveLimits,
+    budget: Arc<Budget>,
+) {
+    let (mut group_bytes, mut group_objects) = (0usize, 0usize);
+    loop {
+        let mut object = match subgroup.next().await {
+            Ok(Some(o)) => o,
+            Ok(None) => return,
+            Err(e) => {
+                let _ = tx.send(Err(e.into()));
+                return;
+            }
+        };
+        group_objects += 1;
+        let fail = |what| {
+            let _ = breach.send(ReceiveLimitExceeded { what });
+        };
+        if group_objects > limits.max_group_objects {
+            return fail("group objects");
+        }
+        if object.info.size > limits.max_object_bytes {
+            return fail("declared object size");
+        }
+        if let Err(e) = budget.add(0, 1, &limits) {
+            return fail(e.what);
+        }
+        let mut buf = Vec::new();
+        loop {
+            match object.read().await {
+                Ok(Some(chunk)) => {
+                    group_bytes = group_bytes.saturating_add(chunk.len());
+                    if buf.len().saturating_add(chunk.len()) > limits.max_object_bytes {
+                        return fail("object bytes");
+                    }
+                    if group_bytes > limits.max_group_bytes {
+                        return fail("group bytes");
+                    }
+                    if let Err(e) = budget.add(chunk.len(), 0, &limits) {
+                        return fail(e.what);
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(e.into()));
+                    return;
+                }
+            }
+        }
+        if tx.send(Ok(Bytes::from(buf))).is_err() {
+            return;
+        }
+    }
+}
+
 async fn forward_subgroups(
     mut subgroups_reader: SubgroupsReader,
     queue: Arc<ObjectQueue>,
     limits: ReceiveLimits,
 ) -> Result<()> {
-    while let Some(mut subgroup_reader) = subgroups_reader.next().await? {
-        // Read this subgroup to completion before moving to the next one (see the history in
-        // `MoqPublication::send`: out-of-order delivery across subgroups is confusing here).
-        let mut group_bytes = 0usize;
-        let mut group_objects = 0usize;
-        while let Some(mut object) = subgroup_reader.next().await? {
-            group_objects += 1;
-            if group_objects > limits.max_group_objects {
-                return Err(ReceiveLimitExceeded {
-                    what: "group objects",
-                }
-                .into());
+    // Subgroups are read CONCURRENTLY (one task each, so a stalled one cannot hide a flood on the
+    // next) but handed to the application strictly in arrival order of the subgroups (see the
+    // history in `MoqPublication::send`: out-of-order delivery across subgroups is confusing).
+    let budget = Arc::new(Budget::default());
+    let (breach_tx, mut breach_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut feeds: std::collections::VecDeque<SubgroupFeed> = std::collections::VecDeque::new();
+    let mut reader_done = false;
+    loop {
+        if reader_done && feeds.is_empty() {
+            return Ok(());
+        }
+        enum Ev {
+            Breach(ReceiveLimitExceeded),
+            Item(Option<Result<Bytes>>),
+            Next(
+                Result<
+                    Option<moq_transport::serve::SubgroupReader>,
+                    moq_transport::serve::ServeError,
+                >,
+            ),
+        }
+        let ev = tokio::select! {
+            biased;
+            Some(b) = breach_rx.recv() => Ev::Breach(b),
+            item = async { feeds.front_mut().unwrap().rx.recv().await }, if !feeds.is_empty() => Ev::Item(item),
+            next = subgroups_reader.next(), if !reader_done => Ev::Next(next),
+        };
+        match ev {
+            Ev::Breach(b) => return Err(b.into()),
+            Ev::Item(Some(Ok(b))) => {
+                let n = b.len();
+                queue.push(b);
+                budget.release(n, 1);
             }
-            if object.info.size > limits.max_object_bytes {
-                return Err(ReceiveLimitExceeded {
-                    what: "declared object size",
-                }
-                .into());
+            Ev::Item(Some(Err(e))) => return Err(e),
+            Ev::Item(None) => {
+                feeds.pop_front();
             }
-            let mut buf = Vec::new();
-            while let Some(chunk) = object.read().await? {
-                group_bytes = group_bytes.saturating_add(chunk.len());
-                if buf.len().saturating_add(chunk.len()) > limits.max_object_bytes {
-                    return Err(ReceiveLimitExceeded {
-                        what: "object bytes",
-                    }
-                    .into());
+            Ev::Next(next) => match next? {
+                Some(subgroup) => {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    let task = tokio::spawn(read_subgroup(
+                        subgroup,
+                        tx,
+                        breach_tx.clone(),
+                        limits,
+                        budget.clone(),
+                    ));
+                    feeds.push_back(SubgroupFeed {
+                        rx,
+                        _task: AbortOnDrop(task),
+                    });
                 }
-                if group_bytes > limits.max_group_bytes {
-                    return Err(ReceiveLimitExceeded {
-                        what: "group bytes",
-                    }
-                    .into());
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            queue.push(Bytes::from(buf));
+                None => reader_done = true,
+            },
         }
     }
-    Ok(())
 }
 
 /// Maximum number of objects waiting for the application.
@@ -828,6 +991,8 @@ enum End {
     Setup(AdmissionSetupError),
     /// The caller cancelled admission (`subscribe_with_cancel`): not a transport loss.
     Cancelled,
+    /// The publisher exceeded the viewer's [`ReceiveLimits`]: distinct, not a transport loss.
+    ReceiveLimit(&'static str),
 }
 
 impl End {
@@ -840,6 +1005,7 @@ impl End {
             }
             End::Setup(err) => Err(anyhow::Error::new(*err)),
             End::Cancelled => Err(anyhow::Error::new(SetupError::Cancelled)),
+            End::ReceiveLimit(what) => Err(anyhow::Error::new(ReceiveLimitExceeded { what })),
             End::Failed(msg) => Err(anyhow::Error::new(TransportLost(msg.clone()))),
         }
     }
@@ -947,6 +1113,8 @@ pub struct MoqSubscription {
     queue: Arc<ObjectQueue>,
     control: Arc<Mutex<ControlWriter>>,
     end: Option<End>,
+    /// Set by the forwarder when the publisher exceeded the receive limits.
+    breach: Arc<Mutex<Option<&'static str>>>,
     _session_task: JoinHandle<Result<()>>,
     _forward_task: JoinHandle<Result<()>>,
 }
@@ -1026,15 +1194,21 @@ impl Subscription for MoqSubscription {
         if let Some(object) = self.queue.pop().await {
             return Ok(Some(object));
         }
-        // The queue is closed: the track is over. Learn how from the session
-        // task, which finishes at the same moment the end is signalled.
-        let end = match tokio::time::timeout(END_SIGNAL_WAIT, &mut self._session_task).await {
-            Ok(Ok(Ok(()))) => End::Clean,
-            Ok(Ok(Err(err))) => End::from_error(&err),
-            Ok(Err(join_err)) => End::Failed(format!("subscription task failed: {join_err}")),
-            Err(_) => End::Failed(
-                "the track closed but the publisher never signalled a clean end".to_string(),
-            ),
+        // The queue is closed: the track is over. A receive-limit breach is reported as such
+        // (it also made us close the session, which would otherwise look like a generic loss);
+        // otherwise learn how from the session task, which finishes at the same moment.
+        let breached = *self.breach.lock().unwrap();
+        let end = if let Some(what) = breached {
+            End::ReceiveLimit(what)
+        } else {
+            match tokio::time::timeout(END_SIGNAL_WAIT, &mut self._session_task).await {
+                Ok(Ok(Ok(()))) => End::Clean,
+                Ok(Ok(Err(err))) => End::from_error(&err),
+                Ok(Err(join_err)) => End::Failed(format!("subscription task failed: {join_err}")),
+                Err(_) => End::Failed(
+                    "the track closed but the publisher never signalled a clean end".to_string(),
+                ),
+            }
         };
         let outcome = end.outcome();
         self.end = Some(end);
@@ -1292,5 +1466,125 @@ mod close_mapping_tests {
             )),
             Some(Close::Retryable(0x4147, _))
         ));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    //! IN-PROCESS tests (no network) of the per-subscription budget across concurrently open
+    //! subgroups: a stalled subgroup at the front of the delivery order must not hide a flood on
+    //! the following ones.
+    use super::*;
+    use moq_transport::{
+        coding::TrackNamespace,
+        serve::{Subgroup, Subgroups, Track},
+    };
+
+    fn produce() -> (moq_transport::serve::SubgroupsWriter, SubgroupsReader) {
+        Subgroups {
+            track: Arc::new(Track::new(
+                TrackNamespace::from_utf8_path("ns"),
+                "t".to_string(),
+            )),
+        }
+        .produce()
+    }
+
+    fn sg(g: u64) -> Subgroup {
+        Subgroup {
+            group_id: g,
+            subgroup_id: 0,
+            priority: 0,
+        }
+    }
+
+    async fn flood_behind_a_stalled_subgroup(limits: ReceiveLimits) -> (Result<()>, usize) {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let q = queue.clone();
+        let forward = tokio::spawn(forward_subgroups(reader, q, limits));
+        // Subgroup 0: one object and then it STALLS (the writer stays alive, never finished).
+        let mut g0 = writer.create(sg(0)).unwrap();
+        g0.write(Bytes::from_static(b"first")).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Subgroups 1..: each flooded with small objects (inside every per-group limit) while the
+        // forwarder is concurrently reading, finished at once.
+        let mut keep = Vec::new();
+        for gid in 1..=20u64 {
+            // (create fails with Cancel once the forwarder has given up: that is the breach.)
+            let Ok(mut g) = writer.create(sg(gid)) else {
+                break;
+            };
+            for _ in 0..500 {
+                let _ = g.write(Bytes::from(vec![1u8; 100]));
+            }
+            keep.push(g);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let res = tokio::time::timeout(Duration::from_secs(3), forward).await;
+        let queued = queue.state.lock().unwrap().items.len();
+        drop(g0);
+        match res {
+            Ok(joined) => (joined.unwrap(), queued),
+            Err(_) => (
+                Err(anyhow::anyhow!("forwarder still running (no breach)")),
+                queued,
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_subgroup_cannot_hide_a_flood_behind_it() {
+        let limits = ReceiveLimits {
+            max_subscription_objects: 1_500,
+            ..Default::default()
+        };
+        let (res, _) = flood_behind_a_stalled_subgroup(limits).await;
+        let err = res.expect_err("the per-subscription budget must trip");
+        let breach = err
+            .downcast_ref::<ReceiveLimitExceeded>()
+            .expect("distinct error");
+        assert_eq!(breach.what, "subscription objects");
+    }
+
+    #[tokio::test]
+    async fn without_a_subscription_budget_the_same_flood_is_accepted_silently() {
+        let limits = ReceiveLimits {
+            max_subscription_objects: usize::MAX,
+            max_subscription_bytes: usize::MAX,
+            ..Default::default()
+        };
+        let (res, _) = flood_behind_a_stalled_subgroup(limits).await;
+        assert!(
+            res.unwrap_err().to_string().contains("still running"),
+            "no budget: nothing stops the buffering"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_healthy_stream_of_subgroups_is_delivered_in_order_and_never_trips_the_budget() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let forward = tokio::spawn(forward_subgroups(
+            reader,
+            queue.clone(),
+            ReceiveLimits::default(),
+        ));
+        for gid in 0..30u64 {
+            let mut g = writer.create(sg(gid)).unwrap();
+            g.write(Bytes::from(format!("obj-{gid}"))).unwrap();
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(writer);
+        forward.await.unwrap().unwrap();
+        let mut got = Vec::new();
+        queue.close();
+        while let Some(o) = queue.pop().await {
+            got.push(String::from_utf8(o.to_vec()).unwrap());
+        }
+        assert!(!got.is_empty());
+        let nums: Vec<u64> = got.iter().map(|s| s[4..].parse().unwrap()).collect();
+        assert!(nums.windows(2).all(|w| w[0] < w[1]), "in order: {nums:?}");
     }
 }
