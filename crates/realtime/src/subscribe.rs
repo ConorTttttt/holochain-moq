@@ -2,12 +2,14 @@
 //! client* side of the connection: it dials a publishing node directly (no
 //! relay).
 
+use crate::quic_transport::{ClientEndpoint, PinnedConnection};
 use crate::{
     admission::{
-        challenge_from_connection_id, encode_proof, is_admission_refused, AdmissionRefused,
-        ADMISSION_REFUSED_CODE,
+        admission_setup_error, present_proof, refusal_reason, retryable_admission,
+        retryable_admission_code, AdmissionIdentity, AdmissionRefused, AdmissionSetupError,
+        ProofBytes, RefusalReason, RetryableAdmission, ACCESS_POLICY_CHANGED_CODE,
+        ADMISSION_REFUSED_CODE, PREADMISSION_OVERLOAD_CODE,
     },
-    identity::PinnedFingerprintVerifier,
     recovery::{
         encode_request, KeyframeRequester, RecoveryError, CONTROL_NAMESPACE, CONTROL_TRACK,
     },
@@ -21,14 +23,13 @@ use futures::future::BoxFuture;
 use holochain_moq_protocol::{
     AgentPubKeyB64, Challenge, SessionId as AppSessionId, TransportIdentity,
 };
-use moq_native_ietf::{quic, tls};
 use moq_transport::{
     coding::TrackNamespace,
     serve::{
         self, StreamReader, SubgroupsReader, SubgroupsWriter, TrackReader, TrackReaderMode,
         TracksReader, TracksWriter,
     },
-    session::{Publisher, Session, SessionId, Subscriber},
+    session::{Publisher, Session, Subscriber},
 };
 use std::sync::Arc;
 use std::{
@@ -42,13 +43,14 @@ use std::{
 use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 use url::Url;
 
-/// Stage 14F: proves possession of a Holochain agent key over a publisher-issued
-/// challenge, for a specific session. Given `(session_id, challenge)`, returns the
-/// claimed `AgentPubKeyB64` and its 64-byte Ed25519 signature (see
-/// `holochain_moq_protocol::admission` for the exact bytes to sign -
-/// `signing_payload`/`ADMISSION_CONTEXT`). Async because signing may go through a
-/// remote conductor/keystore; this crate never constructs one (no Holochain
-/// dependency here) - the application layer supplies it.
+/// Proves possession of a Holochain agent key over a 32-byte challenge, for a specific session.
+/// Given `(session_id, challenge)`, returns the claimed `AgentPubKeyB64` and its 64-byte Ed25519
+/// signature (see `holochain_moq_protocol::admission` for the exact bytes to sign -
+/// `signing_payload`/`ADMISSION_CONTEXT`). Under Admission v2 the "challenge" is the v2 binding
+/// hash ([`crate::admission::binding_v2`]) computed by this crate, never a publisher- or
+/// peer-chosen value. Async because signing may go through a remote conductor/keystore; this crate
+/// never constructs one (no Holochain dependency here) - the application layer supplies it, paired
+/// with the agent it signs as in an [`AdmissionIdentity`].
 pub type AdmissionSigner = Arc<
     dyn Fn(AppSessionId, Challenge) -> BoxFuture<'static, Result<(AgentPubKeyB64, [u8; 64])>>
         + Send
@@ -57,98 +59,80 @@ pub type AdmissionSigner = Arc<
 
 /// A subscribing node: dials a publishing node's QUIC/MoQ endpoint directly.
 pub struct MoqSubscribeNode {
-    client: quic::Client,
+    client: ClientEndpoint,
     url: Url,
     namespace: String,
     active: Option<(Session, Publisher, Subscriber)>,
-    connection_id: Option<String>,
-    admission: Option<(AppSessionId, AdmissionSigner)>,
+    /// The pin this node dials with (`None` only for the test-only unpinned constructor).
+    pin: Option<TransportIdentity>,
+    /// The live pinned connection (kept for admission: the proof is bound to ITS exporter).
+    pinned: Option<PinnedConnection>,
+    admission: Option<(AppSessionId, AdmissionIdentity)>,
 }
 
 impl MoqSubscribeNode {
-    /// `url` is the publisher's address, e.g. `https://127.0.0.1:4443`.
-    /// `trust_localhost_cert` should be `true` when connecting to a node
-    /// using [`crate::certs::generate_localhost_cert`] (a self-signed
-    /// certificate with no CA chain to verify against).
+    /// TEST ONLY (compiled under `cfg(any(test, feature = "test-insecure"))`): `url` is the
+    /// publisher's address, e.g. `https://127.0.0.1:4443`, and `trust_localhost_cert` must be `true`
+    /// (blanket-trust of a self-signed certificate). Production code uses
+    /// [`Self::new_with_pinned_identity`]; there is no unpinned production constructor.
+    #[cfg(any(test, feature = "test-insecure"))]
     pub fn new(url: Url, namespace: &str, trust_localhost_cert: bool) -> Result<Self> {
-        let tls_args = tls::Args {
-            disable_verify: trust_localhost_cert,
-            ..Default::default()
-        };
-        let tls = tls_args.load().context("loading TLS client config")?;
-        Self::from_tls_config(url, namespace, tls)
+        if !trust_localhost_cert {
+            bail!("unpinned connections are test-only; use new_with_pinned_identity");
+        }
+        let client = ClientEndpoint::new_unpinned_for_tests().context("creating QUIC endpoint")?;
+        Ok(Self::with_client(client, url, namespace, None))
     }
 
-    /// Like [`Self::new`], but instead of blanket-trusting (or
-    /// blanket-refusing) the peer's certificate, accept the connection only
-    /// if the peer presents exactly the certificate fingerprint in
-    /// `expected` - obtained out of band, e.g. from a Holochain
-    /// `PeerEndpoint` record (see `holochain_moq_protocol::endpoint` and
-    /// PROTOCOL.md "Phase 2: identity binding"). This is the verification
-    /// step brief section 24 asks for: no `disable_verify`, no silent
-    /// trust-on-first-use.
+    /// Accept the connection only if the peer presents exactly the certificate fingerprint in
+    /// `expected` - obtained out of band, e.g. from a Holochain `PeerEndpoint` record (see
+    /// `holochain_moq_protocol::endpoint` and PROTOCOL.md "Phase 2: identity binding"). No
+    /// `disable_verify`, no trust-on-first-use, and TLS resumption is disabled so the pin is
+    /// checked on every connection.
     pub fn new_with_pinned_identity(
         url: Url,
         namespace: &str,
         expected: TransportIdentity,
     ) -> Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let roots = rustls::RootCertStore::empty();
-        let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .context("selecting TLS 1.3")?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        client
-            .dangerous()
-            .set_certificate_verifier(Arc::new(PinnedFingerprintVerifier::new(expected, provider)));
-
-        let tls = tls::Config {
-            client,
-            server: None,
-            fingerprints: Vec::new(),
-        };
-        Self::from_tls_config(url, namespace, tls)
+        let client = ClientEndpoint::new_pinned(expected).context("creating QUIC endpoint")?;
+        Ok(Self::with_client(client, url, namespace, Some(expected)))
     }
 
-    fn from_tls_config(url: Url, namespace: &str, tls: tls::Config) -> Result<Self> {
-        // Prefer IPv6 (dual-stack) but fall back to IPv4-only when the
-        // sandbox/container has no IPv6 support at all (this mirrors the
-        // fallback `moq_native_ietf::quic::Args::load` does for `--bind`).
-        let ipv6: std::net::SocketAddr = "[::]:0".parse().unwrap();
-        let ipv4: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
-        let endpoint =
-            match quic::Config::new(ipv6, None, tls.clone()).and_then(quic::Endpoint::new) {
-                Ok(endpoint) => endpoint,
-                Err(err) => {
-                    tracing::warn!(%err, "IPv6 client bind failed, falling back to IPv4");
-                    quic::Endpoint::new(
-                        quic::Config::new(ipv4, None, tls).context("building QUIC config")?,
-                    )
-                    .context("creating QUIC endpoint")?
-                }
-            };
-
-        Ok(Self {
-            client: endpoint.client,
+    fn with_client(
+        client: ClientEndpoint,
+        url: Url,
+        namespace: &str,
+        pin: Option<TransportIdentity>,
+    ) -> Self {
+        Self {
+            client,
             url,
             namespace: namespace.to_string(),
             active: None,
-            connection_id: None,
+            pin,
+            pinned: None,
             admission: None,
-        })
+        }
     }
 
-    /// Configure this node to prove `session_id`'s admission (Stage 14F) using `sign`
-    /// on the next [`connect`](SubscribeTransport::connect)/
-    /// [`subscribe`](SubscribeTransport::subscribe). Call before `connect()`; the same
-    /// signer is used again on a reconnect (a fresh `MoqSubscribeNode` per attempt).
-    /// Not calling this is exactly today's (pre-Stage-14F) behaviour: connecting to a
-    /// *public* session never touches any of this, and connecting to a *private* one
-    /// without a signer simply never presents a proof (the publisher then refuses it,
-    /// same as a hostile client - see `crate::live`'s per-session task).
-    pub fn with_admission_proof(mut self, session_id: AppSessionId, sign: AdmissionSigner) -> Self {
-        self.admission = Some((session_id, sign));
+    /// Configure this node to prove `session_id`'s admission (Admission v2) as
+    /// `identity.agent`, signing through `identity.signer`, on the next
+    /// [`connect`](SubscribeTransport::connect)/[`subscribe`](SubscribeTransport::subscribe). Call
+    /// before `connect()`; the same identity is used again on a reconnect (a fresh
+    /// `MoqSubscribeNode` per attempt, and a fresh signature per connection: a proof is bound to
+    /// one connection and is never cached).
+    ///
+    /// The proof is built only for a connection pinned to the publisher's certificate; a node
+    /// built with the test-only unpinned constructor fails with
+    /// [`AdmissionSetupError::Unpinned`] and sends nothing. Not calling this is the pre-existing
+    /// behaviour for a *public* session (no proof), and a *private* publisher never serves a viewer
+    /// that does not present one (it closes the session at its admission deadline, `0x4146`).
+    pub fn with_admission_proof(
+        mut self,
+        session_id: AppSessionId,
+        identity: AdmissionIdentity,
+    ) -> Self {
+        self.admission = Some((session_id, identity));
         self
     }
 }
@@ -158,9 +142,9 @@ impl SubscribeTransport for MoqSubscribeNode {
     type Subscription = MoqSubscription;
 
     async fn connect(&mut self) -> Result<()> {
-        let (session, connection_id, transport) = self
+        let pinned = self
             .client
-            .connect(&self.url, None)
+            .connect(&self.url)
             .await
             .context("QUIC connect failed")?;
         tracing::info!(url = %self.url, "connected to publisher");
@@ -168,17 +152,13 @@ impl SubscribeTransport for MoqSubscribeNode {
         // A MoQT session is bidirectional: besides the Subscriber role we keep the
         // Publisher role, used only to publish the small reverse control track
         // that carries keyframe requests (see `recovery`).
-        let (session, publisher, subscriber) = Session::connect_with_session_id(
-            session,
-            SessionId::new(connection_id.clone()),
-            None,
-            transport,
-        )
-        .await
-        .context("MoQT session handshake failed")?;
+        let (session, publisher, subscriber) =
+            Session::connect(pinned.session.clone(), None, pinned.transport.moq())
+                .await
+                .context("MoQT session handshake failed")?;
         tracing::info!("MoQT session established");
 
-        self.connection_id = Some(connection_id);
+        self.pinned = Some(pinned);
         self.active = Some((session, publisher, subscriber));
         Ok(())
     }
@@ -190,7 +170,8 @@ impl SubscribeTransport for MoqSubscribeNode {
             .context("subscribe() called before connect()")?;
         let admission = self.admission.clone();
         let presenting_proof = admission.is_some();
-        let connection_id = self.connection_id.clone();
+        let pinned = self.pinned.take();
+        let pin = self.pin;
 
         let track_namespace = TrackNamespace::from_utf8_path(&self.namespace);
         let (track_writer, track_reader) = serve::Track::new(track_namespace, track).produce();
@@ -236,16 +217,30 @@ impl SubscribeTransport for MoqSubscribeNode {
                 // things" issue as the abandoned challenge-track design (see
                 // `admission.rs`'s module docs) and `MoqLivePublication::finish`.
                 let mut announced_keepalive = None;
-                if let Some((session_id, sign)) = admission {
-                    let connection_id = connection_id
+                if let Some((session_id, identity)) = admission {
+                    let pinned = pinned
+                        .as_ref()
                         .context("presenting an admission proof requires a connected session")?;
-                    authenticate(&control_for_task, &connection_id, session_id, &sign)
-                        .await
+                    // Build the proof FIRST (pin, own agent, binding, one signer call, identity
+                    // and self-verification checks): on any failure nothing has been sent.
+                    let proof =
+                        match present_proof(pinned, pin.as_ref(), session_id, &identity).await {
+                            Ok(proof) => proof,
+                            Err(err) => {
+                                if admission_setup_error(&err).is_some() {
+                                    // Local, terminal setup failure: do not hold the publisher's
+                                    // pre-admission slot until its deadline.
+                                    pinned.closer.close(0, "hm-admission/viewer-abort");
+                                }
+                                return Err(err.context("presenting the admission proof"));
+                            }
+                        };
+                    write_proof(&control_for_task, proof)
                         .context("presenting the admission proof")?;
                     // Wait for the publisher's content-namespace announcement before
                     // subscribing to it, exactly as the publisher already waits for
                     // ours on the reverse track (`live.rs`'s
-                    // `read_one_proof`/`serve_control`) - a private session's
+                    // `open_control`/`first_proof`) - a private session's
                     // `publish_namespace` for the main content is now gated on
                     // successful admission, so it can genuinely lag the session being
                     // accepted; a public session (no `admission`) never hits this path.
@@ -321,10 +316,24 @@ impl SubscribeTransport for MoqSubscribeNode {
             let mut work = Box::pin(work);
             let classify_run =
                 |res: std::result::Result<(), moq_transport::session::SessionError>| match res {
-                    // The publisher ended this session with the refusal close code (Stage
-                    // 15.2): definitive, and deliberately not a `TransportLost`.
-                    Err(err) if is_refusal_close(&err) => Err(anyhow::Error::new(AdmissionRefused)),
-                    Err(err) => Err(anyhow::Error::new(err).context("session error")),
+                    // The publisher ended this session with an admission close code: `0x4144`
+                    // is definitive and deliberately not a `TransportLost`; `0x4146`/`0x4147`
+                    // are retryable (a `TransportLost` carrying a typed `RetryableAdmission`).
+                    Err(err) => match classify_close(&err) {
+                        Some(Close::Refused(reason)) => {
+                            Err(anyhow::Error::new(AdmissionRefused { reason }))
+                        }
+                        Some(Close::Retryable(code, reason)) => {
+                            Err(anyhow::Error::new(RetryableAdmission::new(code, &reason)))
+                        }
+                        // Never echo a peer-supplied close reason for a code we do not own.
+                        None => match peer_close(&err) {
+                            Some((code, _)) => Err(anyhow::anyhow!(
+                                "session closed by the publisher (application code {code:#x})"
+                            )),
+                            None => Err(anyhow::Error::new(err).context("session error")),
+                        },
+                    },
                     Ok(()) => Err(anyhow::anyhow!(
                         "session closed before the publisher ended the track"
                     )),
@@ -339,7 +348,12 @@ impl SubscribeTransport for MoqSubscribeNode {
                     Err(e) if presenting_proof => {
                         match tokio::time::timeout(std::time::Duration::from_millis(500), &mut run).await {
                             Ok(res) => match classify_run(res) {
-                                Err(refusal) if is_admission_refused(&refusal) => Err(refusal),
+                                Err(typed)
+                                    if refusal_reason(&typed).is_some()
+                                        || retryable_admission_code(&typed).is_some() =>
+                                {
+                                    Err(typed)
+                                }
                                 _ => Err(e),
                             },
                             Err(_) => Err(e),
@@ -554,32 +568,89 @@ const END_SIGNAL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 enum End {
     Clean,
     Failed(String),
-    /// The publisher definitively refused admission (Stage 15.2).
-    Refused,
+    /// The publisher definitively refused admission (`0x4144`).
+    Refused(RefusalReason),
+    /// The publisher closed with a retryable admission code (`0x4146`/`0x4147`) and this fixed reason.
+    Retryable(u32, &'static str),
+    /// A local admission setup failure: terminal, nothing was sent.
+    Setup(AdmissionSetupError),
 }
 
 impl End {
     fn outcome(&self) -> Result<Option<Bytes>> {
         match self {
             End::Clean => Ok(None),
-            End::Refused => Err(anyhow::Error::new(AdmissionRefused)),
+            End::Refused(reason) => Err(anyhow::Error::new(AdmissionRefused { reason: *reason })),
+            End::Retryable(code, reason) => {
+                Err(anyhow::Error::new(RetryableAdmission::new(*code, reason)))
+            }
+            End::Setup(err) => Err(anyhow::Error::new(*err)),
             End::Failed(msg) => Err(anyhow::Error::new(TransportLost(msg.clone()))),
+        }
+    }
+
+    /// Classify how the session task failed.
+    fn from_error(err: &anyhow::Error) -> End {
+        if let Some(reason) = refusal_reason(err) {
+            End::Refused(reason)
+        } else if let Some(r) = retryable_admission(err) {
+            End::Retryable(r.code, r.reason)
+        } else if let Some(setup) = admission_setup_error(err) {
+            End::Setup(setup)
+        } else {
+            End::Failed(format!("{err:#}"))
         }
     }
 }
 
-/// Did the publisher end this session with [`crate::admission::ADMISSION_REFUSED_CODE`]?
-/// The one place that knows how `moq-transport`/`web-transport` surface a remote close
-/// code; pinned by `tests/admission.rs`, which exercises it over real QUIC.
-fn is_refusal_close(err: &moq_transport::session::SessionError) -> bool {
+/// What an application close from the peer meant for admission (R9).
+enum Close {
+    /// `0x4144` with its (classified) reason.
+    Refused(RefusalReason),
+    /// `0x4146` / `0x4147` with the received reason (sanitised by [`RetryableAdmission::new`]).
+    Retryable(u32, String),
+}
+
+/// Read the application close code AND reason a peer ended the session with, in both modes. This
+/// is the one place that knows how `moq-transport`/`web-transport` surface a remote close code;
+/// pinned by `tests/admission_v2.rs`, which exercises it over real QUIC in each mode:
+///
+/// * WebTransport mode: the close travels as a WebTransport capsule and surfaces as
+///   `WebTransportError::Closed(code, reason)`.
+/// * Raw QUIC mode: the code is the QUIC application close code (not HTTP/3-mapped) and surfaces as
+///   `ConnectionError::ApplicationClosed`.
+/// * A force-closed WebTransport connection also surfaces as `ApplicationClosed`, with the
+///   HTTP/3-mapped code, which is mapped back with `error_from_http3`.
+fn peer_close(err: &moq_transport::session::SessionError) -> Option<(u32, String)> {
     use moq_transport::session::SessionError;
     use web_transport::quinn::{SessionError as QuinnSession, WebTransportError};
-    matches!(
-        err,
+    match err {
         SessionError::WebTransport(web_transport::Error::Session(
-            QuinnSession::WebTransportError(WebTransportError::Closed(code, _))
-        )) if *code == ADMISSION_REFUSED_CODE
-    )
+            QuinnSession::WebTransportError(WebTransportError::Closed(code, reason)),
+        )) => Some((*code, reason.clone())),
+        SessionError::WebTransport(web_transport::Error::Session(
+            QuinnSession::ConnectionError(quinn::ConnectionError::ApplicationClosed(close)),
+        )) => {
+            // Raw QUIC carries the code as is; a WebTransport connection that was FORCE-closed
+            // (CONNECTION_CLOSE after the capsule grace) carries the HTTP/3-mapped value.
+            let wire = close.error_code.into_inner();
+            let code = web_transport_quinn::proto::error_from_http3(wire)
+                .or_else(|| u32::try_from(wire).ok())?;
+            Some((code, String::from_utf8_lossy(&close.reason).into_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn classify_close(err: &moq_transport::session::SessionError) -> Option<Close> {
+    let (code, reason) = peer_close(err)?;
+    match code {
+        ADMISSION_REFUSED_CODE => Some(Close::Refused(RefusalReason::from_close_reason(&reason))),
+        PREADMISSION_OVERLOAD_CODE | ACCESS_POLICY_CHANGED_CODE => {
+            Some(Close::Retryable(code, reason))
+        }
+        _ => None,
+    }
 }
 
 /// The error a subscription's `recv` returns when its session ended
@@ -699,8 +770,7 @@ impl Subscription for MoqSubscription {
         // task, which finishes at the same moment the end is signalled.
         let end = match tokio::time::timeout(END_SIGNAL_WAIT, &mut self._session_task).await {
             Ok(Ok(Ok(()))) => End::Clean,
-            Ok(Ok(Err(err))) if is_admission_refused(&err) => End::Refused,
-            Ok(Ok(Err(err))) => End::Failed(format!("{err:#}")),
+            Ok(Ok(Err(err))) => End::from_error(&err),
             Ok(Err(join_err)) => End::Failed(format!("subscription task failed: {join_err}")),
             Err(_) => End::Failed(
                 "the track closed but the publisher never signalled a clean end".to_string(),
@@ -712,31 +782,16 @@ impl Subscription for MoqSubscription {
     }
 }
 
-/// Stage 14F: derive the challenge from `connection_id` (the same value the publisher
-/// derives it from independently - see `crate::admission::challenge_from_connection_id`
-/// for why - so nothing needs to be read from the publisher first), sign it, and write
-/// the resulting proof as the first object on the reverse control track (`control`) -
-/// before that track's namespace is ever announced to the publisher (done afterward,
-/// by the caller), so the proof is already queued and available the moment the
-/// publisher subscribes to read it.
-async fn authenticate(
-    control: &Arc<Mutex<ControlWriter>>,
-    connection_id: &str,
-    session_id: AppSessionId,
-    sign: &AdmissionSigner,
-) -> Result<()> {
-    let challenge = challenge_from_connection_id(connection_id);
-
-    let (agent, signature) = sign(session_id, challenge)
-        .await
-        .context("signing the admission proof")?;
-    let encoded = encode_proof(&agent, &signature)?;
-
+/// Write the already-built, already-self-verified proof as the first object (group 0) on the
+/// reverse control track (`control`) - before that track's namespace is ever announced (done
+/// afterwards, concurrently, by the caller), so the proof is already queued and available the
+/// moment the publisher subscribes to read it.
+fn write_proof(control: &Arc<Mutex<ControlWriter>>, proof: ProofBytes) -> Result<()> {
     let mut c = control.lock().unwrap();
     c.subgroups
         .append(0)
         .context("opening the admission-proof object")?
-        .write(encoded)
+        .write(proof.into_bytes())
         .context("writing the admission proof")?;
     Ok(())
 }
@@ -927,5 +982,55 @@ mod queue_tests {
             (0, 0, 7),
             "nothing retained after everything was read"
         );
+    }
+}
+
+#[cfg(test)]
+mod close_mapping_tests {
+    //! UNIT tests of how a received connection-level close is classified (no network). The
+    //! capsule-delivered path and both transport modes are covered over real QUIC in
+    //! `tests/admission_v2.rs`; this one pins the force-close (HTTP/3-mapped CONNECTION_CLOSE) path.
+    use super::*;
+    use moq_transport::session::SessionError;
+    use web_transport::quinn::SessionError as QuinnSession;
+
+    fn app_closed(wire: u64, reason: &str) -> SessionError {
+        SessionError::WebTransport(web_transport::Error::Session(
+            QuinnSession::ConnectionError(quinn::ConnectionError::ApplicationClosed(
+                quinn::ApplicationClose {
+                    error_code: quinn::VarInt::from_u64(wire).unwrap(),
+                    reason: Bytes::from(reason.to_string()),
+                },
+            )),
+        ))
+    }
+
+    #[test]
+    fn http3_mapped_and_raw_codes_classify_identically() {
+        for code in [0x4144u32, 0x4146, 0x4147] {
+            let mapped = web_transport_quinn::proto::error_to_http3(code);
+            for wire in [mapped, u64::from(code)] {
+                let (c, r) = peer_close(&app_closed(wire, "hm-admission/revoked")).unwrap();
+                assert_eq!(
+                    (c, r.as_str()),
+                    (code, "hm-admission/revoked"),
+                    "wire {wire:#x}"
+                );
+            }
+        }
+        assert!(matches!(
+            classify_close(&app_closed(
+                web_transport_quinn::proto::error_to_http3(0x4144),
+                "hm-admission/revoked"
+            )),
+            Some(Close::Refused(RefusalReason::Revoked))
+        ));
+        assert!(matches!(
+            classify_close(&app_closed(
+                web_transport_quinn::proto::error_to_http3(0x4147),
+                "hm-admission/policy-changed"
+            )),
+            Some(Close::Retryable(0x4147, _))
+        ));
     }
 }

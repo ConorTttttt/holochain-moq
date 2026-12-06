@@ -3,11 +3,11 @@
 //! is deliberately relay-free (see ARCHITECTURE.md section 4/14 - a relay is
 //! introduced later, once direct peer-to-peer works).
 
+use crate::quic_transport::{PreAdmissionLimits, ServerEndpoint};
 use crate::transport::{Publication, PublishTransport};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use moq_native_ietf::{quic, tls};
 use moq_transport::{
     coding::TrackNamespace,
     serve::{self, Subgroup, SubgroupWriter},
@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 /// A publishing node: binds a UDP/QUIC socket, presents a TLS certificate,
 /// and accepts one MoQ session at a time in the Publisher role.
 pub struct MoqPublishNode {
-    server: quic::Server,
+    server: ServerEndpoint,
     local_addr: SocketAddr,
     namespace: String,
     active: Option<(Session, Publisher)>,
@@ -35,21 +35,9 @@ impl MoqPublishNode {
         key_path: &Path,
         namespace: &str,
     ) -> Result<Self> {
-        let tls_args = tls::Args {
-            cert: vec![cert_path.to_path_buf()],
-            key: vec![key_path.to_path_buf()],
-            ..Default::default()
-        };
-        let tls = tls_args.load().context("loading TLS server config")?;
-        let config = quic::Config::new(addr, None, tls).context("building QUIC config")?;
-        let endpoint = quic::Endpoint::new(config).context("creating QUIC endpoint")?;
-        let local_addr = endpoint
-            .client
-            .local_addr()
-            .context("reading local address")?;
-        let server = endpoint.server.context(
-            "no server TLS config was set up (cert/key missing) - cannot accept connections",
-        )?;
+        let server = ServerEndpoint::bind(addr, cert_path, key_path, PreAdmissionLimits::default())
+            .context("creating QUIC endpoint")?;
+        let local_addr = server.local_addr();
 
         Ok(Self {
             server,
@@ -70,14 +58,14 @@ impl PublishTransport for MoqPublishNode {
     type Publication = MoqPublication;
 
     async fn connect(&mut self) -> Result<()> {
-        let (session, conn_info) = self
+        let accepted = self
             .server
             .accept()
             .await
             .context("QUIC endpoint closed before a peer connected")?;
-        tracing::info!(peer = %conn_info.remote_address, "accepted QUIC connection");
+        tracing::info!(peer = %accepted.remote, "accepted QUIC connection");
 
-        let (session, publisher) = Publisher::accept(session, conn_info.transport)
+        let (session, publisher) = Publisher::accept(accepted.session, accepted.transport.moq())
             .await
             .context("MoQT publisher handshake failed")?;
         tracing::info!("MoQT publisher session established");

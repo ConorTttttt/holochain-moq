@@ -4,6 +4,7 @@
 //! chain or DHT data. It only knows how to move ephemeral bytes between two
 //! directly-connected peers. See `/ARCHITECTURE.md`.
 
+pub mod access;
 pub mod admission;
 pub mod certs;
 pub mod frames;
@@ -12,20 +13,28 @@ pub mod live;
 pub mod media;
 pub mod path;
 pub mod publish;
+pub mod quic_transport;
 pub mod recovery;
 pub mod stats;
 pub mod subscribe;
 pub mod transport;
 
+pub use access::{AccessControl, AccessPolicy, Closer, RegisteredSession, SessionKind};
 pub use admission::{
-    challenge_from_connection_id, decode_proof, encode_proof, is_admission_refused,
-    AdmissionRefused, ADMISSION_REFUSED_CODE, ADMISSION_REFUSED_REASON, AUTH_TIMEOUT,
+    admission_setup_error, admit_v2, binding_v2, decode_proof_v2, encode_proof_v2,
+    is_admission_refused, present_proof, refusal_reason, retryable_admission_code,
+    AdmissionIdentity, AdmissionRefused, AdmissionSetupError, Binding, DecodeError, ProofBytes,
+    ProofSignature, ProofV2, Refusal, RefusalReason, RetryableAdmission,
+    ACCESS_POLICY_CHANGED_CODE, ADMISSION_REFUSED_CODE, ADMISSION_REFUSED_REASON, PROOF_V2_LEN,
 };
 pub use frames::{
     publish_frames, FrameSource, GeneratedFrame, SequenceReport, SyntheticFrameSource,
 };
-pub use identity::{fingerprint_of_der_cert, PinnedFingerprintVerifier};
-pub use live::{LiveStats, MoqLivePublication, SessionAccess, MAX_SUBSCRIBER_SESSIONS};
+pub use identity::{
+    fingerprint_of_der_cert, short_fingerprint, transport_identity_from_hex,
+    PinnedFingerprintVerifier,
+};
+pub use live::{LiveStats, MoqLivePublication, MAX_SUBSCRIBER_SESSIONS};
 pub use media::{
     expected_object, next_media, publish_media, GroupedSyntheticSource, MediaObject,
     MediaObjectSource, MediaPublication, MediaReport,

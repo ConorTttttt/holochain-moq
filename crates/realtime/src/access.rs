@@ -1,0 +1,528 @@
+//! The publisher's access registry (spec R8): one [`AccessControl`] per publication, shared with
+//! whoever changes the allow-list (`Sharer::set_allowed` -> [`AccessControl::set_policy`]).
+//!
+//! It replaces the old pull closure that was read once per connection and could therefore never
+//! revoke a connected viewer. State is a `std::sync::Mutex<RegistryState>` that is **never held
+//! across an `.await`** (all methods are synchronous), cryptographic verification happens outside
+//! it, and `set_policy` closes failing sessions only after releasing it.
+//!
+//! Guarantee: for any concurrent `register`/`set_policy`, either the registration observed the new
+//! policy (and was refused or kept accordingly) or `set_policy` observed the registered entry
+//! (and closed it if it fails the new policy). No session stays admitted from a stale snapshot.
+//!
+//! | From -> To | effect on connected sessions | close code |
+//! |---|---|---|
+//! | Public -> Private | close every public viewer | `0x4147` `hm-admission/policy-changed` (retryable) |
+//! | Private -> Private, agent removed | close removed agents | `0x4144` `hm-admission/revoked` (terminal) |
+//! | Private -> Public | admitted sessions kept | none |
+//! | same set | no-op (epoch still increments) | none |
+
+use crate::admission::{Refusal, RefusalReason};
+use crate::quic_transport::SessionCloser;
+use holochain_moq_protocol::{agent_verifying_key, AgentPubKeyB64, SessionId};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+/// Who may be served. `Private` holds the allow-list; the publisher's own agent is always allowed
+/// in addition (it is not part of the set).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessPolicy {
+    Public,
+    Private(BTreeSet<AgentPubKeyB64>),
+}
+
+impl AccessPolicy {
+    /// Convenience: a private policy from any collection of agents.
+    pub fn private(allowed: impl IntoIterator<Item = AgentPubKeyB64>) -> Self {
+        AccessPolicy::Private(allowed.into_iter().collect())
+    }
+
+    pub fn is_public(&self) -> bool {
+        matches!(self, AccessPolicy::Public)
+    }
+}
+
+/// How a registered session is closed. [`SessionCloser`] in production; a recording stand-in in
+/// unit tests.
+pub trait Closer: Send + Sync + 'static {
+    fn close(&self, code: u32, reason: &'static str);
+}
+
+impl Closer for SessionCloser {
+    fn close(&self, code: u32, reason: &'static str) {
+        SessionCloser::close(self, code, reason)
+    }
+}
+
+/// What a registered session is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionKind {
+    /// Served without a proof because the policy was `Public` when it registered.
+    PublicViewer,
+    /// Proven agent.
+    Admitted(AgentPubKeyB64),
+}
+
+/// Canonical identity for comparisons: the raw 32-byte key, so two text encodings of one agent
+/// (e.g. different 4-byte location suffixes) are the same agent. Text that does not parse as an
+/// agent key can only ever match itself (never another agent).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Raw([u8; 32]),
+    Opaque(String),
+}
+
+fn canon(agent: &AgentPubKeyB64) -> Key {
+    match agent_verifying_key(agent) {
+        Ok(k) => Key::Raw(*k.as_bytes()),
+        Err(_) => Key::Opaque(agent.clone()),
+    }
+}
+
+fn resolve(policy: &AccessPolicy) -> Option<BTreeSet<Key>> {
+    match policy {
+        AccessPolicy::Public => None,
+        AccessPolicy::Private(set) => Some(set.iter().map(canon).collect()),
+    }
+}
+
+struct Entry {
+    kind: SessionKind,
+    key: Key,
+    epoch: u64,
+    closer: Arc<dyn Closer>,
+}
+
+struct RegistryState {
+    epoch: u64,
+    policy: AccessPolicy,
+    /// `policy` with agents canonicalised (`None` = public).
+    resolved: Option<BTreeSet<Key>>,
+    sessions: HashMap<u64, Entry>,
+}
+
+struct Inner {
+    session_id: SessionId,
+    self_agent: AgentPubKeyB64,
+    self_key: Key,
+    state: Mutex<RegistryState>,
+}
+
+/// Shared, cheaply cloneable access registry for one publication.
+#[derive(Clone)]
+pub struct AccessControl(Arc<Inner>);
+
+impl AccessControl {
+    /// A registry for `session_id` published by `self_agent` (always allowed).
+    pub fn new(session_id: SessionId, self_agent: AgentPubKeyB64, policy: AccessPolicy) -> Self {
+        Self(Arc::new(Inner {
+            session_id,
+            self_key: canon(&self_agent),
+            self_agent,
+            state: Mutex::new(RegistryState {
+                epoch: 0,
+                resolved: resolve(&policy),
+                policy,
+                sessions: HashMap::new(),
+            }),
+        }))
+    }
+
+    /// The application session id every proof is bound to.
+    pub fn session_id(&self) -> SessionId {
+        self.0.session_id
+    }
+
+    pub fn self_agent(&self) -> &AgentPubKeyB64 {
+        &self.0.self_agent
+    }
+
+    /// A snapshot of the current policy.
+    pub fn policy(&self) -> AccessPolicy {
+        self.0.state.lock().unwrap().policy.clone()
+    }
+
+    /// The current epoch (incremented by every [`Self::set_policy`], even a no-op).
+    pub fn epoch(&self) -> u64 {
+        self.0.state.lock().unwrap().epoch
+    }
+
+    /// Number of registered (public or admitted) sessions.
+    pub fn registered_count(&self) -> usize {
+        self.0.state.lock().unwrap().sessions.len()
+    }
+
+    /// The epochs the registered sessions were registered under (diagnostics and tests).
+    pub fn registered_epochs(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .map(|e| e.epoch)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Agents of the currently admitted sessions (diagnostics and tests).
+    pub fn admitted_agents(&self) -> Vec<AgentPubKeyB64> {
+        let st = self.0.state.lock().unwrap();
+        let mut v: Vec<_> = st
+            .sessions
+            .values()
+            .filter_map(|e| match &e.kind {
+                SessionKind::Admitted(a) => Some(a.clone()),
+                SessionKind::PublicViewer => None,
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Replace the policy and return the new epoch. Sessions that no longer satisfy it are
+    /// removed under the lock and closed AFTER it is released (the close is synchronous and
+    /// never blocks).
+    pub fn set_policy(&self, policy: AccessPolicy) -> u64 {
+        let (epoch, to_close) = {
+            let mut st = self.0.state.lock().unwrap();
+            st.epoch += 1;
+            st.resolved = resolve(&policy);
+            st.policy = policy;
+            let failing: Vec<u64> = st
+                .sessions
+                .iter()
+                .filter(|(_, e)| !Self::entry_allowed(&self.0.self_key, &st.resolved, e))
+                .map(|(k, _)| *k)
+                .collect();
+            let mut closers = Vec::with_capacity(failing.len());
+            for k in failing {
+                if let Some(e) = st.sessions.remove(&k) {
+                    let refusal = match e.kind {
+                        SessionKind::PublicViewer => Refusal::PolicyChanged,
+                        SessionKind::Admitted(_) => Refusal::Admission(RefusalReason::Revoked),
+                    };
+                    closers.push((e.closer, refusal));
+                }
+            }
+            (st.epoch, closers)
+        };
+        for (closer, refusal) in to_close {
+            closer.close(refusal.close_code(), refusal.close_reason());
+        }
+        epoch
+    }
+
+    fn entry_allowed(self_key: &Key, resolved: &Option<BTreeSet<Key>>, e: &Entry) -> bool {
+        match (resolved, &e.kind) {
+            (None, _) => true,
+            (Some(_), SessionKind::PublicViewer) => false,
+            (Some(set), SessionKind::Admitted(_)) => &e.key == self_key || set.contains(&e.key),
+        }
+    }
+
+    /// Register a session that is served without a proof. Succeeds only if the CURRENT policy is
+    /// `Public`; otherwise the caller closes with [`Refusal::PolicyChanged`]
+    /// (`0x4147`, retryable: the viewer reconnects and proves itself if it has an identity).
+    pub fn register_public(
+        &self,
+        conn_seq: u64,
+        closer: Arc<dyn Closer>,
+    ) -> Result<RegisteredSession, Refusal> {
+        let mut st = self.0.state.lock().unwrap();
+        if !st.policy.is_public() {
+            return Err(Refusal::PolicyChanged);
+        }
+        let epoch = st.epoch;
+        st.sessions.insert(
+            conn_seq,
+            Entry {
+                kind: SessionKind::PublicViewer,
+                key: Key::Opaque(String::new()),
+                epoch,
+                closer,
+            },
+        );
+        Ok(RegisteredSession {
+            access: self.clone(),
+            conn_seq,
+            epoch,
+        })
+    }
+
+    /// Register a cryptographically proven `agent`. The agent is checked against the CURRENT
+    /// policy under the lock (so a `set_policy` that raced the verification is honoured): not
+    /// allowed -> `NotAllowed`. A `Public` current policy admits any proven agent.
+    pub fn register_admitted(
+        &self,
+        conn_seq: u64,
+        agent: AgentPubKeyB64,
+        closer: Arc<dyn Closer>,
+    ) -> Result<RegisteredSession, RefusalReason> {
+        let mut st = self.0.state.lock().unwrap();
+        let entry = Entry {
+            key: canon(&agent),
+            kind: SessionKind::Admitted(agent),
+            epoch: st.epoch,
+            closer,
+        };
+        if !Self::entry_allowed(&self.0.self_key, &st.resolved, &entry) {
+            return Err(RefusalReason::NotAllowed);
+        }
+        let epoch = st.epoch;
+        st.sessions.insert(conn_seq, entry);
+        Ok(RegisteredSession {
+            access: self.clone(),
+            conn_seq,
+            epoch,
+        })
+    }
+
+    /// Debug/test invariant: every registered entry satisfies the current policy.
+    pub fn all_registered_satisfy_policy(&self) -> bool {
+        let st = self.0.state.lock().unwrap();
+        st.sessions
+            .values()
+            .all(|e| Self::entry_allowed(&self.0.self_key, &st.resolved, e))
+    }
+
+    fn unregister(&self, conn_seq: u64) {
+        self.0.state.lock().unwrap().sessions.remove(&conn_seq);
+    }
+}
+
+impl std::fmt::Debug for AccessControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the allow-list: only its size.
+        let st = self.0.state.lock().unwrap();
+        f.debug_struct("AccessControl")
+            .field("epoch", &st.epoch)
+            .field("registered", &st.sessions.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// RAII handle for a registered session; dropping it unregisters.
+pub struct RegisteredSession {
+    access: AccessControl,
+    conn_seq: u64,
+    epoch: u64,
+}
+
+impl RegisteredSession {
+    /// The registry epoch the session was registered under.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+impl Drop for RegisteredSession {
+    fn drop(&mut self) {
+        self.access.unregister(self.conn_seq);
+    }
+}
+
+impl std::fmt::Debug for RegisteredSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredSession")
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! UNIT tests of the registry logic with recording closers (no network). The real-transport
+    //! behaviour (active viewers actually losing media) is in `tests/admission_v2.rs`.
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[derive(Default)]
+    struct Rec(Mutex<Vec<(u32, &'static str)>>);
+    impl Closer for Rec {
+        fn close(&self, code: u32, reason: &'static str) {
+            self.0.lock().unwrap().push((code, reason));
+        }
+    }
+
+    fn sid() -> SessionId {
+        SessionId(uuid::Uuid::from_u128(1))
+    }
+    fn ac(policy: AccessPolicy) -> AccessControl {
+        AccessControl::new(sid(), "self".into(), policy)
+    }
+    fn set(a: &[&str]) -> AccessPolicy {
+        AccessPolicy::private(a.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn public_to_private_closes_public_viewers_with_0x4147_and_keeps_admitted_allowed() {
+        let a = ac(AccessPolicy::Public);
+        let (pv, ad) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+        let _r1 = a.register_public(1, pv.clone()).unwrap();
+        let _r2 = a.register_admitted(2, "bob".into(), ad.clone()).unwrap();
+        a.set_policy(set(&["bob"]));
+        assert_eq!(
+            *pv.0.lock().unwrap(),
+            vec![(0x4147, "hm-admission/policy-changed")]
+        );
+        assert!(ad.0.lock().unwrap().is_empty());
+        assert_eq!(a.registered_count(), 1);
+    }
+
+    #[test]
+    fn agent_removal_closes_with_revoked_and_others_survive() {
+        let a = ac(set(&["bob", "carol"]));
+        let (b, c, s) = (
+            Arc::new(Rec::default()),
+            Arc::new(Rec::default()),
+            Arc::new(Rec::default()),
+        );
+        let _rb = a.register_admitted(1, "bob".into(), b.clone()).unwrap();
+        let _rc = a.register_admitted(2, "carol".into(), c.clone()).unwrap();
+        let _rs = a.register_admitted(3, "self".into(), s.clone()).unwrap();
+        a.set_policy(set(&["carol"]));
+        assert_eq!(*b.0.lock().unwrap(), vec![(0x4144, "hm-admission/revoked")]);
+        assert!(c.0.lock().unwrap().is_empty());
+        assert!(s.0.lock().unwrap().is_empty(), "the publisher itself stays");
+        a.set_policy(set(&[]));
+        assert_eq!(*c.0.lock().unwrap(), vec![(0x4144, "hm-admission/revoked")]);
+        assert!(s.0.lock().unwrap().is_empty());
+        assert!(a.all_registered_satisfy_policy());
+    }
+
+    #[test]
+    fn private_to_public_keeps_admitted_and_same_set_is_a_noop_that_bumps_the_epoch() {
+        let a = ac(set(&["bob"]));
+        let b = Arc::new(Rec::default());
+        let _rb = a.register_admitted(1, "bob".into(), b.clone()).unwrap();
+        assert_eq!(a.epoch(), 0);
+        assert_eq!(a.set_policy(set(&["bob"])), 1);
+        assert_eq!(a.set_policy(AccessPolicy::Public), 2);
+        assert!(b.0.lock().unwrap().is_empty());
+        assert_eq!(a.registered_count(), 1);
+    }
+
+    #[test]
+    fn register_rechecks_the_current_policy() {
+        let a = ac(set(&["bob"]));
+        assert_eq!(
+            a.register_admitted(1, "mallory".into(), Arc::new(Rec::default()))
+                .unwrap_err(),
+            RefusalReason::NotAllowed
+        );
+        assert_eq!(
+            a.register_public(2, Arc::new(Rec::default())).unwrap_err(),
+            Refusal::PolicyChanged
+        );
+        let _self_handle = a
+            .register_admitted(3, "self".into(), Arc::new(Rec::default()))
+            .unwrap();
+        assert_eq!(a.registered_count(), 1);
+    }
+
+    fn alt_encoding(agent: &str) -> String {
+        // Same 32-byte key, different 4-byte location suffix.
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let mut raw = URL_SAFE_NO_PAD.decode(&agent[1..]).unwrap();
+        let n = raw.len();
+        raw[n - 4..].copy_from_slice(&[1, 2, 3, 4]);
+        format!("u{}", URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    fn real_agent(seed: u8) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let k = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let mut raw = vec![0x84, 0x20, 0x24];
+        raw.extend_from_slice(k.verifying_key().as_bytes());
+        raw.extend_from_slice(&[0; 4]);
+        format!("u{}", URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    #[test]
+    fn two_encodings_of_one_key_are_one_agent_for_allow_revoke_and_self() {
+        let (a, b) = (real_agent(7), alt_encoding(&real_agent(7)));
+        assert_ne!(a, b);
+        // allowed under one encoding, presented under the other
+        let ac = ac(set(&[&a]));
+        let rec = Arc::new(Rec::default());
+        let _r = ac.register_admitted(1, b.clone(), rec.clone()).unwrap();
+        // removing it under a third spelling/another form revokes the session
+        ac.set_policy(set(&[&real_agent(8)]));
+        assert_eq!(
+            *rec.0.lock().unwrap(),
+            vec![(0x4144, "hm-admission/revoked")]
+        );
+        // the publisher's own agent is matched canonically too
+        let own = AccessControl::new(sid(), a.clone(), set(&[]));
+        assert!(own
+            .register_admitted(2, b, Arc::new(Rec::default()))
+            .is_ok());
+    }
+
+    #[test]
+    fn dropping_the_handle_unregisters() {
+        let a = ac(AccessPolicy::Public);
+        let r = a.register_public(1, Arc::new(Rec::default())).unwrap();
+        assert_eq!(a.registered_count(), 1);
+        drop(r);
+        assert_eq!(a.registered_count(), 0);
+    }
+
+    #[test]
+    fn debug_never_prints_the_allow_list() {
+        let a = ac(set(&["secret-agent-key"]));
+        assert!(!format!("{a:?}").contains("secret-agent-key"));
+    }
+
+    /// UNIT stress of `register` against `set_policy` on real threads (recording closers): after
+    /// every interleaving, no registered session violates the current policy, and every session
+    /// that was registered and then failed the policy was closed exactly once.
+    #[test]
+    fn register_vs_set_policy_race_leaves_no_admitted_but_revoked_survivor() {
+        for iteration in 0..1000u32 {
+            let a = ac(set(&["bob"]));
+            let closed = Arc::new(AtomicU32::new(0));
+            struct Count(Arc<AtomicU32>);
+            impl Closer for Count {
+                fn close(&self, _: u32, _: &'static str) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let (a2, b2, c2) = (a.clone(), barrier.clone(), closed.clone());
+            let reg = std::thread::spawn(move || {
+                b2.wait();
+                a2.register_admitted(1, "bob".into(), Arc::new(Count(c2)))
+            });
+            let (a3, b3) = (a.clone(), barrier);
+            let pol = std::thread::spawn(move || {
+                b3.wait();
+                if iteration % 2 == 0 {
+                    std::thread::yield_now();
+                }
+                a3.set_policy(set(&[]))
+            });
+            let registered = reg.join().unwrap();
+            pol.join().unwrap();
+            // Policy is now "nobody but self": bob must not be admitted.
+            assert!(
+                a.all_registered_satisfy_policy(),
+                "iteration {iteration}: an admitted-but-revoked session survived"
+            );
+            match registered {
+                Ok(_handle) => {
+                    // Registered before the swap: set_policy saw the entry and closed it.
+                    assert_eq!(closed.load(Ordering::SeqCst), 1, "iteration {iteration}");
+                    assert_eq!(a.registered_count(), 0);
+                }
+                Err(RefusalReason::NotAllowed) => {
+                    assert_eq!(closed.load(Ordering::SeqCst), 0, "iteration {iteration}");
+                }
+                Err(other) => panic!("unexpected refusal {other:?}"),
+            }
+        }
+    }
+}
