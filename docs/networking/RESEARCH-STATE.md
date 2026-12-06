@@ -30,3 +30,6 @@ Date started: 2026-12-05
 ## Last completed milestone
 Stage A complete: NF-0..NF-2 implemented in PR #16 (head 97bb839); Gate G1 passed with residual risks. NF-3..NF-7 deferred. Research PR #9 documentation updated.
 Note: auditor needed a resume (turn limit); protocol researcher found sections 3-4 from memory, unverified.
+
+## Checkpoint 2026-12-06
+Sprint 3.5 handover written: see `SPRINT-3.5-HANDOVER.md`. No new implementation, tests or agents run at checkpoint.
