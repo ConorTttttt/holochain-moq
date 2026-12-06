@@ -113,3 +113,78 @@ Deterministic regression (object counts, not RSS):
 connections plus one admitted-then-closed session and asserts `ServerEndpoint::open_connections() == 0`,
 no pending handshakes, an idle limiter (no pending / pre-admission / admitted / per-source / per-/48 slot), and
 the tokio alive-task count at or below the pre-test baseline.
+
+## Sprint 3.6A: R1 (admitted pool), R2 (viewer memory), P1 (pre-admission pool)
+
+Labels: MEASURED = observed in a test in this repo on loopback, debug build, shared host (swap was
+exhausted, so no release-profile run was made); ESTIMATED = derived from a MEASURED figure by arithmetic.
+
+### R1 - many distinct sources filling the admitted pool: MITIGATED (not solvable without authentication)
+Options weighed:
+* *Reserve for proven agents on private sessions*: a private session already admits only allow-listed agents
+  after proof, so a botnet cannot occupy its admitted pool; the exposure is a PUBLIC session, where there is no
+  identity to reserve for. Not applicable.
+* *Per-session caps*: the pool is already per publication; a lower cap just moves the limit.
+* *Fairness across sources + /24 aggregate*: chosen.
+Implemented in `PreAdmissionPermit::admit` (pool 1024):
+1. per-source cap 64 per IPv4 / IPv6 /64 (existing), per IPv6 /48 128 (existing);
+2. NEW per-IPv4 /24 cap 256 (`max_admitted_per_v4_24`): one network block cannot hold more than a quarter of the pool
+   however many addresses it spreads over;
+3. NEW first-session reserve 12.5% (`admitted_first_session_reserve_permille` = 125, i.e. 128 of 1024): once the pool is
+   within the reserve of full, only a source that holds NO admitted session may still join. Heavy sources stop at 896.
+Refusals are `0x4146 hm-admission/overload`, with counters `refused_admitted_per_source`, `..._per_prefix`,
+`..._per_v4_24`, `..._reserve`.
+Effect on a shared NAT (one IPv4 address): unchanged while the pool is below 896 (tested: 14 of 14 users admitted in a
+16-slot pool whose reserve starts at 14); a NAT user who joins once the pool is above that line is refused if his
+NAT already holds a session. Honest limit: an attacker with >= 14 distinct /24 blocks (896 / 64) and then 128 more
+distinct addresses (ESTIMATED from the caps) still fills the pool; nothing short of authentication prevents that.
+Tests: `r1_reserve_keeps_room_for_new_sources_and_v4_24_caps_a_block` (limiter), `r1_distinct_loopback_sources_over_real_quic`
+(real QUIC from 127.0.1.2 / .3 / .4 via `ClientEndpoint::new_pinned_bound`: the heavy source stops at 7 of 8, a second
+source gets in, a third finds the pool full).
+
+### P1 - distinct-source pre-admission pool pressure: MEASURED (default limits)
+`quic_transport::tests::p1_distinct_source_pool_pressure_and_recovery`, 168 distinct source addresses (127.0.2.1-168), each
+holding one TLS-complete connection with no CONNECT: pool 128, per-source cap 8, handshake deadline 3 s.
+
+| What | Value | Label |
+|---|---|---|
+| connections held at once | 128 (= pool) | MEASURED |
+| refused with `refused_pool` | 40 (= 168 - 128) | MEASURED |
+| time to fill | about 1.0 s | MEASURED |
+| a legitimate viewer from a fresh address while full | refused | MEASURED |
+| legitimate viewer admitted again | about 4 s after the fill (a 2 s refused probe, then 2.05 s of retries; the pool drains as the 3 s handshake deadlines fire) | MEASURED |
+So one attacker controlling >= 128 source addresses denies new pre-admission for about one handshake deadline per
+refill, repeatedly; already ADMITTED viewers are unaffected (separate pool). Mitigations in place: deadlines, Retry for
+unvalidated sources (an attacker needs real return paths), per-source/-48 caps. Open: no per-network /24 cap on the
+PRE-admission pool (only on admitted), so one /24 can hold 128 pre-admission slots with 16 addresses x 8.
+
+### R2 - hostile pinned publisher growing viewer memory: MITIGATED with an explicit, configurable ceiling
+What the pinned stack exposes (moq-transport 0.16.2): the subscriber's `serve::Track` state keeps EVERY received
+chunk of an object and EVERY object of a subgroup/group until that group is finished and dropped, independent of how
+fast the application reads; `SubgroupReader::read_next` additionally concatenates the whole object. There is no
+moq-transport setting for a receive budget. The viewer's `ObjectQueue` (256 objects / 32 MiB, drop-oldest) bounds only
+what is queued for the application, not what moq-transport retains.
+Implemented (`subscribe.rs`): `ReceiveLimits { max_object_bytes 16 MiB, max_group_bytes 64 MiB, max_group_objects 20 000 }`,
+`MoqSubscribeNode::with_receive_limits`, `ReceiveLimits::unlimited()`. The forwarder reads chunk by chunk, checks the
+DECLARED object size first, then the running object, group and object-count totals; on a breach it fails with
+`ReceiveLimitExceeded` and closes the connection (`hm-viewer/receive-limit`) - the only way to release moq-transport's
+retained memory. Overshoot before the check: what arrived since the last chunk was read (at most the client receive
+windows, 2 MiB per stream / 8 MiB per connection - ESTIMATED from the configured windows). Stream and subgroup tracks
+are covered; datagram tracks are not (one datagram is at most one QUIC packet).
+MEASURED (`tests/nf_r2_viewer_memory.rs`, viewer in its own child process, glibc `mallinfo2`/VmRSS):
+
+| Hostile publisher | Viewer ceiling | Viewer RSS (start -> end, KiB) | Heap in use (KiB) | Outcome |
+|---|---|---|---|---|
+| one object declaring 48 MiB | default (16 MiB object) | 15 768 -> 16 248 | 3 158 -> 3 155 | refused at the declared size, 0 bytes delivered, connection closed |
+| one object declaring 48 MiB | unlimited | 15 620 -> 68 216 (peak 117 372) | 3 159 -> 56 112 | 48 MiB delivered; peak is about 2.4 x the object (retained chunks + the concatenated copy) |
+| 128-byte objects, endless subgroup | `max_group_objects` 5 000 | 15 800 -> 20 304 | 3 159 -> 3 173 | closed after 2 867 objects (viewer-side count when the closing connection stopped delivery) |
+| same | `max_group_bytes` 1 MiB | 15 768 -> 21 500 | 3 160 -> 3 183 | closed after 3 138 objects (401 664 bytes) |
+| same | unlimited | 15 684 -> 118 164 | 3 160 -> 108 805 | 49 259 objects (6.3 MB of payload) = about 2.2 KiB of heap per 128-byte object |
+Conclusion: bytes alone do not bound memory (a 13-17x multiplier for tiny objects), hence the object-count limit; the
+default per-group bound is therefore about min(64 MiB payload, 20 000 objects x 2.2 KiB = 44 MiB) per subscription
+(ESTIMATED from the measured per-object cost). Not covered: many concurrent subscriptions/sessions (each has its own
+ceiling; the session count is the publisher's/application's choice), and a publisher that legitimately uses one
+never-ending subgroup (the Phase-1 `MoqPublishNode` hello stream) will be cut at 20 000 objects unless the application
+raises the limit.
+Release profile: NOT measured - the host had swap exhausted (4095/4095 MiB) and ~3 GiB available; the NF-H6 hold test and
+these figures are debug-build numbers.

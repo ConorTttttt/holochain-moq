@@ -111,6 +111,13 @@ pub const MAX_ADMITTED_SESSIONS: usize = 1024;
 pub const MAX_ADMITTED_PER_SOURCE: usize = 64;
 /// DEF: admitted sessions per IPv6 /48 (aggregate above the /64).
 pub const MAX_ADMITTED_PER_V6_48: usize = 128;
+/// DEF: admitted sessions per IPv4 /24 (one network block cannot hold more than a quarter of the
+/// default pool, however many addresses it spreads over).
+pub const MAX_ADMITTED_PER_V4_24: usize = 256;
+/// DEF: share of the admitted pool (per mille) kept for sources that hold NO admitted session yet.
+/// 125 = 12.5% (128 of 1024). Once the pool is within this reserve of full, only a first session
+/// per source is admitted, so a few heavy sources cannot starve newcomers.
+pub const ADMITTED_FIRST_SESSION_RESERVE_PERMILLE: usize = 125;
 /// DEF: client connection receive window. The client RECEIVES the media: 8 MiB is about 5 x the
 /// bandwidth-delay product of a 40 Mbit/s stream at 300 ms RTT (1.5 MB). Engineering default.
 pub const CLIENT_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
@@ -685,6 +692,10 @@ pub struct PreAdmissionLimits {
     pub max_admitted_per_source: usize,
     /// Admitted sessions per IPv6 /48.
     pub max_admitted_per_v6_48: usize,
+    /// Admitted sessions per IPv4 /24.
+    pub max_admitted_per_v4_24: usize,
+    /// Per mille of `max_admitted_sessions` reserved for sources with no admitted session.
+    pub admitted_first_session_reserve_permille: usize,
     /// Server per-stream receive window (fixed for the connection's life).
     pub stream_receive_window: u32,
     /// Server connection-level receive window before admission.
@@ -715,6 +726,8 @@ impl Default for PreAdmissionLimits {
             max_admitted_sessions: MAX_ADMITTED_SESSIONS,
             max_admitted_per_source: MAX_ADMITTED_PER_SOURCE,
             max_admitted_per_v6_48: MAX_ADMITTED_PER_V6_48,
+            max_admitted_per_v4_24: MAX_ADMITTED_PER_V4_24,
+            admitted_first_session_reserve_permille: ADMITTED_FIRST_SESSION_RESERVE_PERMILLE,
             stream_receive_window: STREAM_RECEIVE_WINDOW,
             receive_window: PREADMISSION_RECEIVE_WINDOW,
             admitted_receive_window: ADMITTED_RECEIVE_WINDOW,
@@ -750,6 +763,13 @@ impl SourceKey {
         }
     }
 
+    fn prefix24(self) -> Option<[u8; 3]> {
+        match self {
+            SourceKey::V4(o) => Some([o[0], o[1], o[2]]),
+            SourceKey::V6Prefix64(_) => None,
+        }
+    }
+
     fn prefix48(self) -> Option<Prefix48> {
         match self {
             SourceKey::V4(_) => None,
@@ -767,6 +787,7 @@ struct LimiterState {
     pre_by_v6_48: HashMap<Prefix48, usize>,
     admitted_by_source: HashMap<SourceKey, usize>,
     admitted_by_v6_48: HashMap<Prefix48, usize>,
+    admitted_by_v4_24: HashMap<[u8; 3], usize>,
 }
 
 /// Observable counters (no peer data). One counter per refusal reason.
@@ -790,6 +811,11 @@ pub struct TransportCounters {
     pub refused_admitted_per_source: AtomicU64,
     /// Same, for the IPv6 /48 aggregate.
     pub refused_admitted_per_prefix: AtomicU64,
+    /// Same, for the IPv4 /24 aggregate.
+    pub refused_admitted_per_v4_24: AtomicU64,
+    /// Admission refused because the pool is within its first-session reserve and the source
+    /// already holds an admitted session.
+    pub refused_admitted_reserve: AtomicU64,
     /// Accepted sessions nobody took before their admission deadline (closed 0x4146).
     pub accept_queue_deadline_closes: AtomicU64,
     /// Unadmitted connections closed for exceeding the pre-admission receive budget.
@@ -840,6 +866,7 @@ impl Limiter {
             && s.pre_by_v6_48.is_empty()
             && s.admitted_by_source.is_empty()
             && s.admitted_by_v6_48.is_empty()
+            && s.admitted_by_v4_24.is_empty()
     }
 
     pub(crate) fn pending_now(&self) -> usize {
@@ -970,6 +997,30 @@ impl PreAdmissionPermit {
             // `self` drops below, releasing the pre-admission slot.
             return Err(Overload);
         }
+        // First-session reserve: near-full, only sources with NO admitted session get in.
+        let reserve = limiter.limits.max_admitted_sessions
+            * limiter.limits.admitted_first_session_reserve_permille
+            / 1000;
+        if s.admitted >= limiter.limits.max_admitted_sessions.saturating_sub(reserve)
+            && s.admitted_by_source.contains_key(&key)
+        {
+            limiter
+                .counters
+                .refused_admitted_reserve
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(Overload);
+        }
+        if let Some(p) = key.prefix24() {
+            if s.admitted_by_v4_24.get(&p).copied().unwrap_or(0)
+                >= limiter.limits.max_admitted_per_v4_24
+            {
+                limiter
+                    .counters
+                    .refused_admitted_per_v4_24
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(Overload);
+            }
+        }
         // The per-source cap applies to ADMITTED sessions too: a host cannot fill the pool.
         if s.admitted_by_source.get(&key).copied().unwrap_or(0)
             >= limiter.limits.max_admitted_per_source
@@ -991,6 +1042,9 @@ impl PreAdmissionPermit {
                 return Err(Overload);
             }
             *s.admitted_by_v6_48.entry(p).or_insert(0) += 1;
+        }
+        if let Some(p) = key.prefix24() {
+            *s.admitted_by_v4_24.entry(p).or_insert(0) += 1;
         }
         s.admitted += 1;
         *s.admitted_by_source.entry(key).or_insert(0) += 1;
@@ -1034,6 +1088,14 @@ impl Drop for AdmittedPermit {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 s.admitted_by_source.remove(&self.key);
+            }
+        }
+        if let Some(p) = self.key.prefix24() {
+            if let Some(n) = s.admitted_by_v4_24.get_mut(&p) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    s.admitted_by_v4_24.remove(&p);
+                }
             }
         }
         if let Some(p) = self.key.prefix48() {
@@ -1811,6 +1873,16 @@ impl ClientEndpoint {
         Self::build(verifier, Some(expected))
     }
 
+    /// Pinned client that sends from a specific local address (multi-homed hosts; also how the
+    /// tests present several distinct sources on loopback).
+    pub fn new_pinned_bound(
+        expected: TransportIdentity,
+        local: SocketAddr,
+    ) -> Result<Self, TransportError> {
+        let verifier = Arc::new(PinnedFingerprintVerifier::new(expected, provider()));
+        Self::build_with(verifier, Some(expected), Some(local))
+    }
+
     /// TEST ONLY: blanket-trust any certificate. Not compiled into production builds.
     #[cfg(any(test, feature = "test-insecure"))]
     pub fn new_unpinned_for_tests() -> Result<Self, TransportError> {
@@ -1821,7 +1893,27 @@ impl ClientEndpoint {
         verifier: Arc<dyn ServerCertVerifier>,
         expected: Option<TransportIdentity>,
     ) -> Result<Self, TransportError> {
+        Self::build_with(verifier, expected, None)
+    }
+
+    fn build_with(
+        verifier: Arc<dyn ServerCertVerifier>,
+        expected: Option<TransportIdentity>,
+        local: Option<SocketAddr>,
+    ) -> Result<Self, TransportError> {
         let tls = client_tls_config(verifier)?;
+        if let Some(local) = local {
+            let endpoint = quinn::Endpoint::client(local)
+                .map_err(|e| TransportError::Io(e.kind().to_string()))?;
+            return Ok(Self {
+                endpoint,
+                tls: Arc::new(tls),
+                transport: Arc::new(client_transport_config()),
+                ipv6: local.is_ipv6(),
+                connect_timeout: CONNECT_TIMEOUT,
+                expected,
+            });
+        }
         // Prefer IPv6 (dual-stack), fall back to IPv4-only sandboxes (as the old client did).
         let (endpoint, ipv6) = match quinn::Endpoint::client("[::]:0".parse().unwrap()) {
             Ok(e) => (e, true),
@@ -3237,5 +3329,221 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(50), server.accept()).await
         {}
         assert!(server.shared.limiter.is_idle());
+    }
+
+    fn alias(a: u8, b: u8) -> SocketAddr {
+        format!("127.0.{a}.{b}:0").parse().unwrap()
+    }
+
+    async fn raw_client_from(
+        local: SocketAddr,
+        addr: SocketAddr,
+        alpn: &[u8],
+    ) -> Result<(quinn::Endpoint, quinn::Connection), ()> {
+        let cfg = raw_cfg(Arc::new(insecure::AcceptAnyCert(provider())), alpn);
+        let ep = quinn::Endpoint::client(local).map_err(|_| ())?;
+        let c = ep
+            .connect_with(cfg, addr, "127.0.0.1")
+            .map_err(|_| ())?
+            .await
+            .map_err(|_| ())?;
+        Ok((ep, c))
+    }
+
+    #[test]
+    fn r1_reserve_keeps_room_for_new_sources_and_v4_24_caps_a_block() {
+        // Pool of 16 with a 12.5% reserve (2): heavy sources can take 14, the last 2 are for
+        // sources with no session yet.
+        let l = Limiter::new(PreAdmissionLimits {
+            max_admitted_sessions: 16,
+            max_admitted_per_source: 100,
+            max_admitted_per_v4_24: 100,
+            max_per_source: 100,
+            max_preadmission_sessions: 100,
+            ..Default::default()
+        });
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let admit = |l: &Arc<Limiter>, a: &str| l.try_pre(ip(a)).ok().unwrap().admit();
+        let mut held = Vec::new();
+        for _ in 0..14 {
+            held.push(admit(&l, "10.1.0.1").ok().unwrap()); // one heavy source
+        }
+        assert!(
+            admit(&l, "10.1.0.1").is_err(),
+            "heavy source stopped at the reserve"
+        );
+        assert_eq!(
+            l.counters.refused_admitted_reserve.load(Ordering::Relaxed),
+            1
+        );
+        held.push(admit(&l, "10.2.0.1").ok().unwrap()); // newcomer fits in the reserve
+        held.push(admit(&l, "10.3.0.1").ok().unwrap()); // another newcomer
+        assert!(admit(&l, "10.4.0.1").is_err(), "pool genuinely full");
+        // Shared NAT: below the reserve line a NAT with many users is unaffected.
+        drop(held);
+        let mut nat = Vec::new();
+        for _ in 0..14 {
+            nat.push(admit(&l, "203.0.113.5").ok().unwrap());
+        }
+        assert_eq!(
+            nat.len(),
+            14,
+            "a shared NAT below the reserve line keeps all its users"
+        );
+        // /24 aggregate: 4 per block, spread over many addresses.
+        let l = Limiter::new(PreAdmissionLimits {
+            max_admitted_per_v4_24: 4,
+            max_admitted_per_source: 100,
+            max_per_source: 100,
+            max_preadmission_sessions: 100,
+            ..Default::default()
+        });
+        let mut h = Vec::new();
+        for i in 1..=4 {
+            h.push(admit(&l, &format!("198.51.100.{i}")).ok().unwrap());
+        }
+        assert!(
+            admit(&l, "198.51.100.5").is_err(),
+            "5th address in the same /24"
+        );
+        assert_eq!(
+            l.counters
+                .refused_admitted_per_v4_24
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert!(
+            admit(&l, "198.51.101.1").is_ok(),
+            "another /24 is unaffected"
+        );
+        drop(h);
+        assert!(admit(&l, "198.51.100.5").is_ok(), "slots are released");
+    }
+
+    /// R1 over real QUIC with distinct loopback source addresses (127.0.N.M), no root needed.
+    #[tokio::test]
+    async fn r1_distinct_loopback_sources_over_real_quic() {
+        let (c, k, id) = fixture("r1-real");
+        let limits = PreAdmissionLimits {
+            max_admitted_sessions: 8, // reserve = 8 * 125 / 1000 = 1
+            max_admitted_per_source: 100,
+            max_per_source: 100,
+            max_preadmission_sessions: 100,
+            handshake_deadline: Duration::from_secs(30),
+            admission_deadline: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let mut server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        let u = url(server.local_addr(), "moqt");
+        let mut admitted = Vec::new();
+        let mut keep = Vec::new();
+        // Source 127.0.1.2 takes everything up to the reserve line (7 of 8).
+        let heavy = ClientEndpoint::new_pinned_bound(id, alias(1, 2)).unwrap();
+        for i in 0..8 {
+            let (pc, acc) = tokio::join!(heavy.connect(&u), server.accept());
+            let (pc, acc) = (pc.unwrap(), acc.unwrap());
+            assert_eq!(acc.remote.ip().to_string(), "127.0.1.2");
+            match acc.permit.admit() {
+                Ok(p) => admitted.push(p),
+                Err(Overload) => assert_eq!(i, 7, "only the 8th (inside the reserve) is refused"),
+            }
+            keep.push((pc, acc.closer));
+        }
+        assert_eq!(admitted.len(), 7);
+        // A second, different source still gets in (reserve), a third finds the pool full.
+        let second = ClientEndpoint::new_pinned_bound(id, alias(1, 3)).unwrap();
+        let (pc, acc) = tokio::join!(second.connect(&u), server.accept());
+        let (pc, acc) = (pc.unwrap(), acc.unwrap());
+        assert_eq!(acc.remote.ip().to_string(), "127.0.1.3");
+        admitted.push(
+            acc.permit
+                .admit()
+                .ok()
+                .expect("first session of a new source fits"),
+        );
+        keep.push((pc, acc.closer));
+        let third = ClientEndpoint::new_pinned_bound(id, alias(1, 4)).unwrap();
+        let (pc, acc) = tokio::join!(third.connect(&u), server.accept());
+        let (_pc, acc) = (pc.unwrap(), acc.unwrap());
+        assert!(acc.permit.admit().is_err(), "pool is full for everyone");
+        assert_eq!(admitted.len(), 8);
+        drop(keep);
+    }
+
+    /// P1: pre-admission pool pressure from many distinct sources, MEASURED on loopback with the
+    /// DEFAULT limits. Prints `P1 MEASURED ...` lines (run with --nocapture).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p1_distinct_source_pool_pressure_and_recovery() {
+        let (c, k, id) = fixture("p1");
+        let limits = PreAdmissionLimits::default(); // pool 128, per-source 8, handshake 3 s
+        let pool = limits.max_preadmission_sessions;
+        let hs = limits.handshake_deadline;
+        let server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        let addr = server.local_addr();
+        let n_sources = pool + 40;
+        // One stalled (TLS done, no CONNECT) connection per DISTINCT source address.
+        let t_fill = Instant::now();
+        let mut tasks = Vec::new();
+        for i in 0..n_sources {
+            let local = alias(2, (i + 1) as u8);
+            tasks.push(tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    raw_client_from(local, addr, WT_ALPN),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+            }));
+        }
+        let mut held = Vec::new();
+        for t in tasks {
+            if let Some(h) = t.await.unwrap() {
+                held.push(h);
+            }
+        }
+        let fill_ms = t_fill.elapsed().as_millis();
+        let cn = server.counters();
+        let refused = cn.refused_pool.load(Ordering::Relaxed);
+        eprintln!(
+            "P1 MEASURED sources={n_sources} held={} refused_pool={refused} pending_peak_now={} fill_ms={fill_ms}",
+            held.len(),
+            server.pending_handshakes()
+        );
+        assert!(held.len() <= pool, "never more than the pool");
+        assert!(
+            held.len() >= pool - 8,
+            "the pool was actually filled: {}",
+            held.len()
+        );
+        // A legitimate viewer from a fresh address is refused while the pool is full ...
+        let fresh = alias(3, 1);
+        let probe = tokio::time::timeout(
+            Duration::from_secs(2),
+            raw_client_from(fresh, addr, WT_ALPN),
+        )
+        .await;
+        let refused_while_full = !matches!(probe, Ok(Ok(_)));
+        eprintln!("P1 MEASURED legit_viewer_refused_while_pool_full={refused_while_full}");
+        // ... and gets in once the stalled handshakes hit the handshake deadline.
+        let t0 = Instant::now();
+        let mut recovered_ms = None;
+        while t0.elapsed() < hs + Duration::from_secs(4) {
+            if raw_client_from(fresh, addr, WT_ALPN).await.is_ok() {
+                recovered_ms = Some(t0.elapsed().as_millis());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        eprintln!(
+            "P1 MEASURED recovery_ms_after_fill={recovered_ms:?} (handshake deadline {} ms) pool_deadline_closes={}",
+            hs.as_millis(),
+            cn.handshake_deadline_closes.load(Ordering::Relaxed)
+        );
+        assert!(refused_while_full, "the pool was exhausted for newcomers");
+        assert!(
+            recovered_ms.is_some(),
+            "the pool must free itself at the deadline"
+        );
     }
 }

@@ -69,6 +69,7 @@ pub struct MoqSubscribeNode {
     pinned: Option<PinnedConnection>,
     admission: Option<(AppSessionId, AdmissionIdentity)>,
     setup_timeout: Duration,
+    receive_limits: ReceiveLimits,
 }
 
 impl MoqSubscribeNode {
@@ -114,6 +115,7 @@ impl MoqSubscribeNode {
             pinned: None,
             admission: None,
             setup_timeout: crate::quic_transport::MOQ_SETUP_TIMEOUT,
+            receive_limits: ReceiveLimits::default(),
         }
     }
 
@@ -140,6 +142,12 @@ impl MoqSubscribeNode {
 }
 
 impl MoqSubscribeNode {
+    /// Ceiling on what one hostile publisher can make this viewer buffer (see [`ReceiveLimits`]).
+    pub fn with_receive_limits(mut self, limits: ReceiveLimits) -> Self {
+        self.receive_limits = limits;
+        self
+    }
+
     /// Bound the MoQ SETUP exchange (default `MOQ_SETUP_TIMEOUT`, 5 s). Transport + CONNECT are
     /// bounded separately by the client endpoint's connect timeout.
     pub fn with_setup_timeout(mut self, timeout: Duration) -> Self {
@@ -245,6 +253,7 @@ impl MoqSubscribeNode {
             }
         });
         let outer_closer = pinned.as_ref().map(|p| p.closer().clone());
+        let limit_closer = outer_closer.clone();
 
         let track_namespace = TrackNamespace::from_utf8_path(&self.namespace);
         let (track_writer, track_reader) = serve::Track::new(track_namespace, track).produce();
@@ -466,9 +475,10 @@ impl MoqSubscribeNode {
                 res = &mut run => classify_run(res),
             }
         });
+        let limits = self.receive_limits;
         let forward_task: JoinHandle<Result<()>> = tokio::spawn(async move {
             let _close = CloseOnDrop(forward_queue.clone());
-            let res = forward_objects(track_reader, forward_queue).await;
+            let res = forward_objects(track_reader, forward_queue, limits, limit_closer).await;
             if let Err(err) = &res {
                 tracing::warn!(?err, "forwarding objects from track ended with an error");
             }
@@ -493,27 +503,129 @@ async fn cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
 /// Reads every ephemeral object delivered on `track_reader`, in whichever
 /// delivery mode the publisher chose (stream / subgroups / datagram - see
 /// ARCHITECTURE.md section 6), and forwards the payload bytes to `queue`.
-async fn forward_objects(track_reader: TrackReader, queue: Arc<ObjectQueue>) -> Result<()> {
-    match track_reader
+async fn forward_objects(
+    track_reader: TrackReader,
+    queue: Arc<ObjectQueue>,
+    limits: ReceiveLimits,
+    closer: Option<crate::quic_transport::SessionCloser>,
+) -> Result<()> {
+    let res = match track_reader
         .mode()
         .await
         .context("failed to get track mode")?
     {
-        TrackReaderMode::Stream(stream) => forward_stream(stream, queue).await,
-        TrackReaderMode::Subgroups(subgroups) => forward_subgroups(subgroups, queue).await,
+        TrackReaderMode::Stream(stream) => forward_stream(stream, queue, limits).await,
+        TrackReaderMode::Subgroups(subgroups) => forward_subgroups(subgroups, queue, limits).await,
         TrackReaderMode::Datagrams(mut datagrams) => {
             while let Some(datagram) = datagrams.read().await? {
                 queue.push(datagram.payload);
             }
             Ok(())
         }
+    };
+    if let Err(err) = &res {
+        if err.is::<ReceiveLimitExceeded>() {
+            // Close the connection: moq-transport keeps every chunk it has received for the
+            // lifetime of the group, so the only way to release that memory is to end the session.
+            if let Some(closer) = closer {
+                closer.close(0, "hm-viewer/receive-limit");
+            }
+        }
+    }
+    res
+}
+
+/// Ceiling on what a publisher can make this viewer buffer inside moq-transport.
+///
+/// moq-transport 0.16.2 retains every received chunk of an object, and every object of a
+/// subgroup/group, until that subgroup is finished and dropped, regardless of how fast the
+/// application reads. Per-object and per-group byte counts are therefore the only handle: when
+/// either is exceeded the subscription fails with [`ReceiveLimitExceeded`] and the connection is
+/// closed (`hm-viewer/receive-limit`). The overshoot before the check is whatever arrived since
+/// the last chunk was read (at most the client receive windows, 2 MiB per stream / 8 MiB per
+/// connection). Engineering defaults, not benchmarked. Datagram tracks are not affected (a
+/// datagram is at most one QUIC packet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiveLimits {
+    /// Largest single object, checked against the declared size first and then against the bytes
+    /// actually received.
+    pub max_object_bytes: usize,
+    /// Most bytes received in one subgroup / stream group (all its objects).
+    pub max_group_bytes: usize,
+    /// Most objects in one subgroup / stream group. Needed in addition to the byte limit:
+    /// MEASURED (nf_r2_viewer_memory): moq-transport spends about 2.2 KiB per retained 128-byte object (heap +105 MiB for 49 259 objects), so
+    /// many tiny objects cost far more memory than their bytes suggest.
+    pub max_group_objects: usize,
+}
+
+impl Default for ReceiveLimits {
+    fn default() -> Self {
+        Self {
+            max_object_bytes: 16 * 1024 * 1024,
+            max_group_bytes: 64 * 1024 * 1024,
+            max_group_objects: 20_000,
+        }
     }
 }
 
-async fn forward_stream(mut stream_reader: StreamReader, queue: Arc<ObjectQueue>) -> Result<()> {
+impl ReceiveLimits {
+    /// No ceiling (the pre-3.6A behaviour). Only for trusted publishers.
+    pub const fn unlimited() -> Self {
+        Self {
+            max_object_bytes: usize::MAX,
+            max_group_bytes: usize::MAX,
+            max_group_objects: usize::MAX,
+        }
+    }
+}
+
+/// A publisher exceeded the viewer's [`ReceiveLimits`].
+#[derive(Debug, thiserror::Error)]
+#[error("publisher exceeded the viewer receive limit ({what})")]
+pub struct ReceiveLimitExceeded {
+    pub what: &'static str,
+}
+
+async fn forward_stream(
+    mut stream_reader: StreamReader,
+    queue: Arc<ObjectQueue>,
+    limits: ReceiveLimits,
+) -> Result<()> {
     while let Some(mut group) = stream_reader.next().await? {
-        while let Some(object) = group.read_next().await? {
-            queue.push(object);
+        let mut group_bytes = 0usize;
+        let mut group_objects = 0usize;
+        while let Some(mut object) = group.next().await? {
+            group_objects += 1;
+            if group_objects > limits.max_group_objects {
+                return Err(ReceiveLimitExceeded {
+                    what: "group objects",
+                }
+                .into());
+            }
+            if object.info.size > limits.max_object_bytes {
+                return Err(ReceiveLimitExceeded {
+                    what: "declared object size",
+                }
+                .into());
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = object.read().await? {
+                group_bytes = group_bytes.saturating_add(chunk.len());
+                if buf.len().saturating_add(chunk.len()) > limits.max_object_bytes {
+                    return Err(ReceiveLimitExceeded {
+                        what: "object bytes",
+                    }
+                    .into());
+                }
+                if group_bytes > limits.max_group_bytes {
+                    return Err(ReceiveLimitExceeded {
+                        what: "group bytes",
+                    }
+                    .into());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            queue.push(Bytes::from(buf));
         }
     }
     Ok(())
@@ -522,19 +634,45 @@ async fn forward_stream(mut stream_reader: StreamReader, queue: Arc<ObjectQueue>
 async fn forward_subgroups(
     mut subgroups_reader: SubgroupsReader,
     queue: Arc<ObjectQueue>,
+    limits: ReceiveLimits,
 ) -> Result<()> {
     while let Some(mut subgroup_reader) = subgroups_reader.next().await? {
-        // Read this subgroup to completion before moving to the next one.
-        // MoqPublication::send opens one subgroup per published message, so
-        // for this milestone "subgroup order" is "message order" and an
-        // out-of-order delivery (which an earlier, concurrent version of
-        // this function could produce by spawning a task per subgroup) is
-        // confusing rather than useful. A real continuous media track
-        // (Phase 6+) is a different situation - there, a slow/late group
-        // genuinely should not block a fresher one, and that tradeoff
-        // should be revisited then rather than assumed here.
-        while let Some(object) = subgroup_reader.read_next().await? {
-            queue.push(object);
+        // Read this subgroup to completion before moving to the next one (see the history in
+        // `MoqPublication::send`: out-of-order delivery across subgroups is confusing here).
+        let mut group_bytes = 0usize;
+        let mut group_objects = 0usize;
+        while let Some(mut object) = subgroup_reader.next().await? {
+            group_objects += 1;
+            if group_objects > limits.max_group_objects {
+                return Err(ReceiveLimitExceeded {
+                    what: "group objects",
+                }
+                .into());
+            }
+            if object.info.size > limits.max_object_bytes {
+                return Err(ReceiveLimitExceeded {
+                    what: "declared object size",
+                }
+                .into());
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = object.read().await? {
+                group_bytes = group_bytes.saturating_add(chunk.len());
+                if buf.len().saturating_add(chunk.len()) > limits.max_object_bytes {
+                    return Err(ReceiveLimitExceeded {
+                        what: "object bytes",
+                    }
+                    .into());
+                }
+                if group_bytes > limits.max_group_bytes {
+                    return Err(ReceiveLimitExceeded {
+                        what: "group bytes",
+                    }
+                    .into());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            queue.push(Bytes::from(buf));
         }
     }
     Ok(())
