@@ -42,6 +42,13 @@
 //! | `0x4146` | pre-admission overload / deadline | retryable |
 //! | `0x4147` | access policy changed | retryable |
 //!
+//! # Deadline and signing latency
+//!
+//! The publisher's admission deadline (`ADMISSION_DEADLINE`, 5 s) runs from the incoming QUIC
+//! connection and covers QUIC/TLS, MoQ setup, the viewer's SIGNING (a Holochain zome call in
+//! production) and the proof read. A signer slower than the deadline minus the setup time loses and
+//! the session is closed `0x4146 hm-admission/deadline` (retryable); each retry signs afresh.
+//!
 //! No peer-supplied data is ever echoed in a close reason or an error (R14).
 
 use crate::quic_transport::{ChannelBinding, Exporter, PinnedConnection};
@@ -451,7 +458,8 @@ pub fn admission_setup_error(err: &anyhow::Error) -> Option<AdmissionSetupError>
 // Viewer: present a proof
 // ------------------------------------------------------------------------------------------
 
-/// Who the viewer proves to be: its Holochain agent (known BEFORE signing) and the signer that
+/// Who the viewer proves to be (the signer call happens INSIDE the publisher's admission
+/// deadline - see the module docs; a slow conductor shows up as retryable `0x4146`): its Holochain agent (known BEFORE signing) and the signer that
 /// holds the key (the application layer's `HolochainPeerDirectory::sign_admission_proof`; this
 /// crate never constructs one).
 #[derive(Clone)]
@@ -579,6 +587,10 @@ pub fn admit_v2(
         return Err(RefusalReason::WrongVerifier);
     }
     let key = agent_verifying_key(&proof.agent).map_err(|_| RefusalReason::InvalidProof)?;
+    // A small-order key can make signatures verify for many messages: never admit one.
+    if key.is_weak() {
+        return Err(RefusalReason::InvalidProof);
+    }
     let expected = binding_v2(
         ROLE_DIRECT,
         FRESHNESS_EXPORTER,
@@ -826,6 +838,28 @@ mod tests {
         let mut big = good;
         big.push(0);
         assert_eq!(admit_v2(&big, s, &srv), Err(RefusalReason::InvalidProof));
+    }
+
+    #[test]
+    fn small_order_agent_keys_are_refused_even_with_a_signature_that_verifies() {
+        // The identity point as an Ed25519 key: with R = identity and S = 0 the (non-strict)
+        // verification passes for ANY message, so only the weak-key check stops it.
+        let mut raw = vec![0x84, 0x20, 0x24, 1];
+        raw.extend_from_slice(&[0u8; 31]);
+        raw.extend_from_slice(&[0; 4]);
+        let agent = format!("u{}", URL_SAFE_NO_PAD.encode(raw));
+        let mut sig = [0u8; 64];
+        sig[0] = 1;
+        let proof = encode_proof_v2(&agent, &fp(7), &ProofSignature::new(sig)).unwrap();
+        assert!(agent_verifying_key(&agent).unwrap().is_weak());
+        assert!(
+            verify_proof(sid(5), &[0u8; 32], &agent, &sig).is_ok(),
+            "premise"
+        );
+        assert_eq!(
+            admit_v2(proof.as_slice(), sid(5), &server_binding(7, 9)),
+            Err(RefusalReason::InvalidProof)
+        );
     }
 
     #[test]

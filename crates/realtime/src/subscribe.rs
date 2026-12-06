@@ -240,7 +240,7 @@ impl SubscribeTransport for MoqSubscribeNode {
                     // Wait for the publisher's content-namespace announcement before
                     // subscribing to it, exactly as the publisher already waits for
                     // ours on the reverse track (`live.rs`'s
-                    // `read_one_proof`/`serve_control`) - a private session's
+                    // `open_control`/`first_proof`) - a private session's
                     // `publish_namespace` for the main content is now gated on
                     // successful admission, so it can genuinely lag the session being
                     // accepted; a public session (no `admission`) never hits this path.
@@ -326,7 +326,13 @@ impl SubscribeTransport for MoqSubscribeNode {
                         Some(Close::Retryable(code, reason)) => {
                             Err(anyhow::Error::new(RetryableAdmission::new(code, &reason)))
                         }
-                        None => Err(anyhow::Error::new(err).context("session error")),
+                        // Never echo a peer-supplied close reason for a code we do not own.
+                        None => match peer_close(&err) {
+                            Some((code, _)) => Err(anyhow::anyhow!(
+                                "session closed by the publisher (application code {code:#x})"
+                            )),
+                            None => Err(anyhow::Error::new(err).context("session error")),
+                        },
                     },
                     Ok(()) => Err(anyhow::anyhow!(
                         "session closed before the publisher ended the track"
@@ -613,6 +619,8 @@ enum Close {
 ///   `WebTransportError::Closed(code, reason)`.
 /// * Raw QUIC mode: the code is the QUIC application close code (not HTTP/3-mapped) and surfaces as
 ///   `ConnectionError::ApplicationClosed`.
+/// * A force-closed WebTransport connection also surfaces as `ApplicationClosed`, with the
+///   HTTP/3-mapped code, which is mapped back with `error_from_http3`.
 fn peer_close(err: &moq_transport::session::SessionError) -> Option<(u32, String)> {
     use moq_transport::session::SessionError;
     use web_transport::quinn::{SessionError as QuinnSession, WebTransportError};
@@ -622,10 +630,14 @@ fn peer_close(err: &moq_transport::session::SessionError) -> Option<(u32, String
         )) => Some((*code, reason.clone())),
         SessionError::WebTransport(web_transport::Error::Session(
             QuinnSession::ConnectionError(quinn::ConnectionError::ApplicationClosed(close)),
-        )) => Some((
-            u32::try_from(close.error_code.into_inner()).ok()?,
-            String::from_utf8_lossy(&close.reason).into_owned(),
-        )),
+        )) => {
+            // Raw QUIC carries the code as is; a WebTransport connection that was FORCE-closed
+            // (CONNECTION_CLOSE after the capsule grace) carries the HTTP/3-mapped value.
+            let wire = close.error_code.into_inner();
+            let code = web_transport_quinn::proto::error_from_http3(wire)
+                .or_else(|| u32::try_from(wire).ok())?;
+            Some((code, String::from_utf8_lossy(&close.reason).into_owned()))
+        }
         _ => None,
     }
 }
@@ -970,5 +982,55 @@ mod queue_tests {
             (0, 0, 7),
             "nothing retained after everything was read"
         );
+    }
+}
+
+#[cfg(test)]
+mod close_mapping_tests {
+    //! UNIT tests of how a received connection-level close is classified (no network). The
+    //! capsule-delivered path and both transport modes are covered over real QUIC in
+    //! `tests/admission_v2.rs`; this one pins the force-close (HTTP/3-mapped CONNECTION_CLOSE) path.
+    use super::*;
+    use moq_transport::session::SessionError;
+    use web_transport::quinn::SessionError as QuinnSession;
+
+    fn app_closed(wire: u64, reason: &str) -> SessionError {
+        SessionError::WebTransport(web_transport::Error::Session(
+            QuinnSession::ConnectionError(quinn::ConnectionError::ApplicationClosed(
+                quinn::ApplicationClose {
+                    error_code: quinn::VarInt::from_u64(wire).unwrap(),
+                    reason: Bytes::from(reason.to_string()),
+                },
+            )),
+        ))
+    }
+
+    #[test]
+    fn http3_mapped_and_raw_codes_classify_identically() {
+        for code in [0x4144u32, 0x4146, 0x4147] {
+            let mapped = web_transport_quinn::proto::error_to_http3(code);
+            for wire in [mapped, u64::from(code)] {
+                let (c, r) = peer_close(&app_closed(wire, "hm-admission/revoked")).unwrap();
+                assert_eq!(
+                    (c, r.as_str()),
+                    (code, "hm-admission/revoked"),
+                    "wire {wire:#x}"
+                );
+            }
+        }
+        assert!(matches!(
+            classify_close(&app_closed(
+                web_transport_quinn::proto::error_to_http3(0x4144),
+                "hm-admission/revoked"
+            )),
+            Some(Close::Refused(RefusalReason::Revoked))
+        ));
+        assert!(matches!(
+            classify_close(&app_closed(
+                web_transport_quinn::proto::error_to_http3(0x4147),
+                "hm-admission/policy-changed"
+            )),
+            Some(Close::Retryable(0x4147, _))
+        ));
     }
 }

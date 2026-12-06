@@ -818,3 +818,30 @@ async fn cancel_during_inflight_renewal_prevents_resurrection() {
         .unwrap();
     assert_eq!(resolved.state, SessionState::Ended);
 }
+
+/// `set_allowed` updates the durable-record list and the ENFORCED policy under one lock: after
+/// racing writers, the two always agree.
+#[tokio::test]
+async fn concurrent_set_allowed_keeps_record_and_enforced_policy_consistent() {
+    let cfg = fast_cfg("race", Duration::from_secs(5));
+    let sharer = Arc::new(Sharer::bind_with_allowed(&cfg, "alice".into(), vec![]).unwrap());
+    let handles: Vec<_> = (0..4)
+        .map(|t| {
+            let s = sharer.clone();
+            std::thread::spawn(move || {
+                for i in 0..300 {
+                    s.set_allowed(vec![format!("agent-{t}-{i}")]);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let record = sharer.allowed().unwrap();
+    let enforced = sharer.access_control().unwrap().policy();
+    assert_eq!(
+        enforced,
+        holochain_moq_realtime::AccessPolicy::private(record)
+    );
+}

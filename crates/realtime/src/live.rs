@@ -39,7 +39,7 @@
 
 use crate::{
     access::AccessControl,
-    admission::{admit_v2, looks_like_proof, Refusal, RefusalReason},
+    admission::{admit_v2, looks_like_proof, Refusal, RefusalReason, PROOF_V2_LEN},
     media::{MediaObject, MediaPublication},
     quic_transport::{self, PreAdmissionLimits, ServerEndpoint},
     recovery::{decode_request, KeyframeRequests, CONTROL_NAMESPACE, CONTROL_TRACK},
@@ -285,7 +285,7 @@ impl MoqLivePublication {
                             drop(session);
                             continue;
                         }
-                        tracing::info!(peer = %remote, "accepted QUIC connection");
+                        tracing::debug!(peer = %remote, "accepted QUIC connection");
                         let ctx = SessionCtx {
                             session,
                             transport,
@@ -578,7 +578,14 @@ async fn refuse(
     waiter: &web_transport::Session,
     refusal: Refusal,
 ) {
+    // Close and return AT ONCE: the caller leaves its select (dropping `session.run()`, which
+    // stops reading the peer) and only then waits for the close to flush (`flush_close`).
+    let _ = waiter;
     closer.close(refusal.close_code(), refusal.close_reason());
+}
+
+/// Give a close a moment to reach the peer, after the session's reading has been dropped.
+async fn flush_close(waiter: &web_transport::Session) {
     let _ = tokio::time::timeout(CLOSE_FLUSH, waiter.closed()).await;
 }
 
@@ -662,10 +669,7 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
                 };
                 let first = tokio::time::timeout_at(deadline, async {
                     let mut ct = open_control(sub).await?;
-                    let object = ct
-                        .next_object()
-                        .await?
-                        .context("the control track ended before a proof arrived")?;
+                    let object = ct.first_proof(PROOF_V2_LEN).await?;
                     Ok::<_, anyhow::Error>((ct, object))
                 })
                 .await;
@@ -723,6 +727,7 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
             quic_transport::ADMITTED_STREAMS,
             quic_transport::ADMITTED_STREAMS,
         );
+        closer.raise_receive_limits();
 
         tokio::select! {
             biased;
@@ -742,10 +747,22 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
             } => unreachable!(),
         }
     };
-    tokio::select! {
-        res = moq_session.run() => res.context("session error"),
+    // `closer.close` (revocation, policy change, refusal) cancels at once: media and control
+    // serving stop immediately instead of waiting for the QUIC connection to die.
+    // `run` is kept ALIVE but un-polled once we leave the select: the peer stops being read (flow
+    // control throttles it) yet its streams are not reset, so the close we just sent reaches it
+    // as a clean application close instead of a decode error.
+    let mut run = Box::pin(moq_session.run());
+    let res = tokio::select! {
+        res = &mut run => res.context("session error"),
         res = work => res,
+        _ = closer.cancelled() => Ok(()),
+    };
+    if closer.is_closing() {
+        flush_close(&waiter).await;
     }
+    drop(run);
+    res
 }
 
 /// A subscription to the peer's reverse control track, kept open from admission (private
@@ -800,41 +817,98 @@ async fn open_control(subscriber: &mut Subscriber) -> Result<ControlTrack> {
     bail!("could not subscribe to the peer's reverse control track")
 }
 
+/// Largest control object accepted after admission (a keyframe request is 10 bytes).
+const MAX_CONTROL_OBJECT_BYTES: usize = 1024;
+
+/// A control object declared (or found) larger than the bound for its phase.
+#[derive(Debug, thiserror::Error)]
+#[error("control object exceeds its size bound")]
+struct ControlObjectTooLarge;
+
+/// A second control group arrived before the single pre-admission proof was complete.
+#[derive(Debug, thiserror::Error)]
+#[error("extra control group before admission")]
+struct ExtraControlGroup;
+
 impl ControlTrack {
-    /// The next object on the control track, across groups; `None` once the track ended.
-    async fn next_object(&mut self) -> Result<Option<Bytes>> {
-        self.objects.next_object().await
+    /// The first (and only pre-admission) control object, bounded by `max` bytes: the object's
+    /// DECLARED size is checked before any chunk is read, chunks are counted against `max`, and a
+    /// second control group appearing while the proof is incomplete ends the attempt. Nothing
+    /// larger than `max` is ever concatenated by this code.
+    ///
+    /// What is NOT bounded here: `moq-transport`'s stream task copies bytes of an in-flight object
+    /// into its own chunk list as they arrive, independent of this reader. The bound on that is
+    /// the transport's small pre-admission receive window plus the immediate close that follows
+    /// the refusal (the object-size header arrives before the body, so a declared-oversize object
+    /// is refused on its header), and the admission deadline for a peer that never finishes.
+    async fn first_proof(&mut self, max: usize) -> Result<Bytes> {
+        self.objects.first_proof(max).await
     }
 }
 
+async fn read_bounded(group: &mut SubgroupReader, max: usize) -> Result<Option<Bytes>> {
+    let Some(mut object) = group.next().await.context("reading a control object")? else {
+        return Ok(None);
+    };
+    if object.size > max {
+        return Err(ControlObjectTooLarge.into());
+    }
+    let mut out = Vec::with_capacity(object.size.min(max));
+    while let Some(chunk) = object.read().await.context("reading a control chunk")? {
+        if out.len() + chunk.len() > max {
+            return Err(ControlObjectTooLarge.into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Some(Bytes::from(out)))
+}
+
 impl ControlObjects {
-    async fn next_object(&mut self) -> Result<Option<Bytes>> {
+    async fn ensure_groups(&mut self) -> Result<&mut SubgroupsReader> {
+        if self.groups.is_none() {
+            let reader = self
+                .reader
+                .take()
+                .context("control track already consumed")?;
+            let TrackReaderMode::Subgroups(groups) = reader
+                .mode()
+                .await
+                .context("failed to get the control track's mode")?
+            else {
+                bail!("control track was not delivered as subgroups");
+            };
+            self.groups = Some(groups);
+        }
+        Ok(self.groups.as_mut().expect("set above"))
+    }
+
+    async fn first_proof(&mut self, max: usize) -> Result<Bytes> {
+        let groups = self.ensure_groups().await?;
+        let mut group = groups
+            .next()
+            .await
+            .context("reading a control group")?
+            .context("the control track ended before a proof arrived")?;
+        let object = {
+            let read = read_bounded(&mut group, max);
+            tokio::select! {
+                r = read => r?.context("the control group ended before a proof arrived")?,
+                _ = groups.next() => return Err(ExtraControlGroup.into()),
+            }
+        };
+        self.current = Some(group);
+        Ok(object)
+    }
+
+    async fn next_bounded(&mut self, max: usize) -> Result<Option<Bytes>> {
         loop {
             if let Some(group) = self.current.as_mut() {
-                match group
-                    .read_next()
-                    .await
-                    .context("reading a control object")?
-                {
+                match read_bounded(group, max).await? {
                     Some(object) => return Ok(Some(object)),
                     None => self.current = None,
                 }
             }
-            if self.groups.is_none() {
-                let reader = self
-                    .reader
-                    .take()
-                    .context("control track already consumed")?;
-                let TrackReaderMode::Subgroups(groups) = reader
-                    .mode()
-                    .await
-                    .context("failed to get the control track's mode")?
-                else {
-                    bail!("control track was not delivered as subgroups");
-                };
-                self.groups = Some(groups);
-            }
-            let groups = self.groups.as_mut().expect("set above");
+            let groups = self.ensure_groups().await?;
             match groups.next().await.context("reading a control group")? {
                 Some(group) => self.current = Some(group),
                 None => return Ok(None),
@@ -858,7 +932,7 @@ async fn serve_control(control: ControlTrack, hub: KeyframeRequests) {
     let _in_use = hub.control_session();
     let read = async {
         let mut last: Option<std::time::Instant> = None;
-        while let Ok(Some(object)) = objects.next_object().await {
+        while let Ok(Some(object)) = objects.next_bounded(MAX_CONTROL_OBJECT_BYTES).await {
             if looks_like_proof(&object) {
                 tracing::debug!("ignoring an admission proof received after admission");
                 continue;

@@ -193,7 +193,7 @@ impl WatchingState {
         match err {
             WatchError::SessionExpired { .. } => Some(Self::Expired),
             // Stage 15.2: the publisher's own admission check refused this viewer.
-            WatchError::Unauthorized => Some(Self::Unauthorized),
+            WatchError::Unauthorized | WatchError::IdentityRequired(_) => Some(Self::Unauthorized),
             WatchError::Discovery(_)
             | WatchError::SessionNotFound(_)
             | WatchError::SessionNotLive { .. }
@@ -210,7 +210,7 @@ pub fn classify_watch_error(err: &WatchError) -> &'static str {
     use holochain_moq_av_reconnect::AvReconnectError;
     use holochain_moq_node::ReconnectError;
     match err {
-        WatchError::Unauthorized => "unauthorized",
+        WatchError::Unauthorized | WatchError::IdentityRequired(_) => "unauthorized",
         WatchError::SessionExpired { .. } => "expired",
         WatchError::SessionNotLive { .. } => "ended",
         WatchError::SessionNotFound(_) => "not_found",

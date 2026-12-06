@@ -1159,3 +1159,136 @@ async fn zero_holochain_calls_after_admission() {
         .finish(Duration::from_millis(50))
         .await;
 }
+
+// ------------------------------------------------------------------------------------------
+// Non-cooperative viewer: cancellation reaches the per-session tasks
+// ------------------------------------------------------------------------------------------
+
+async fn noncooperative(scheme: &str) {
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let p = bind_private_with(
+        &format!("noncoop-{scheme}"),
+        session,
+        &alice,
+        vec![bob.clone()],
+        lim(3000),
+    );
+    let (addr, pin, access) = (p.addr, p.identity, p.access.clone());
+    let (stop, sender) = spawn_sender(p.publication, Duration::from_millis(10));
+    let mut raw = RawViewer::connect(&format!("{scheme}://{addr}"), pin)
+        .await
+        .unwrap();
+    let proof = holochain_moq_realtime::present_proof(
+        &raw.pinned,
+        Some(&pin),
+        session,
+        &identity(bk, bob.clone()),
+    )
+    .await
+    .unwrap();
+    raw.send_control(proof.into_bytes());
+    raw.announce_control();
+    wait_until("bob admitted", || {
+        access.admitted_agents() == vec![bob.clone()]
+    })
+    .await;
+    let mut arrivals = raw.stream_media("alice", "t").await.unwrap();
+    assert!(timeout(T, arrivals.recv()).await.unwrap().is_some());
+
+    // The viewer never reacts to the close: it keeps reading whatever still reaches it.
+    let t0 = Instant::now();
+    access.set_policy(AccessPolicy::private([]));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut late = 0;
+    while let Ok(at) = arrivals.try_recv() {
+        if at > t0 + Duration::from_secs(1) {
+            late += 1;
+        }
+    }
+    assert_eq!(
+        late, 0,
+        "{scheme}: media reached a revoked viewer more than 1 s after revocation"
+    );
+    let _ = stop.send(());
+    sender
+        .await
+        .unwrap()
+        .finish(Duration::from_millis(50))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_noncooperative_viewer_webtransport() {
+    noncooperative("https").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_noncooperative_viewer_raw_quic() {
+    noncooperative("moqt").await;
+}
+
+// ------------------------------------------------------------------------------------------
+// The admission deadline INCLUDES the viewer's signing time
+// ------------------------------------------------------------------------------------------
+
+fn delayed(id: AdmissionIdentity, by: Duration) -> AdmissionIdentity {
+    let inner = id.signer.clone();
+    let s: holochain_moq_realtime::AdmissionSigner = Arc::new(move |sid, ch| {
+        let fut = inner(sid, ch);
+        Box::pin(async move {
+            tokio::time::sleep(by).await;
+            fut.await
+        })
+    });
+    AdmissionIdentity::new(id.agent, s)
+}
+
+/// The publisher's deadline (here 3 s; 5 s in production) runs from the incoming connection, so a
+/// signer (a conductor zome call in production) that takes longer than the deadline minus the
+/// connection setup loses the race and is closed with the RETRYABLE `0x4146`; one inside it wins.
+#[tokio::test(flavor = "multi_thread")]
+async fn admission_deadline_includes_signing_latency() {
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let mut p = bind_private_with("slowsign", session, &alice, vec![bob.clone()], lim(3000));
+    p.publication
+        .send(Bytes::from_static(b"media-x"))
+        .await
+        .unwrap();
+    let (addr, pin) = (p.addr, p.identity);
+    let mut ok = try_join(
+        addr,
+        pin,
+        session,
+        Some(delayed(
+            identity(bk.clone(), bob.clone()),
+            Duration::from_millis(1500),
+        )),
+    )
+    .await
+    .unwrap();
+    assert!(is_media(
+        &timeout(T, ok.recv()).await.unwrap().unwrap().unwrap()
+    ));
+
+    let started = Instant::now();
+    let err = refusal_of(
+        try_join(
+            addr,
+            pin,
+            session,
+            Some(delayed(identity(bk, bob), Duration::from_millis(4500))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(retryable_admission_code(&err), Some(0x4146), "{err:#}");
+    assert!(is_transport_lost(&err));
+    assert!(
+        started.elapsed() < Duration::from_millis(4400),
+        "closed at the deadline, not after signing"
+    );
+}

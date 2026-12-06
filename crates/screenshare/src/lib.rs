@@ -250,12 +250,26 @@ impl Sharer {
     pub fn set_allowed(&self, allowed: Vec<AgentPubKeyB64>) -> bool {
         match (&self.allowed, &self.access) {
             (Some(cache), Some(access)) => {
-                *cache.lock().unwrap() = allowed.clone();
+                // ONE lock covers both the durable-record list and the enforced policy, so
+                // concurrent callers can never leave the two disagreeing.
+                let mut guard = cache.lock().unwrap();
+                *guard = allowed.clone();
                 access.set_policy(AccessPolicy::private(allowed));
+                drop(guard);
                 true
             }
             _ => false,
         }
+    }
+
+    /// The current durable-record allow-list (`None` for a public session).
+    pub fn allowed(&self) -> Option<Vec<AgentPubKeyB64>> {
+        self.allowed.as_ref().map(|c| c.lock().unwrap().clone())
+    }
+
+    /// The enforcement registry of a private session (`None` for a public one).
+    pub fn access_control(&self) -> Option<AccessControl> {
+        self.access.clone()
     }
 
     /// A view of the publication's connection state: how many viewers are connected
@@ -505,6 +519,11 @@ pub enum WatchError {
     /// failure. See `holochain_moq_realtime::is_admission_refused`.
     #[error("not authorized: the publisher refused this agent's admission to the session")]
     Unauthorized,
+    /// The session record says the session is private (`allowed` is set) but this viewer has no
+    /// admission identity to prove (`admission_proof` is `None`). Local and terminal: nothing is
+    /// dialled, because the publisher would only close the connection at its admission deadline.
+    #[error("session {0} is private: this viewer has no admission identity (Holochain agent signer) to present, so it cannot join")]
+    IdentityRequired(SessionId),
     #[error(transparent)]
     Session(#[from] AvReconnectError),
 }
@@ -522,6 +541,7 @@ impl WatchError {
             WatchError::SessionNotLive { .. }
             | WatchError::SessionExpired { .. }
             | WatchError::Unauthorized
+            | WatchError::IdentityRequired(_)
             | WatchError::Session(_) => false,
         }
     }
@@ -943,6 +963,9 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
     };
     let (publisher, stream, admission, session_ended, is_private) =
         build_watch_plan(&node, id, &clock, &probe, session);
+    if is_private && admission_proof.is_none() {
+        return Err(WatchError::IdentityRequired(*id));
+    }
     probe(
         "watch.session_selected",
         Some(if is_private { "private" } else { "public" }.to_string()),

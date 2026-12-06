@@ -19,7 +19,7 @@
 
 use crate::admission::{Refusal, RefusalReason};
 use crate::quic_transport::SessionCloser;
-use holochain_moq_protocol::{AgentPubKeyB64, SessionId};
+use holochain_moq_protocol::{agent_verifying_key, AgentPubKeyB64, SessionId};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -63,8 +63,32 @@ pub enum SessionKind {
     Admitted(AgentPubKeyB64),
 }
 
+/// Canonical identity for comparisons: the raw 32-byte key, so two text encodings of one agent
+/// (e.g. different 4-byte location suffixes) are the same agent. Text that does not parse as an
+/// agent key can only ever match itself (never another agent).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Raw([u8; 32]),
+    Opaque(String),
+}
+
+fn canon(agent: &AgentPubKeyB64) -> Key {
+    match agent_verifying_key(agent) {
+        Ok(k) => Key::Raw(*k.as_bytes()),
+        Err(_) => Key::Opaque(agent.clone()),
+    }
+}
+
+fn resolve(policy: &AccessPolicy) -> Option<BTreeSet<Key>> {
+    match policy {
+        AccessPolicy::Public => None,
+        AccessPolicy::Private(set) => Some(set.iter().map(canon).collect()),
+    }
+}
+
 struct Entry {
     kind: SessionKind,
+    key: Key,
     epoch: u64,
     closer: Arc<dyn Closer>,
 }
@@ -72,12 +96,15 @@ struct Entry {
 struct RegistryState {
     epoch: u64,
     policy: AccessPolicy,
+    /// `policy` with agents canonicalised (`None` = public).
+    resolved: Option<BTreeSet<Key>>,
     sessions: HashMap<u64, Entry>,
 }
 
 struct Inner {
     session_id: SessionId,
     self_agent: AgentPubKeyB64,
+    self_key: Key,
     state: Mutex<RegistryState>,
 }
 
@@ -90,9 +117,11 @@ impl AccessControl {
     pub fn new(session_id: SessionId, self_agent: AgentPubKeyB64, policy: AccessPolicy) -> Self {
         Self(Arc::new(Inner {
             session_id,
+            self_key: canon(&self_agent),
             self_agent,
             state: Mutex::new(RegistryState {
                 epoch: 0,
+                resolved: resolve(&policy),
                 policy,
                 sessions: HashMap::new(),
             }),
@@ -160,11 +189,12 @@ impl AccessControl {
         let (epoch, to_close) = {
             let mut st = self.0.state.lock().unwrap();
             st.epoch += 1;
+            st.resolved = resolve(&policy);
             st.policy = policy;
             let failing: Vec<u64> = st
                 .sessions
                 .iter()
-                .filter(|(_, e)| !Self::entry_allowed(&self.0.self_agent, &st.policy, &e.kind))
+                .filter(|(_, e)| !Self::entry_allowed(&self.0.self_key, &st.resolved, e))
                 .map(|(k, _)| *k)
                 .collect();
             let mut closers = Vec::with_capacity(failing.len());
@@ -185,17 +215,11 @@ impl AccessControl {
         epoch
     }
 
-    fn entry_allowed(
-        self_agent: &AgentPubKeyB64,
-        policy: &AccessPolicy,
-        kind: &SessionKind,
-    ) -> bool {
-        match (policy, kind) {
-            (AccessPolicy::Public, _) => true,
-            (AccessPolicy::Private(_), SessionKind::PublicViewer) => false,
-            (AccessPolicy::Private(set), SessionKind::Admitted(a)) => {
-                a == self_agent || set.contains(a)
-            }
+    fn entry_allowed(self_key: &Key, resolved: &Option<BTreeSet<Key>>, e: &Entry) -> bool {
+        match (resolved, &e.kind) {
+            (None, _) => true,
+            (Some(_), SessionKind::PublicViewer) => false,
+            (Some(set), SessionKind::Admitted(_)) => &e.key == self_key || set.contains(&e.key),
         }
     }
 
@@ -216,6 +240,7 @@ impl AccessControl {
             conn_seq,
             Entry {
                 kind: SessionKind::PublicViewer,
+                key: Key::Opaque(String::new()),
                 epoch,
                 closer,
             },
@@ -237,19 +262,17 @@ impl AccessControl {
         closer: Arc<dyn Closer>,
     ) -> Result<RegisteredSession, RefusalReason> {
         let mut st = self.0.state.lock().unwrap();
-        let kind = SessionKind::Admitted(agent);
-        if !Self::entry_allowed(&self.0.self_agent, &st.policy, &kind) {
+        let entry = Entry {
+            key: canon(&agent),
+            kind: SessionKind::Admitted(agent),
+            epoch: st.epoch,
+            closer,
+        };
+        if !Self::entry_allowed(&self.0.self_key, &st.resolved, &entry) {
             return Err(RefusalReason::NotAllowed);
         }
         let epoch = st.epoch;
-        st.sessions.insert(
-            conn_seq,
-            Entry {
-                kind,
-                epoch,
-                closer,
-            },
-        );
+        st.sessions.insert(conn_seq, entry);
         Ok(RegisteredSession {
             access: self.clone(),
             conn_seq,
@@ -262,7 +285,7 @@ impl AccessControl {
         let st = self.0.state.lock().unwrap();
         st.sessions
             .values()
-            .all(|e| Self::entry_allowed(&self.0.self_agent, &st.policy, &e.kind))
+            .all(|e| Self::entry_allowed(&self.0.self_key, &st.resolved, e))
     }
 
     fn unregister(&self, conn_seq: u64) {
@@ -398,6 +421,45 @@ mod tests {
             .register_admitted(3, "self".into(), Arc::new(Rec::default()))
             .unwrap();
         assert_eq!(a.registered_count(), 1);
+    }
+
+    fn alt_encoding(agent: &str) -> String {
+        // Same 32-byte key, different 4-byte location suffix.
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let mut raw = URL_SAFE_NO_PAD.decode(&agent[1..]).unwrap();
+        let n = raw.len();
+        raw[n - 4..].copy_from_slice(&[1, 2, 3, 4]);
+        format!("u{}", URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    fn real_agent(seed: u8) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let k = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let mut raw = vec![0x84, 0x20, 0x24];
+        raw.extend_from_slice(k.verifying_key().as_bytes());
+        raw.extend_from_slice(&[0; 4]);
+        format!("u{}", URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    #[test]
+    fn two_encodings_of_one_key_are_one_agent_for_allow_revoke_and_self() {
+        let (a, b) = (real_agent(7), alt_encoding(&real_agent(7)));
+        assert_ne!(a, b);
+        // allowed under one encoding, presented under the other
+        let ac = ac(set(&[&a]));
+        let rec = Arc::new(Rec::default());
+        let _r = ac.register_admitted(1, b.clone(), rec.clone()).unwrap();
+        // removing it under a third spelling/another form revokes the session
+        ac.set_policy(set(&[&real_agent(8)]));
+        assert_eq!(
+            *rec.0.lock().unwrap(),
+            vec![(0x4144, "hm-admission/revoked")]
+        );
+        // the publisher's own agent is matched canonically too
+        let own = AccessControl::new(sid(), a.clone(), set(&[]));
+        assert!(own
+            .register_admitted(2, b, Arc::new(Rec::default()))
+            .is_ok());
     }
 
     #[test]

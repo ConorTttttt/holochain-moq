@@ -377,6 +377,40 @@ impl RawViewer {
         .map_err(|_| anyhow::anyhow!("timed out"))?
     }
 
+    /// Subscribe to `namespace`/`track` (after the publisher announces it) and report the arrival
+    /// time of every object, until the stream ends.
+    pub async fn stream_media(
+        &mut self,
+        namespace: &str,
+        track: &str,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<std::time::Instant>> {
+        let mut announced = timeout(T, self.subscriber.published_namespace())
+            .await?
+            .context("no namespace announced")?;
+        announced.ok()?;
+        let (writer, reader) =
+            serve::Track::new(TrackNamespace::from_utf8_path(namespace), track).produce();
+        let mut sub = self.subscriber.clone();
+        tokio::spawn(async move {
+            let _held = announced;
+            let _ = sub.subscribe(writer).await;
+        });
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let Ok(TrackReaderMode::Subgroups(mut groups)) = reader.mode().await else {
+                return;
+            };
+            while let Ok(Some(mut g)) = groups.next().await {
+                while let Ok(Some(_)) = g.read_next().await {
+                    if tx.send(std::time::Instant::now()).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+
     /// The (code, reason) the publisher closed this connection with, if it did within `within`.
     pub async fn closed_within(&self, within: Duration) -> Option<(u32, String)> {
         let err = timeout(within, self.pinned.session.closed()).await.ok()?;

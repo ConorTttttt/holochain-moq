@@ -171,8 +171,9 @@ async fn main() -> Result<()> {
     let mut app = App::starting(RealtimeNode::new(directory)).with_admission_identity(identity);
     app.connect().await.context("loading the local identity")?;
     let bi = build_info::build_info();
+    // The agent key is identity data: debug level only (R14).
+    tracing::debug!(agent = %app.agent().await?, "local identity loaded");
     tracing::info!(
-        agent = %app.agent().await?,
         version = bi.version,
         git_sha = bi.git_short_sha,
         dirty = ?bi.dirty,

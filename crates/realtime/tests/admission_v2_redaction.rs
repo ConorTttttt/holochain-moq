@@ -125,6 +125,25 @@ async fn redaction_debug_and_logs() {
         p.publication.access_control()
     ));
 
+    // A peer that closes with an UNKNOWN code and arbitrary reason text: the text must not be
+    // echoed into the viewer's error or any log.
+    {
+        let mut obs = Observer::spawn(Duration::from_secs(2), Some((0x1234, "peer-secret-text")));
+        let url: url::Url = format!("https://{}", obs.addr).parse().unwrap();
+        use holochain_moq_realtime::SubscribeTransport;
+        let mut node = holochain_moq_realtime::MoqSubscribeNode::new_with_pinned_identity(
+            url,
+            "alice",
+            obs.identity,
+        )
+        .unwrap()
+        .with_admission_proof(session, recording(bk.clone(), bob.clone()));
+        node.connect().await.unwrap();
+        let e = refusal_of(node.subscribe("t").await).await;
+        texts.push(format!("{e:#} {e:?}"));
+        let _ = obs.first_object.take();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let logs = String::from_utf8_lossy(&cap.0.lock().unwrap()).into_owned();
     assert!(
         logs.contains("possible_forwarding") || logs.len() > 100,
@@ -157,4 +176,14 @@ async fn redaction_debug_and_logs() {
         "full certificate fingerprint logged"
     );
     assert!(!all.contains("exporter="), "an exporter field was logged");
+    assert!(
+        !all.contains("peer-secret-text"),
+        "a peer close reason was echoed"
+    );
+    // Per-connection and identity lines are not info-level.
+    assert!(
+        !all.lines()
+            .any(|l| l.contains("info") && l.contains("accepted quic connection")),
+        "per-connection info log"
+    );
 }
