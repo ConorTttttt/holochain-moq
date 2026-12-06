@@ -41,7 +41,7 @@ use crate::{
     access::AccessControl,
     admission::{admit_v2, looks_like_proof, Refusal, RefusalReason, PROOF_V2_LEN},
     media::{MediaObject, MediaPublication},
-    quic_transport::{self, PreAdmissionLimits, ServerEndpoint},
+    quic_transport::{self, PreAdmissionLimits, ServerEndpoint, TransportCountersHandle},
     recovery::{decode_request, KeyframeRequests, CONTROL_NAMESPACE, CONTROL_TRACK},
     stats::{PublicationStats, PublishCounters},
     transport::Publication,
@@ -61,7 +61,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -101,6 +101,8 @@ pub struct MoqLivePublication {
     _tracks_writer: TracksWriter,
     _tracks_reader: TracksReader,
     sessions: Arc<AtomicUsize>,
+    accepted_total: Arc<AtomicU64>,
+    transport: TransportCountersHandle,
     counters: Arc<PublishCounters>,
     keyframe_requests: KeyframeRequests,
     access: Option<AccessControl>,
@@ -241,10 +243,13 @@ impl MoqLivePublication {
         let subgroups = track_writer.subgroups().context("track already claimed")?;
 
         let sessions = Arc::new(AtomicUsize::new(0));
+        let accepted_total = Arc::new(AtomicU64::new(0));
+        let transport = server.counters_handle();
         let (control, mut control_rx) = oneshot::channel::<oneshot::Sender<()>>();
         let accept_reader = tracks_reader.clone();
         let hub = keyframe_requests.clone();
         let accept_sessions = sessions.clone();
+        let task_accepted = accepted_total.clone();
         let task_access = access.clone();
         let accept_task = tokio::spawn(async move {
             let mut tasks: JoinSet<()> = JoinSet::new();
@@ -299,6 +304,7 @@ impl MoqLivePublication {
                             hub: hub.clone(),
                             access: task_access.clone(),
                         };
+                        task_accepted.fetch_add(1, Ordering::SeqCst);
                         let guard = SessionGuard::new(accept_sessions.clone());
                         tasks.spawn(async move {
                             let _guard = guard;
@@ -329,6 +335,8 @@ impl MoqLivePublication {
             _tracks_writer: tracks_writer,
             _tracks_reader: tracks_reader,
             sessions,
+            accepted_total,
+            transport,
             counters: Arc::new(PublishCounters::default()),
             keyframe_requests,
             access,
@@ -358,6 +366,8 @@ impl MoqLivePublication {
     pub fn stats(&self) -> LiveStats {
         LiveStats {
             sessions: self.sessions.clone(),
+            accepted_total: self.accepted_total.clone(),
+            transport: self.transport.clone(),
             counters: self.counters.clone(),
         }
     }
@@ -398,6 +408,8 @@ impl MoqLivePublication {
             _tracks_writer,
             _tracks_reader,
             sessions: _,
+            accepted_total: _,
+            transport: _,
             counters: _,
             keyframe_requests: _,
             access: _,
@@ -449,10 +461,23 @@ const SESSION_DRAIN: std::time::Duration = std::time::Duration::from_millis(500)
 #[derive(Clone)]
 pub struct LiveStats {
     sessions: Arc<AtomicUsize>,
+    accepted_total: Arc<AtomicU64>,
+    transport: TransportCountersHandle,
     counters: Arc<PublishCounters>,
 }
 
 impl LiveStats {
+    /// Sessions accepted over the publication's whole life (cumulative; a session counts when it
+    /// passed the transport's limits and got a session task, whatever happened to it afterwards).
+    pub fn accepted_total(&self) -> u64 {
+        self.accepted_total.load(Ordering::SeqCst)
+    }
+
+    /// The transport's refusal counters (pool, per-source, reserve ...) for this publication.
+    pub fn transport_counters(&self) -> &crate::quic_transport::TransportCounters {
+        self.transport.get()
+    }
+
     /// Subscriber sessions currently connected (a session may not have
     /// subscribed to the track yet).
     pub fn session_count(&self) -> usize {

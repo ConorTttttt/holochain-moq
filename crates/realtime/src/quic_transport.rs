@@ -797,6 +797,16 @@ struct LimiterState {
     admitted_by_v4_24: HashMap<[u8; 3], usize>,
 }
 
+/// A cloneable owned view of an endpoint's [`TransportCounters`].
+#[derive(Clone)]
+pub struct TransportCountersHandle(Arc<Limiter>);
+
+impl TransportCountersHandle {
+    pub fn get(&self) -> &TransportCounters {
+        &self.0.counters
+    }
+}
+
 /// Observable counters (no peer data). One counter per refusal reason.
 #[derive(Debug, Default)]
 pub struct TransportCounters {
@@ -1498,6 +1508,11 @@ impl ServerEndpoint {
                 }
             }
         }
+    }
+
+    /// An owned handle on the counters (outlives the endpoint handle; for stats views).
+    pub fn counters_handle(&self) -> TransportCountersHandle {
+        TransportCountersHandle(self.shared.limiter.clone())
     }
 
     /// Counters for refusals / retries / deadline closes.

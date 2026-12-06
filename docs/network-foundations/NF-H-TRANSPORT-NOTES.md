@@ -221,3 +221,36 @@ these figures are debug-build numbers.
 * **Admission age.** See `AUDIOVISUAL-INTEGRATION-HANDOFF.md`: a renewal replacement is exempt from the first-session
   reserve when a same-source predecessor is registered; each predecessor is consumed by exactly one replacement; the
   overlap counter counts only after the pool admitted the session.
+
+### 3.6A fix pass 3
+* **M-1 subgroup cap.** Each subgroup of a subscription costs a task, a channel and a retained reader even when it is
+  EMPTY (which costs nothing against the byte/object budget). `ReceiveLimits::max_subscription_subgroups` (default 64)
+  caps the feeds that are open or not yet delivered; exceeding it is a distinct `ReceiveLimitExceeded`
+  (`subscription subgroups`). Test: a stalled front subgroup plus an endless supply of empty subgroups breaches and the
+  feed count never exceeds the cap (`subscribe::budget_tests`).
+* **L-4 budget defaults.** The per-subscription budget is now 64 MiB / 20 000 objects (equal to the per-group ceilings,
+  was 128 MiB / 40 000). Basis: the earlier MEASURED worst cases - about 2.4 x the payload for big objects (64 MiB ->
+  about 150 MiB) and about 2.2 KiB per small object (20 000 -> about 44 MiB). Not re-measured for the concurrent reader.
+* **M-2 renewal exemption is bounded in time.** CORRECTION of the earlier statement that the overlap is "not
+  indefinite because predecessors expire": nothing tied the exemption to a predecessor that actually went away. Now,
+  when a replacement is CONFIRMED (admitted by the pool), the server closes the predecessor it replaced `0x4145` after
+  `min(30 s, the predecessor's remaining age)` whether or not the client drops it; the close is cancelled if the
+  replacement goes away first (the predecessor is still needed). A predecessor already scheduled to close, or already
+  consumed, can no longer be taken. So chained renewals cannot accumulate pool slots (test
+  `chained_renewals_cannot_fill_the_reserve_because_the_server_closes_predecessors`), and a client that never drops
+  anything cannot hold more than the per-agent cap for longer than the grace.
+* **L-2.** The registry compares sources exactly like the limiter (`SourceKey`: IPv4-mapped IPv6 is IPv4, IPv6 by /64).
+* **Aggregate reserve cap trade-off (accepted).** The reserve admits a newcomer only if its /24 or /48 holds fewer than
+  4 admitted sessions. Behind CGNAT, or inside one large organisation sharing a /24, a legitimate NEW user can therefore
+  be refused once the pool is inside the reserve and the block already holds 4 sessions. Accepted: the reserve is the last
+  12.5% of a nearly full pool, and the alternative (no aggregate check) lets one /48 drain it.
+* **M-3 gate scope and the signing limiter.** The reconnect close gate (backoff 1 s doubling to 60 s, reset by a session
+  that lived 10 s) now applies to ANY session that presented a proof and ended before proving healthy, whatever the close
+  code (including code 0 or a dropped connection). The 100 ms signing spacing lives in `admission::present_proof`, just
+  before the signer call, keyed by (publisher certificate fingerprint, session id) in a process-global table; it delays
+  signatures only (it is reached after QUIC and MoQ setup succeeded, once per connection) and does not limit redials; the
+  gate does.
+* **L-3 / L-5.** The breach is latched before the connection is closed, so `recv()` cannot report a breach as a plain
+  loss. `LiveStats::accepted_total()` (cumulative accepted sessions) and `LiveStats::transport_counters()` expose the
+  numbers the tests assert on. `AccessControl::peak_admitted()` is a high-water mark of REGISTRATIONS (it also counts one
+  that the pool refused an instant later), not an exact admitted count.

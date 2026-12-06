@@ -318,9 +318,6 @@ async fn hostile_endless_subgroup_is_cut_by_the_object_and_byte_ceilings() {
     assert!(field(&open, "objects") > 25_000, "{open}");
 }
 
-/// finished) while 60 further subgroups of 1 000 small objects each (all within every per-group
-/// limit) are flooded. Asserted on HEAP (not delivered bytes): without a per-subscription budget the
-/// viewer retains the whole flood (the bypass is real); with it the viewer is closed early.
 /// M3, MEASURED against a moq-transport publisher (the only publisher implementation in this repo):
 /// 60 subgroups are all kept open and each stalls mid-object (30 MiB promised in total). The
 /// viewer's heap barely moves, with or without the per-subscription budget, because

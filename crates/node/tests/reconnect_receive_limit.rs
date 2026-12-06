@@ -88,5 +88,10 @@ async fn a_receive_limit_breach_is_terminal_and_never_loops() {
     // No redial loop: the publisher's session ends and nothing connects again.
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(stats.session_count(), 0, "no new session after the breach");
+    assert_eq!(
+        stats.accepted_total(),
+        1,
+        "the publisher accepted exactly ONE session, ever"
+    );
     assert_eq!(sub.reconnects(), 0);
 }

@@ -146,6 +146,12 @@ impl AdmissionCloseGate {
         self.session_started = Some(at);
     }
 
+    /// How long the current session has lived (zero when none was recorded).
+    pub fn lived(&self, now: tokio::time::Instant) -> Duration {
+        self.session_started
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t))
+    }
+
     /// `Ok(delay)`: reconnect after `delay`. `Err(())`: do not retry (only an age expiry that
     /// recurs within [`EXPIRY_RETRY_FLOOR`] of the new session starting).
     pub fn on_close(&mut self, code: u32, now: tokio::time::Instant) -> Result<Duration, ()> {
@@ -437,8 +443,17 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                 Err(e) if is_transport_lost(&e) => {
                     // An admission-coded close (age expired / overload / policy changed) makes
                     // the next attempt SIGN again: bound how fast and how often that can happen.
-                    if let Some(code) = retryable_admission_code(&e) {
-                        match self.close_gate.on_close(code, tokio::time::Instant::now()) {
+                    // The same gate applies to ANY session that presented a proof and ended before
+                    // it proved healthy, whatever the close code (a hostile publisher can close
+                    // with code 0, or just drop the connection, right after the proof to make
+                    // every redial sign again).
+                    let now = tokio::time::Instant::now();
+                    let code = retryable_admission_code(&e);
+                    let short_proof_session = self.admission_proof.is_some()
+                        && self.close_gate.lived(now) < HEALTHY_SESSION;
+                    if code.is_some() || short_proof_session {
+                        let code = code.unwrap_or(0);
+                        match self.close_gate.on_close(code, now) {
                             Ok(delay) => {
                                 self.session = None;
                                 self.state
@@ -674,6 +689,32 @@ mod tests {
         advance(Duration::from_secs(30)).await;
         let d = g.on_close(0x4146, Instant::now()).unwrap();
         assert!(d <= ADMISSION_CLOSE_MIN_DELAY, "{d:?}");
+    }
+
+    /// M-3: a publisher that closes EVERY session with code 0 right after the proof (or just drops
+    /// the connection) must not make the viewer redial and sign at full speed: the same
+    /// exponential backoff applies whatever the close code. Counted signer calls: one per session.
+    #[tokio::test(start_paused = true)]
+    async fn any_short_proof_session_backs_off_whatever_the_close_code() {
+        use tokio::time::{advance, Instant};
+        let mut g = AdmissionCloseGate::default();
+        let t0 = Instant::now();
+        let mut signer_calls = 1u32; // the first session signed
+        g.session_started(Instant::now());
+        while Instant::now() - t0 < Duration::from_secs(60) {
+            advance(Duration::from_millis(50)).await; // the proof went out, the publisher closed
+            assert!(g.lived(Instant::now()) < HEALTHY_SESSION);
+            let d = g
+                .on_close(0, Instant::now())
+                .expect("code 0 is never terminal");
+            advance(d).await;
+            if Instant::now() - t0 < Duration::from_secs(60) {
+                signer_calls += 1; // the reconnect signs again
+                g.session_started(Instant::now());
+            }
+        }
+        assert!(signer_calls <= 7, "{signer_calls} signer calls in 60 s");
+        assert!(signer_calls >= 5, "and the loop really ran: {signer_calls}");
     }
 
     #[tokio::test(start_paused = true)]

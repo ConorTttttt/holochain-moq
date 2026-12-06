@@ -1058,6 +1058,7 @@ async fn renewal_with_the_pool_at_the_reserve_line_swaps_without_a_gap_and_signs
     )
     .unwrap();
     let addr = publication.local_addr();
+    let stats = publication.stats();
     let task = tokio::spawn(async move {
         let mut i = 0u64;
         loop {
@@ -1110,6 +1111,14 @@ async fn renewal_with_the_pool_at_the_reserve_line_swaps_without_a_gap_and_signs
     assert!(max_gap < Duration::from_millis(500), "max gap {max_gap:?}");
     assert!(sub.swaps() >= 2, "swaps {}", sub.swaps());
     assert_eq!(access.registration_refusals(), 0);
+    assert_eq!(
+        stats
+            .transport_counters()
+            .refused_admitted_reserve
+            .load(Ordering::Relaxed),
+        0,
+        "the reserve never refused the renewal"
+    );
     // One signature per connection: the initial one plus exactly one per swap (no wasted signing).
     assert_eq!(times.lock().unwrap().len() as u32, sub.swaps() + 1);
     assert_eq!(sub.renewal_attempts(), sub.swaps());
@@ -1251,4 +1260,124 @@ async fn cancelled_setup_failed_and_clean_end_are_distinct_latched_outcomes() {
             "a clean end is latched"
         );
     }
+}
+
+/// M-2 (c): chained renewals from ONE source (a client that keeps making replacements and never
+/// drops its predecessors) cannot grow its share of the pool: the SERVER closes every consumed
+/// predecessor `0x4145` after its grace, so the exemption from the first-session reserve never
+/// accumulates. Pool 16 (reserve line 14), 12 other-agent viewers held from the same source.
+#[tokio::test(flavor = "multi_thread")]
+async fn chained_renewals_cannot_fill_the_reserve_because_the_server_closes_predecessors() {
+    let age = Duration::from_millis(1600);
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let (ck, carol) = keypair(3);
+    let dir = temp_dir("chain");
+    let (cert, key, pin) =
+        holochain_moq_realtime::certs::generate_localhost_cert_with_identity(&dir).unwrap();
+    let access = AccessControl::with_max_sessions_per_agent(
+        session,
+        alice,
+        AccessPolicy::private([bob.clone(), carol.clone()]),
+        100,
+    );
+    let mut publication = MoqLivePublication::bind_configured(
+        "127.0.0.1:0".parse().unwrap(),
+        &cert,
+        &key,
+        "alice",
+        "t",
+        Default::default(),
+        Some(access.clone()),
+        holochain_moq_realtime::quic_transport::PreAdmissionLimits {
+            max_admitted_sessions: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = publication.local_addr();
+    let stats = publication.stats();
+    let task = tokio::spawn(async move {
+        let mut i = 0u64;
+        loop {
+            let _ = publication.send(Bytes::from(format!("media-{i}"))).await;
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let mut held = Vec::new();
+    for _ in 0..12 {
+        let mut s = try_join(
+            addr,
+            pin,
+            session,
+            Some(identity(ck.clone(), carol.clone())),
+        )
+        .await
+        .unwrap();
+        assert!(is_media(
+            &timeout(T, s.recv()).await.unwrap().unwrap().unwrap()
+        ));
+        held.push(s);
+    }
+    access.set_max_admission_age(age);
+    // The chain: each link is made when the previous one is in its renewal phase, and NOTHING is
+    // ever dropped by the client.
+    let mut chain = Vec::new();
+    for i in 0..5 {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        let mut s = try_join(addr, pin, session, Some(identity(bk.clone(), bob.clone())))
+            .await
+            .unwrap_or_else(|e| panic!("link {i} refused: {e:#}"));
+        assert!(is_media(
+            &timeout(T, s.recv()).await.unwrap().unwrap().unwrap()
+        ));
+        chain.push(s);
+    }
+    // The server broke every consumed link: at most the last two are still registered, so the
+    // pool holds 12 + at most 2, never the whole chain.
+    wait_until("predecessors closed by the server", || {
+        access
+            .admitted_agents()
+            .iter()
+            .filter(|a| **a == bob)
+            .count()
+            <= 2
+    })
+    .await;
+    assert!(
+        access.peak_admitted() <= 12 + 3,
+        "chain peak {} (12 held + at most 3 bob links at once)",
+        access.peak_admitted()
+    );
+    // Every link but the last ended with the server's 0x4145 (grace or age), none was left open.
+    for (i, s) in chain.iter_mut().enumerate().take(4) {
+        let err = loop {
+            match timeout(Duration::from_secs(4), s.recv()).await {
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => panic!("link {i}: clean end"),
+                Ok(Err(e)) => break e,
+                Err(_) => panic!("link {i} was never closed by the server"),
+            }
+        };
+        assert_eq!(
+            retryable_admission_code(&err),
+            Some(0x4145),
+            "link {i}: {err:#}"
+        );
+    }
+    assert_eq!(
+        stats
+            .transport_counters()
+            .refused_admitted_reserve
+            .load(Ordering::Relaxed),
+        0,
+        "every link was a genuine renewal"
+    );
+    drop(held);
+    drop(chain);
+    task.abort();
 }

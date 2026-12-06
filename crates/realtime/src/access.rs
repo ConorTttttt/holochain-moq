@@ -112,7 +112,13 @@ fn resolve(policy: &AccessPolicy) -> Option<BTreeSet<Key>> {
 struct Entry {
     kind: SessionKind,
     key: Key,
-    source: Option<IpAddr>,
+    /// Normalised exactly like the transport's limiter (v4-mapped addresses are v4, IPv6 is
+    /// compared by /64), so a renewal from the same limiter source counts as a renewal.
+    source: Option<crate::quic_transport::SourceKey>,
+    /// `Some((token, cancel))` once the server has scheduled this session to be closed `0x4145`
+    /// because its replacement was admitted (see `arm_predecessor`). Such a session is no longer a
+    /// valid predecessor.
+    close_armed: Option<(u64, Arc<tokio::sync::Notify>)>,
     /// Set once a replacement has taken this session as its predecessor (each predecessor is
     /// consumed by exactly one replacement).
     consumed_by: Option<u64>,
@@ -138,6 +144,7 @@ struct Inner {
     refusals: AtomicU64,
     overlap_admissions: AtomicU64,
     peak_admitted: AtomicU64,
+    next_token: AtomicU64,
     state: Mutex<RegistryState>,
 }
 
@@ -182,6 +189,7 @@ impl AccessControl {
             refusals: AtomicU64::new(0),
             overlap_admissions: AtomicU64::new(0),
             peak_admitted: AtomicU64::new(0),
+            next_token: AtomicU64::new(0),
             self_agent,
             state: Mutex::new(RegistryState {
                 epoch: 0,
@@ -218,8 +226,10 @@ impl AccessControl {
         Duration::from_millis(self.0.max_admission_age_ms.load(Ordering::SeqCst))
     }
 
-    /// High-water mark of simultaneously registered ADMITTED sessions (exact, updated under the
-    /// registry lock; unlike a sampler it cannot miss a short overlap).
+    /// High-water mark of simultaneously REGISTERED admitted sessions, taken under the registry
+    /// lock at every registration (unlike a sampler it cannot miss a short overlap). It counts a
+    /// registration the transport pool refused an instant later, so it is an upper bound on what
+    /// was actually admitted, not an exact admitted count.
     pub fn peak_admitted(&self) -> u64 {
         self.0.peak_admitted.load(Ordering::SeqCst)
     }
@@ -356,6 +366,7 @@ impl AccessControl {
                 kind: SessionKind::PublicViewer,
                 key: Key::Opaque(String::new()),
                 source: None,
+                close_armed: None,
                 consumed_by: None,
                 epoch,
                 admitted_at: Instant::now(),
@@ -383,7 +394,8 @@ impl AccessControl {
         let entry = Entry {
             key: canon(&agent),
             kind: SessionKind::Admitted(agent),
-            source,
+            source: source.map(crate::quic_transport::SourceKey::of),
+            close_armed: None,
             consumed_by: None,
             epoch: st.epoch,
             admitted_at: Instant::now(),
@@ -398,8 +410,10 @@ impl AccessControl {
         // of the same agent that is in its RENEWAL PHASE (older than `RENEWAL_PHASE` of the
         // admission age) and has not been taken by another replacement yet. Each predecessor is
         // consumed by exactly one replacement, so the agent holds at most `cap` normal sessions
-        // plus one replacement per old-enough session: never more than 2 x cap, and not
-        // indefinitely (the predecessors expire; a replacement must itself grow old to be taken).
+        // plus one replacement per old-enough session: never more than 2 x cap. The overlap is
+        // bounded IN TIME by the server: when a replacement is confirmed, its predecessor is closed
+        // `0x4145` after `min(30 s, its remaining age)` (`arm_predecessor`), whether or not the
+        // client ever drops it. A predecessor already scheduled to close cannot be taken again.
         let renewal_after = self.max_admission_age().mul_f64(RENEWAL_PHASE);
         let mut same_agent = 0usize;
         let mut same_source_pred: Option<u64> = None;
@@ -409,12 +423,15 @@ impl AccessControl {
                 continue;
             }
             same_agent += 1;
-            if e.consumed_by.is_none() && e.admitted_at.elapsed() >= renewal_after {
+            if e.consumed_by.is_none()
+                && e.close_armed.is_none()
+                && e.admitted_at.elapsed() >= renewal_after
+            {
                 any_pred = Some(match any_pred {
                     Some(prev) => prev.min(*seq),
                     None => *seq,
                 });
-                if source.is_some() && e.source == source {
+                if entry.source.is_some() && e.source == entry.source {
                     same_source_pred = Some(match same_source_pred {
                         Some(prev) => prev.min(*seq),
                         None => *seq,
@@ -512,7 +529,9 @@ impl RegisteredSession {
     }
 
     /// The transport admitted the session: count an overlap admission only now (a registration
-    /// whose pool admission failed never counts, and gives its predecessor back).
+    /// whose pool admission failed never counts, and gives its predecessor back), and make the
+    /// "break" of make-before-break real on the server: the predecessor this session replaces is
+    /// scheduled to close `0x4145` after a short grace.
     pub(crate) fn confirm(&self) {
         if !self.confirmed.swap(true, Ordering::SeqCst) && self.overlap {
             self.access
@@ -520,18 +539,84 @@ impl RegisteredSession {
                 .overlap_admissions
                 .fetch_add(1, Ordering::SeqCst);
         }
+        if let Some(p) = self.predecessor {
+            self.access.arm_predecessor(p, self.conn_seq);
+        }
+    }
+}
+
+/// Longest the server lets a replaced predecessor live on after its replacement was admitted.
+pub const PREDECESSOR_GRACE: Duration = Duration::from_secs(30);
+
+impl AccessControl {
+    /// Schedule `pred` (consumed by `by`) to be closed `0x4145` after
+    /// `min(PREDECESSOR_GRACE, its remaining age)`, unless `by` goes away first (then the
+    /// predecessor is still needed and the close is cancelled). Needs a tokio runtime; without one
+    /// (plain unit tests of the counting logic) nothing is scheduled.
+    fn arm_predecessor(&self, pred: u64, by: u64) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let max_age = self.max_admission_age();
+        let (token, cancel, grace) = {
+            let mut st = self.0.state.lock().unwrap();
+            let Some(e) = st.sessions.get_mut(&pred) else {
+                return;
+            };
+            if e.consumed_by != Some(by) || e.close_armed.is_some() {
+                return;
+            }
+            let token = self.0.next_token.fetch_add(1, Ordering::SeqCst);
+            let cancel = Arc::new(tokio::sync::Notify::new());
+            e.close_armed = Some((token, cancel.clone()));
+            let remaining = max_age.saturating_sub(e.admitted_at.elapsed());
+            (token, cancel, remaining.min(PREDECESSOR_GRACE))
+        };
+        let this = self.clone();
+        handle.spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(grace) => this.close_armed(pred, token),
+                _ = cancel.notified() => {}
+            }
+        });
+    }
+
+    fn close_armed(&self, pred: u64, token: u64) {
+        let closer = {
+            let mut st = self.0.state.lock().unwrap();
+            match st.sessions.get(&pred) {
+                Some(e) if e.close_armed.as_ref().map(|(t, _)| *t) == Some(token) => {
+                    st.sessions.remove(&pred).map(|e| e.closer)
+                }
+                _ => None,
+            }
+        };
+        if let Some(c) = closer {
+            c.close(
+                Refusal::Expired.close_code(),
+                Refusal::Expired.close_reason(),
+            );
+        }
     }
 }
 
 impl Drop for RegisteredSession {
     fn drop(&mut self) {
         let mut st = self.access.0.state.lock().unwrap();
-        st.sessions.remove(&self.conn_seq);
-        if !self.confirmed.load(Ordering::SeqCst) {
-            if let Some(p) = self.predecessor {
-                if let Some(e) = st.sessions.get_mut(&p) {
-                    if e.consumed_by == Some(self.conn_seq) {
-                        e.consumed_by = None;
+        if let Some(e) = st.sessions.remove(&self.conn_seq) {
+            // This session's own scheduled close (if it was itself replaced) is moot now.
+            if let Some((_, cancel)) = e.close_armed {
+                cancel.notify_one();
+            }
+        }
+        // Whether or not it was confirmed: a replacement that goes away gives its predecessor
+        // back (and cancels the predecessor's scheduled close: it is still needed).
+        if let Some(p) = self.predecessor {
+            if let Some(e) = st.sessions.get_mut(&p) {
+                if e.consumed_by == Some(self.conn_seq) {
+                    e.consumed_by = None;
+                    if let Some((_, cancel)) = e.close_armed.take() {
+                        cancel.notify_one();
                     }
                 }
             }
@@ -762,6 +847,169 @@ mod overlap_tests {
     struct C;
     impl Closer for C {
         fn close(&self, _: u32, _: &'static str) {}
+    }
+
+    #[derive(Default)]
+    struct Rec(Mutex<Vec<(u32, &'static str)>>);
+    impl Closer for Rec {
+        fn close(&self, code: u32, reason: &'static str) {
+            self.0.lock().unwrap().push((code, reason));
+        }
+    }
+
+    fn capped(cap: usize) -> AccessControl {
+        AccessControl::with_max_sessions_per_agent(
+            SessionId(uuid::Uuid::from_u128(1)),
+            "self".into(),
+            AccessPolicy::private(["bob".to_string()]),
+            cap,
+        )
+        .with_max_admission_age(Duration::from_millis(2000))
+    }
+
+    const EXPIRED: (u32, &str) = (0x4145, "hm-admission/expired");
+
+    /// M-2 (a): when a replacement is confirmed the SERVER closes the predecessor `0x4145` within
+    /// its grace (here the remaining age, about 1.25 s), without any help from the client.
+    #[tokio::test]
+    async fn a_replaced_predecessor_is_closed_0x4145_within_the_grace() {
+        let ac = capped(2);
+        let src: Option<IpAddr> = Some("10.0.0.1".parse().unwrap());
+        let (ra, rb) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+        let _a = ac
+            .register_admitted(1, "bob".into(), ra.clone(), src)
+            .unwrap();
+        let _b = ac
+            .register_admitted(2, "bob".into(), rb.clone(), src)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let c = ac
+            .register_admitted(3, "bob".into(), Arc::new(Rec::default()), src)
+            .unwrap();
+        c.confirm();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            ra.0.lock().unwrap().is_empty(),
+            "not closed before the grace"
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(
+            *ra.0.lock().unwrap(),
+            vec![EXPIRED],
+            "the predecessor was closed"
+        );
+        assert!(
+            rb.0.lock().unwrap().is_empty(),
+            "only the REPLACED session is closed"
+        );
+        assert_eq!(ac.admitted_agents().len(), 2, "b and c remain");
+    }
+
+    /// M-2 (b): a client that never drops anything cannot keep more than `cap` sessions for longer
+    /// than the grace: every overlap predecessor is closed by the server.
+    #[tokio::test]
+    async fn a_non_renewing_client_cannot_hold_more_than_cap_sessions_beyond_the_grace() {
+        let ac = capped(2);
+        let src: Option<IpAddr> = Some("10.0.0.1".parse().unwrap());
+        let recs: Vec<_> = (0..4).map(|_| Arc::new(Rec::default())).collect();
+        let _a = ac
+            .register_admitted(1, "bob".into(), recs[0].clone(), src)
+            .unwrap();
+        let _b = ac
+            .register_admitted(2, "bob".into(), recs[1].clone(), src)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let c = ac
+            .register_admitted(3, "bob".into(), recs[2].clone(), src)
+            .unwrap();
+        c.confirm();
+        let d = ac
+            .register_admitted(4, "bob".into(), recs[3].clone(), src)
+            .unwrap();
+        d.confirm();
+        assert_eq!(ac.admitted_agents().len(), 4, "2 x cap during the overlap");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(*recs[0].0.lock().unwrap(), vec![EXPIRED]);
+        assert_eq!(*recs[1].0.lock().unwrap(), vec![EXPIRED]);
+        assert_eq!(
+            ac.admitted_agents().len(),
+            2,
+            "back to the cap after the grace"
+        );
+    }
+
+    /// L-1: a confirmed replacement that goes away gives its predecessor back, cancels the
+    /// predecessor's scheduled close, and the next registration is a renewal again.
+    #[tokio::test]
+    async fn a_confirmed_replacement_that_is_dropped_gives_its_predecessor_back() {
+        let ac = capped(2);
+        let src: Option<IpAddr> = Some("10.0.0.1".parse().unwrap());
+        let ra = Arc::new(Rec::default());
+        let _a = ac
+            .register_admitted(1, "bob".into(), ra.clone(), src)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let r = ac
+            .register_admitted(2, "bob".into(), Arc::new(Rec::default()), src)
+            .unwrap();
+        assert!(r.is_renewal());
+        r.confirm();
+        drop(r);
+        let again = ac
+            .register_admitted(3, "bob".into(), Arc::new(Rec::default()), src)
+            .unwrap();
+        assert!(
+            again.is_renewal(),
+            "the predecessor is available to the next replacement"
+        );
+        again.confirm();
+        // The first (dropped) replacement's scheduled close must NOT fire for the predecessor
+        // while `again` still needs it: only `again`'s own schedule applies.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            *ra.0.lock().unwrap(),
+            vec![EXPIRED],
+            "closed once, by the live replacement"
+        );
+    }
+
+    /// L-2: the registry compares sources exactly like the limiter (IPv6 by /64, v4-mapped as v4).
+    #[test]
+    fn sources_are_compared_like_the_limiter_does() {
+        let ac = capped(2);
+        let v6a: Option<IpAddr> = Some("2001:db8:1:2::1".parse().unwrap());
+        let v6b: Option<IpAddr> = Some("2001:db8:1:2::9".parse().unwrap());
+        let _a = ac
+            .register_admitted(1, "bob".into(), Arc::new(Rec::default()), v6a)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(750));
+        let r = ac
+            .register_admitted(2, "bob".into(), Arc::new(Rec::default()), v6b)
+            .unwrap();
+        assert!(r.is_renewal(), "same /64 is the same source");
+        // v4-mapped IPv6 equals the plain v4 address.
+        let ac = capped(2);
+        let v4: Option<IpAddr> = Some("10.1.2.3".parse().unwrap());
+        let mapped: Option<IpAddr> = Some("::ffff:10.1.2.3".parse().unwrap());
+        let _a = ac
+            .register_admitted(1, "bob".into(), Arc::new(Rec::default()), v4)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(750));
+        let r = ac
+            .register_admitted(2, "bob".into(), Arc::new(Rec::default()), mapped)
+            .unwrap();
+        assert!(r.is_renewal());
+        // A different /64 is a different source.
+        let ac = capped(2);
+        let other: Option<IpAddr> = Some("2001:db8:1:3::1".parse().unwrap());
+        let _a = ac
+            .register_admitted(1, "bob".into(), Arc::new(Rec::default()), v6a)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(750));
+        let r = ac
+            .register_admitted(2, "bob".into(), Arc::new(Rec::default()), other)
+            .unwrap();
+        assert!(!r.is_renewal());
     }
 
     #[test]

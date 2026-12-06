@@ -612,9 +612,14 @@ pub async fn present_proof(
         .map_err(|_| AdmissionSetupError::MalformedOwnAgent.into())
 }
 
-/// DEF: minimum spacing between signer calls for one (publisher certificate, session). Later
-/// callers are DELAYED, not refused. Not a security boundary (a caller can bypass it by calling its
-/// signer directly); it bounds the accidental amplification of reconnect/renewal loops.
+/// DEF: minimum spacing between signer calls for one (publisher certificate fingerprint,
+/// session id). WHERE IT SITS: inside [`present_proof`], immediately before the signer is called;
+/// `MoqSubscribeNode::subscribe` calls `present_proof` once per connection, in the session task,
+/// AFTER the QUIC and MoQ setup succeeded. The spacing table is process-global (shared by every
+/// node, reconnect and renewal in the process). Later callers are DELAYED, not refused. It does not
+/// limit connection attempts, only signatures; the reconnect layer's close gate
+/// (`holochain_moq_node::AdmissionCloseGate`) bounds redials. Not a security boundary (a caller can
+/// bypass it by calling its signer directly); it bounds accidental amplification.
 pub const MIN_SIGNING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 type SlotKey = ([u8; 32], [u8; 16]);

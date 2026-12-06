@@ -492,13 +492,15 @@ impl MoqSubscribeNode {
         let forward_breach = breach.clone();
         let forward_task: JoinHandle<Result<()>> = tokio::spawn(async move {
             let _close = CloseOnDrop(forward_queue.clone());
-            let res = forward_objects(track_reader, forward_queue, limits, limit_closer).await;
+            let res = forward_objects(
+                track_reader,
+                forward_queue,
+                limits,
+                limit_closer,
+                forward_breach,
+            )
+            .await;
             if let Err(err) = &res {
-                // Latch a breach BEFORE the queue closes (the guard drops after this block), so
-                // the application's `recv()` can report it instead of a generic session end.
-                if let Some(l) = err.downcast_ref::<ReceiveLimitExceeded>() {
-                    *forward_breach.lock().unwrap() = Some(l.what);
-                }
                 tracing::warn!(?err, "forwarding objects from track ended with an error");
             }
             res
@@ -528,6 +530,7 @@ async fn forward_objects(
     queue: Arc<ObjectQueue>,
     limits: ReceiveLimits,
     closer: Option<crate::quic_transport::SessionCloser>,
+    breach: Arc<Mutex<Option<&'static str>>>,
 ) -> Result<()> {
     let res = match track_reader
         .mode()
@@ -544,7 +547,10 @@ async fn forward_objects(
         }
     };
     if let Err(err) = &res {
-        if err.is::<ReceiveLimitExceeded>() {
+        if let Some(l) = err.downcast_ref::<ReceiveLimitExceeded>() {
+            // Latch FIRST: closing the session makes the session task fail, and `recv()` must
+            // never be able to report that as a plain transport loss for a breach.
+            *breach.lock().unwrap() = Some(l.what);
             // Close the connection: moq-transport keeps every chunk it has received for the
             // lifetime of the group, so the only way to release that memory is to end the session.
             if let Some(closer) = closer {
@@ -594,6 +600,10 @@ pub struct ReceiveLimits {
     pub max_subscription_bytes: usize,
     /// Most objects buffered across ALL subgroups of one subscription.
     pub max_subscription_objects: usize,
+    /// Most subgroup feeds open or not yet fully delivered at once (a feed is a task, a channel
+    /// and a retained subgroup reader; EMPTY subgroups cost nothing against the byte/object
+    /// budget, so they need their own bound).
+    pub max_subscription_subgroups: usize,
 }
 
 impl Default for ReceiveLimits {
@@ -602,8 +612,13 @@ impl Default for ReceiveLimits {
             max_object_bytes: 16 * 1024 * 1024,
             max_group_bytes: 64 * 1024 * 1024,
             max_group_objects: 20_000,
-            max_subscription_bytes: 128 * 1024 * 1024,
-            max_subscription_objects: 40_000,
+            // Equal to the per-group ceilings (L-4): one subscription may buffer about as much as
+            // one group may. Worst case MEASURED earlier: about 2.4 x the payload for big objects
+            // (64 MiB -> about 150 MiB) and about 2.2 KiB per small object (20 000 -> about
+            // 44 MiB). Not re-measured for the concurrent reader; engineering default.
+            max_subscription_bytes: 64 * 1024 * 1024,
+            max_subscription_objects: 20_000,
+            max_subscription_subgroups: 64,
         }
     }
 }
@@ -617,6 +632,7 @@ impl ReceiveLimits {
             max_group_objects: usize::MAX,
             max_subscription_bytes: usize::MAX,
             max_subscription_objects: usize::MAX,
+            max_subscription_subgroups: usize::MAX,
         }
     }
 }
@@ -678,6 +694,8 @@ async fn forward_stream(
 struct Budget {
     bytes: std::sync::atomic::AtomicUsize,
     objects: std::sync::atomic::AtomicUsize,
+    /// Highest number of feeds that were open at once (diagnostics and tests).
+    peak_feeds: std::sync::atomic::AtomicUsize,
 }
 
 impl Budget {
@@ -790,14 +808,22 @@ async fn read_subgroup(
 }
 
 async fn forward_subgroups(
+    subgroups_reader: SubgroupsReader,
+    queue: Arc<ObjectQueue>,
+    limits: ReceiveLimits,
+) -> Result<()> {
+    forward_subgroups_with(subgroups_reader, queue, limits, Arc::new(Budget::default())).await
+}
+
+async fn forward_subgroups_with(
     mut subgroups_reader: SubgroupsReader,
     queue: Arc<ObjectQueue>,
     limits: ReceiveLimits,
+    budget: Arc<Budget>,
 ) -> Result<()> {
     // Subgroups are read CONCURRENTLY (one task each, so a stalled one cannot hide a flood on the
     // next) but handed to the application strictly in arrival order of the subgroups (see the
     // history in `MoqPublication::send`: out-of-order delivery across subgroups is confusing).
-    let budget = Arc::new(Budget::default());
     let (breach_tx, mut breach_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut feeds: std::collections::VecDeque<SubgroupFeed> = std::collections::VecDeque::new();
     let mut reader_done = false;
@@ -834,6 +860,14 @@ async fn forward_subgroups(
             }
             Ev::Next(next) => match next? {
                 Some(subgroup) => {
+                    // A feed costs a task, a channel and a retained reader even when the subgroup
+                    // is EMPTY: bound the number open (or undelivered) at once.
+                    if feeds.len() >= limits.max_subscription_subgroups {
+                        return Err(ReceiveLimitExceeded {
+                            what: "subscription subgroups",
+                        }
+                        .into());
+                    }
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     let task = tokio::spawn(read_subgroup(
                         subgroup,
@@ -846,6 +880,7 @@ async fn forward_subgroups(
                         rx,
                         _task: AbortOnDrop(task),
                     });
+                    budget.peak_feeds.fetch_max(feeds.len(), Ordering::SeqCst);
                 }
                 None => reader_done = true,
             },
@@ -1561,6 +1596,54 @@ mod budget_tests {
         );
     }
 
+    /// M-1: a stalled front subgroup plus an endless supply of EMPTY subgroups (which cost nothing
+    /// against the byte/object budget) must not grow memory without bound: the number of feeds is
+    /// capped and the breach is distinct.
+    #[tokio::test]
+    async fn endless_empty_subgroups_behind_a_stalled_one_trip_the_subgroup_cap() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue,
+            ReceiveLimits::default(),
+            budget.clone(),
+        ));
+        let mut g0 = writer.create(sg(0)).unwrap();
+        g0.write(Bytes::from_static(b"first")).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut created = 0u64;
+        for gid in 1..=100_000u64 {
+            // (create fails with Cancel once the forwarder has given up: that is the breach.)
+            let Ok(g) = writer.create(sg(gid)) else {
+                break;
+            };
+            drop(g); // an EMPTY, finished subgroup
+            created += 1;
+            tokio::task::yield_now().await;
+        }
+        let res = tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .expect("the forwarder must give up")
+            .unwrap();
+        drop(g0);
+        let err = res.expect_err("empty subgroups must trip a cap");
+        assert_eq!(
+            err.downcast_ref::<ReceiveLimitExceeded>().unwrap().what,
+            "subscription subgroups"
+        );
+        let peak = budget.peak_feeds.load(Ordering::SeqCst);
+        assert!(
+            peak <= ReceiveLimits::default().max_subscription_subgroups,
+            "peak feeds {peak}"
+        );
+        assert!(
+            created < 100_000,
+            "stopped after {created} subgroups, not after all of them"
+        );
+    }
+
     #[tokio::test]
     async fn a_healthy_stream_of_subgroups_is_delivered_in_order_and_never_trips_the_budget() {
         let (mut writer, reader) = produce();
@@ -1584,7 +1667,8 @@ mod budget_tests {
             got.push(String::from_utf8(o.to_vec()).unwrap());
         }
         assert!(!got.is_empty());
-        let nums: Vec<u64> = got.iter().map(|s| s[4..].parse().unwrap()).collect();
-        assert!(nums.windows(2).all(|w| w[0] < w[1]), "in order: {nums:?}");
+        // Paced writes (10 ms) against a prompt reader: every subgroup is delivered, in order.
+        let expected: Vec<String> = (0..30).map(|g| format!("obj-{g}")).collect();
+        assert_eq!(got, expected, "the actual delivered sequence");
     }
 }
