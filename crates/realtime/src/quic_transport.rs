@@ -182,8 +182,10 @@ pub enum TransportError {
 /// Startup refusals for binaries (R11).
 #[derive(Debug, thiserror::Error)]
 pub enum StartupError {
-    #[error("SSLKEYLOGFILE is set; refusing to start a release build (TLS secrets would be written to disk)")]
-    SslKeyLogFileSet,
+    #[error(
+        "{0} is set; refusing to start a release build (TLS secrets would be written to disk)"
+    )]
+    KeyLogEnvSet(&'static str),
 }
 
 /// Map a quinn handshake failure to a typed error. TLS alerts arrive as QUIC crypto errors
@@ -247,8 +249,13 @@ fn check_keylog_env(
     dev_keylog: Option<&std::ffi::OsStr>,
     release: bool,
 ) -> Result<(), StartupError> {
-    if release && (sslkeylogfile.is_some() || dev_keylog.is_some()) {
-        return Err(StartupError::SslKeyLogFileSet);
+    if release {
+        if sslkeylogfile.is_some() {
+            return Err(StartupError::KeyLogEnvSet("SSLKEYLOGFILE"));
+        }
+        if dev_keylog.is_some() {
+            return Err(StartupError::KeyLogEnvSet("HM_DEV_TLS_KEYLOG_FILE"));
+        }
     }
     Ok(())
 }
@@ -757,6 +764,17 @@ impl Limiter {
         })
     }
 
+    /// True when no pending, pre-admission, admitted or per-source slot is held.
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.pending == 0
+            && s.pre == 0
+            && s.admitted == 0
+            && s.pre_by_source.is_empty()
+            && s.pre_by_v6_48.is_empty()
+    }
+
     pub(crate) fn pending_now(&self) -> usize {
         self.state.lock().unwrap().pending
     }
@@ -1259,6 +1277,11 @@ impl ServerEndpoint {
     /// Counters for refusals / retries / deadline closes.
     pub fn counters(&self) -> &TransportCounters {
         &self.shared.limiter.counters
+    }
+
+    /// Open QUIC connections on this endpoint (quinn's own count; 0 once every peer is gone).
+    pub fn open_connections(&self) -> usize {
+        self.endpoint.open_connections()
     }
 
     /// Handshakes currently in flight (counted from `Incoming`).
@@ -1799,11 +1822,14 @@ mod tests {
         let x = Some(OsStr::new("/x"));
         assert!(check_keylog_env(None, None, true).is_ok());
         assert!(check_keylog_env(x, x, false).is_ok());
-        for (a, b) in [(x, None), (None, x), (x, x)] {
-            assert!(matches!(
-                check_keylog_env(a, b, true),
-                Err(StartupError::SslKeyLogFileSet)
-            ));
+        for (a, b, name) in [
+            (x, None, "SSLKEYLOGFILE"),
+            (None, x, "HM_DEV_TLS_KEYLOG_FILE"),
+            (x, x, "SSLKEYLOGFILE"),
+        ] {
+            let err = check_keylog_env(a, b, true).unwrap_err();
+            assert!(matches!(err, StartupError::KeyLogEnvSet(n) if n == name));
+            assert!(err.to_string().starts_with(name), "{err}");
         }
     }
 
@@ -2691,5 +2717,70 @@ mod tests {
                 .load(Ordering::Relaxed),
             0
         );
+    }
+
+    /// Regression for the NF-H6 "RSS does not recover" finding. The growth was allocator retention
+    /// (see docs/network-foundations/NF-H-TRANSPORT-NOTES.md), not live objects; this asserts the
+    /// deterministic part: after held-then-closed unauthenticated connections everything is gone.
+    #[tokio::test]
+    async fn held_then_closed_connections_leave_no_live_objects() {
+        let (c, k, _id) = fixture("noleak");
+        let limits = PreAdmissionLimits {
+            handshake_deadline: Duration::from_millis(300),
+            max_per_source: 64,
+            ..Default::default()
+        };
+        let mut server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
+        let addr = server.local_addr();
+        let alive = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let baseline_tasks = alive();
+        for _wave in 0..3 {
+            let mut clients = Vec::new();
+            for _ in 0..16 {
+                // QUIC + TLS complete, then silence: the 300 ms deadline closes each one.
+                clients.push(raw_client(addr, WT_ALPN).await.unwrap());
+            }
+            for (_, conn) in &clients {
+                tokio::time::timeout(Duration::from_secs(3), conn.closed())
+                    .await
+                    .expect("deadline must close a held connection");
+            }
+            drop(clients);
+        }
+        // An admitted-then-dropped session leaves nothing behind either.
+        let (_ep, conn) = raw_client(addr, moq_transport::setup::ALPN).await.unwrap();
+        let acc = server.accept().await.unwrap();
+        drop(acc.permit.admit().ok());
+        acc.closer.close(0, "hm-test/done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        drop(acc.closer);
+        drop(acc.session);
+        drop(conn);
+        drop(_ep);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let idle = server.open_connections() == 0
+                && server.pending_handshakes() == 0
+                && server.shared.limiter.is_idle()
+                && alive() <= baseline_tasks;
+            if idle {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "leftover objects: connections={} pending={} idle_limiter={} tasks={} (baseline {})",
+                server.open_connections(),
+                server.pending_handshakes(),
+                server.shared.limiter.is_idle(),
+                alive(),
+                baseline_tasks
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

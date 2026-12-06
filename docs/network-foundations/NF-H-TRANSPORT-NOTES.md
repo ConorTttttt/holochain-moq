@@ -68,3 +68,29 @@ Residual limits (not solved here):
   future mitigations: reserve capacity for previously admitted agents, relay-issued tokens, per-source rate limits.
 * The rx budget is polled and counts UDP payload bytes (QUIC overhead included).
 * No hard memory cap on admitted sessions; that is trust-based.
+
+## NF-H6 follow-up: "RSS does not recover" is allocator retention, not a leak
+
+Harness: `tests/nf_h6_measure.rs` (now also records `mallinfo2` in-use and free heap bytes and the tokio
+alive-task count per 100 ms, and RSS after `malloc_trim(0)`), driven by `nf-h6-measure.sh`;
+`hold`, N=50, per-source cap raised to 64, 6-14 waves against one publisher process, debug build,
+glibc 2.43. Free RAM was >= 3.2 GiB (script aborts below 2.5 GiB).
+
+| Run | RSS baseline -> after last wave | heap in use (idle) | heap free-but-retained | RSS after `malloc_trim(0)` | alive tasks |
+|---|---|---|---|---|---|
+| default, 6 waves (300 conns) | 15.2 -> 26.7 MiB | 3.2 -> 4.4 MiB | 1.6 -> 7.1 MiB | 23.1 MiB | 4 -> 4 |
+| `MALLOC_ARENA_MAX=1`, 6 waves | 15.0 -> 21.5 MiB | 3.2 -> 4.5 MiB | 0.1 -> 2.0 MiB | 20.7 MiB | 4 -> 4 |
+| `MALLOC_ARENA_MAX=1`, 14 waves (700 conns) | 15.0 -> 22.1 MiB (wave 12 -> 14: +4 KiB) | 4.2 (w1) -> 4.8 MiB, flat from wave ~12 | 2.1 MiB flat | 21.4 MiB | 4 -> 4 |
+
+Reading: with the default multi-arena glibc allocator the freed memory is retained per thread arena (free
+heap grows ~1 MiB per wave, RSS follows); with one arena RSS and in-use heap both plateau (no growth over the
+last waves), so there is no per-connection growth. Live heap objects grow ~1.2 MiB once (warm-up of
+connection tables, hash-map capacity, buffers) and then stay flat. Alive tokio tasks return to the baseline of 4,
+registered viewers return to 0. Conclusion: allocator retention plus bounded warm-up; no code change.
+Mitigation for operators who care about RSS: `MALLOC_ARENA_MAX=1` (or 2), or a non-glibc allocator.
+
+Deterministic regression (object counts, not RSS):
+`quic_transport::tests::held_then_closed_connections_leave_no_live_objects` runs three waves of 16 held
+connections plus one admitted-then-closed session and asserts `ServerEndpoint::open_connections() == 0`,
+no pending handshakes, an idle limiter (no pending / pre-admission / admitted / per-source / per-/48 slot), and
+the tokio alive-task count at or below the pre-test baseline.

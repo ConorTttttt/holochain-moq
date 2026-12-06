@@ -46,6 +46,35 @@ fn proc_kib(field: &str) -> u64 {
         .unwrap()
 }
 
+/// glibc `mallinfo2` (declared here; no new dependency). `uordblks + hblkhd` = bytes the program
+/// still holds allocated; `fordblks` = freed bytes the allocator retains. Growth in the first is a
+/// leak; growth only in the second (or in RSS alone) is allocator retention.
+#[repr(C)]
+struct MallInfo2 {
+    arena: usize,
+    ordblks: usize,
+    smblks: usize,
+    hblks: usize,
+    hblkhd: usize,
+    usmblks: usize,
+    fsmblks: usize,
+    uordblks: usize,
+    fordblks: usize,
+    keepcost: usize,
+}
+extern "C" {
+    fn mallinfo2() -> MallInfo2;
+    fn malloc_trim(pad: usize) -> i32;
+}
+fn heap_in_use_kib() -> (u64, u64) {
+    // SAFETY: plain glibc call returning a struct by value.
+    let m = unsafe { mallinfo2() };
+    (
+        ((m.uordblks + m.hblkhd) / 1024) as u64,
+        (m.fordblks / 1024) as u64,
+    )
+}
+
 fn parse_hex32(s: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (i, b) in out.iter_mut().enumerate() {
@@ -130,32 +159,50 @@ async fn server(dir: &Path) {
     std::fs::write(dir.join("ready"), b"1").unwrap();
 
     let t0 = Instant::now();
-    let mut csv = String::from("ms,vmrss_kib,vmhwm_kib,registered\n");
+    let mut csv = String::from(
+        "ms,vmrss_kib,vmhwm_kib,registered,heap_in_use_kib,heap_free_kib,alive_tasks\n",
+    );
     let (mut peak_rss, mut peak_reg) = (0u64, 0usize);
     while !dir.join("stop").exists() {
         let rss = proc_kib("VmRSS:");
         let reg = access.registered_count();
         peak_rss = peak_rss.max(rss);
         peak_reg = peak_reg.max(reg);
+        let (in_use, free) = heap_in_use_kib();
         writeln!(
             csv,
-            "{},{rss},{},{reg}",
+            "{},{rss},{},{reg},{in_use},{free},{}",
             t0.elapsed().as_millis(),
-            proc_kib("VmHWM:")
+            proc_kib("VmHWM:"),
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
         )
         .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let final_rss = proc_kib("VmRSS:");
+    // Ask glibc to hand freed-but-retained pages back. If RSS drops toward the in-use heap, the
+    // growth was allocator retention, not live objects.
+    // SAFETY: plain glibc call.
+    unsafe { malloc_trim(0) };
+    let trimmed_rss = proc_kib("VmRSS:");
     std::fs::write(dir.join("rss.csv"), csv).unwrap();
     std::fs::write(
         dir.join("server-summary.txt"),
         format!(
             "baseline_rss_kib={baseline_rss}\nbaseline_hwm_kib={baseline_hwm}\n\
              peak_sampled_rss_kib={peak_rss}\nfinal_hwm_kib={}\nrecovered_rss_kib={final_rss}\n\
-             peak_registered_viewers={peak_reg}\nfinal_registered_viewers={}\n",
+             peak_registered_viewers={peak_reg}\nfinal_registered_viewers={}\n\
+             final_heap_in_use_kib={} final_heap_free_kib={} final_alive_tasks={}\n\
+             rss_after_malloc_trim_kib={trimmed_rss}\n",
             proc_kib("VmHWM:"),
-            access.registered_count()
+            access.registered_count(),
+            heap_in_use_kib().0,
+            heap_in_use_kib().1,
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
         ),
     )
     .unwrap();
@@ -288,7 +335,9 @@ async fn client(dir: &Path) {
                     let t0 = Instant::now();
                     let r = try_join(addr, pin, session, Some(identity(k, a))).await;
                     match r {
-                        Err(e) => format!("viewer {i}: join_err after_ms={} {e:#}", ms(t0.elapsed())),
+                        Err(e) => {
+                            format!("viewer {i}: join_err after_ms={} {e:#}", ms(t0.elapsed()))
+                        }
                         Ok(mut sub) => {
                             let joined = ms(t0.elapsed());
                             match tokio::time::timeout(Duration::from_secs(15), sub.recv()).await {
@@ -296,8 +345,14 @@ async fn client(dir: &Path) {
                                     "viewer {i}: ADMITTED join_ms={joined} first_media_ms={}",
                                     ms(t0.elapsed())
                                 ),
-                                Ok(Ok(None)) => format!("viewer {i}: ended_no_media after_ms={}", ms(t0.elapsed())),
-                                Ok(Err(e)) => format!("viewer {i}: REFUSED recv_err after_ms={} {e:#}", ms(t0.elapsed())),
+                                Ok(Ok(None)) => format!(
+                                    "viewer {i}: ended_no_media after_ms={}",
+                                    ms(t0.elapsed())
+                                ),
+                                Ok(Err(e)) => format!(
+                                    "viewer {i}: REFUSED recv_err after_ms={} {e:#}",
+                                    ms(t0.elapsed())
+                                ),
                                 Err(_) => format!("viewer {i}: no_media_15s"),
                             }
                         }

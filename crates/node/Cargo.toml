@@ -18,5 +18,7 @@ url = { workspace = true }
 bytes = { workspace = true }
 
 [dev-dependencies]
+# `start_paused` in discovery_retry tests needs tokio's test-util (feature only; no version change).
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
