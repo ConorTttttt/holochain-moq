@@ -9,6 +9,7 @@ on:
       - integration/sprint2-streaming-foundation
       - integration/sprint25-alpha2-convergence
       - integration/sprint3-browser-audio-foundation
+      - fix/sprint3-ci-activation
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
