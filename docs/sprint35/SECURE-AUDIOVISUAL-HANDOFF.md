@@ -5,7 +5,7 @@
 ## Pin the lineage
 
 1. Fetch and record the agreed exact SHAs. Start the isolated `integration/sprint36-secure-audiovisual` worktree at Alpha 2 `e169df221b27079c4ff5f46eff2bb683bab0021c`.
-2. Bring in the reviewed #10 CI revisions and any approved regression lanes. Diff the result against Alpha 2 for protected artifacts and policy.
+2. Bring in the reviewed #10 CI revision and separately accepted stacked follow-ups #17 (Windows fixture) and #18 (browser readiness). Diff the result against Alpha 2 for protected artifacts and policy.
 3. Bring in the approved Claude revision descended from #16 `97bb839d8544e1c124fa745c8ec4c2cc2a298366`. Review the client/server readiness issue and the application reconnect contract before adding audio.
 4. Bring in #8 at `516fafa273fca0c25f2fcda9c96298e6b2cc9c1b`, retaining both its audio module declarations and #16's identity, key-log and logging changes in `crates/app-web/src/main.rs`. A read-only three-way comparison of these exact heads auto-combined that file. Recheck it and the workflow triggers at the selected heads.
 5. Bring in #13's increment above #8 at `6c11b5f18755dfbb0622c902d1e48f50ad27a5e5`. Use local merges of the pinned topic tips in the isolated candidate to preserve merge ancestry and record each resulting commit. Leave the existing PR bases and branches intact. Verify git ancestry and review the diff at each integration boundary.
