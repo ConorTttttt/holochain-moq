@@ -277,7 +277,9 @@ impl MoqSubscribeNode {
         // so a clean end always wins over the session closing right after it.
         let (control, control_reader) = ControlWriter::new()?;
         let control_for_task = control.clone();
+        let session_queue = queue.clone();
         let session_task: JoinHandle<Result<()>> = tokio::spawn(async move {
+            let res: Result<()> = async move {
             let mut outer_cancel = cancel_rx.clone();
             let mut cancel_rx = cancel_rx;
             // Stage 14F: if this node was told to prove a session's admission, do so
@@ -474,6 +476,16 @@ impl MoqSubscribeNode {
                 },
                 res = &mut run => classify_run(res),
             }
+            }
+            .await;
+            // A FAILED session ends the subscription even if the track never produced an object
+            // (so `forward_objects` is still waiting for its mode): without this `recv()` would
+            // wait forever on a silent publisher that expired or refused us. A clean end is left to
+            // `forward_objects`, which delivers every remaining object first.
+            if res.is_err() {
+                session_queue.close();
+            }
+            res
         });
         let limits = self.receive_limits;
         let forward_task: JoinHandle<Result<()>> = tokio::spawn(async move {

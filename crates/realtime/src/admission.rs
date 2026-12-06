@@ -38,7 +38,7 @@
 //! | code | meaning | class |
 //! |---|---|---|
 //! | `0x4144` | admission refused (fixed `hm-admission/...` tokens) | terminal |
-//! | `0x4145` | admission AGE expired (`hm-admission/expired`) | retryable ONCE with a fresh proof on a new connection |
+//! | `0x4145` | admission AGE expired (`hm-admission/expired`) | retryable with a fresh proof on a new connection (not when it recurs within seconds) |
 //! | `0x4146` | pre-admission overload / deadline | retryable |
 //! | `0x4147` | access policy changed | retryable |
 //!
@@ -56,16 +56,41 @@
 //! When it elapses the publisher closes the connection `0x4145 hm-admission/expired`. The age is
 //! per-publication configuration on [`crate::access::AccessControl`]
 //! (`with_max_admission_age`): default [`crate::access::DEFAULT_MAX_ADMISSION_AGE`] (15 min), hard
-//! bounds [`crate::access::MIN_ADMISSION_AGE`]..[`crate::access::MAX_ADMISSION_AGE`] (200 ms .. 24 h);
-//! zero means "use the default", anything above the maximum is clamped, and there is NO unlimited
-//! setting. 15 minutes bounds how long a grant that was missed by a live `set_policy` (an
-//! application that persisted a stale list, a crashed revocation path) can keep streaming, while
-//! one signer call per viewer per 15 minutes is negligible load.
+//! bounds [`crate::access::MIN_ADMISSION_AGE`]..[`crate::access::MAX_ADMISSION_AGE`]; zero means
+//! "use the default", anything above the maximum is clamped, and there is NO unlimited setting. The
+//! 200 ms floor exists so tests can exercise expiry; production values are minutes.
+//!
+//! ## What the age does and does not add
+//!
+//! Renewal is checked against the SAME in-memory policy as the first admission, so it does NOT
+//! catch a stale allow-list: if the application's list is wrong, the renewal is wrong too. What the
+//! age adds is a bound on how long ANY connection (and therefore any admission decision, including
+//! one made under an older policy or by a since-compromised key) can keep streaming without a fresh
+//! proof and a fresh policy check: at most the age, even if a `set_policy` revocation was lost or
+//! never issued for that connection. It also gives long-lived connections a natural point to
+//! re-verify identity binding to a new exporter. 15 minutes keeps that exposure bounded while one
+//! signer call per connection per quarter hour stays negligible.
+//!
+//! ## Exception to "no Holochain calls during realtime delivery" (needs owner acceptance)
+//!
+//! The viewer's signer is a Holochain zome call on the application side. Renewal therefore makes
+//! one such call per connection per renewal while media flows. This is an EXPLICIT EXCEPTION to the
+//! hard rule "Holochain must not be called during realtime media delivery". What stays true: no
+//! Holochain call happens for any media object or for keyframe recovery, and a proof is signed only
+//! at connection start or renewal (rate-limited by [`MIN_SIGNING_INTERVAL`] per publisher and
+//! session, and bounded per window by [`crate::renewal::RenewalPolicy`]). The default age is not
+//! changed here; the exception needs the project owner's acceptance.
+//!
+//! ## Renewal
 //!
 //! A proof is bound to one connection, so renewal is a NEW connection with a fresh proof:
 //! [`crate::renewal::RenewingSubscription`] starts the replacement before expiry (make-before-break,
-//! with jitter), bounded per window with backoff. Expiry is retryable once; revocation (`0x4144`)
-//! stays terminal and a revoked agent is refused by the renewal path like by any new connection.
+//! with jitter), bounded per window with backoff, with one attempt reserved for after expiry.
+//! `0x4144` (including revocation) stays terminal. `0x4145` is retryable with a fresh proof; the
+//! node reconnect layer retries an expiry close, but treats an expiry that recurs within seconds of
+//! a new session as terminal and rate-limits admission-coded closes. During the overlap a replacement
+//! is admitted beyond the per-agent cap only while its predecessor is in its renewal phase
+//! ([`crate::access::RENEWAL_PHASE`]), never above twice the cap.
 //!
 //! # A viewer without an identity
 //!
@@ -116,7 +141,7 @@ pub const ADMISSION_REFUSED_CODE: u32 = 0x4144;
 /// token). A v2 viewer that sees exactly this suggests the publisher may be running an older
 /// version. v2 publishers never send it.
 pub const ADMISSION_REFUSED_REASON: &str = "admission refused";
-/// The maximum ADMISSION AGE elapsed (see the module docs). Retryable once with a fresh proof.
+/// The maximum ADMISSION AGE elapsed (see the module docs). Retryable with a fresh proof on a new connection (see the module docs).
 pub const ADMISSION_EXPIRED_CODE: u32 = 0x4145;
 /// Fixed close reason for [`ADMISSION_EXPIRED_CODE`].
 pub const EXPIRED_REASON: &str = "hm-admission/expired";
@@ -568,7 +593,10 @@ pub async fn present_proof(
         session_id,
         &agent_raw,
     );
-    // 5. Sign (exactly one signer call per attempt).
+    // 5. Sign (exactly one signer call per attempt), no faster than MIN_SIGNING_INTERVAL per
+    // (publisher, session): a misbehaving renewal or reconnect loop cannot turn into a stream of
+    // conductor zome calls.
+    signing_slot(pin, session_id).await;
     let (agent, signature) = (identity.signer)(session_id, *binding.as_challenge())
         .await
         .context("signing the admission proof")?;
@@ -582,6 +610,38 @@ pub async fn present_proof(
     }
     encode_proof_v2(&agent, presented, &ProofSignature(signature))
         .map_err(|_| AdmissionSetupError::MalformedOwnAgent.into())
+}
+
+/// DEF: minimum spacing between signer calls for one (publisher certificate, session). Later
+/// callers are DELAYED, not refused. Not a security boundary (a caller can bypass it by calling its
+/// signer directly); it bounds the accidental amplification of reconnect/renewal loops.
+pub const MIN_SIGNING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+type SlotKey = ([u8; 32], [u8; 16]);
+
+fn slots() -> &'static std::sync::Mutex<std::collections::HashMap<SlotKey, tokio::time::Instant>> {
+    static SLOTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<SlotKey, tokio::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
+
+/// Reserve the next signing slot for `(pin, session)` and wait for it.
+async fn signing_slot(pin: &TransportIdentity, session_id: SessionId) {
+    let now = tokio::time::Instant::now();
+    let at = {
+        let mut m = slots().lock().unwrap();
+        if m.len() > 1024 {
+            m.retain(|_, t| *t + std::time::Duration::from_secs(60) > now);
+        }
+        let key = (pin.fingerprint, *session_id.0.as_bytes());
+        let at = m.get(&key).map_or(now, |next| (*next).max(now));
+        m.insert(key, at + MIN_SIGNING_INTERVAL);
+        at
+    };
+    if at > now {
+        tokio::time::sleep_until(at).await;
+    }
 }
 
 // ------------------------------------------------------------------------------------------

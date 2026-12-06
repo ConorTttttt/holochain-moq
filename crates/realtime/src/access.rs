@@ -21,8 +21,9 @@ use crate::admission::{Refusal, RefusalReason};
 use crate::quic_transport::SessionCloser;
 use holochain_moq_protocol::{agent_verifying_key, AgentPubKeyB64, SessionId};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// DEF: most concurrently admitted sessions one agent (canonical key) may hold. A viewer needs
 /// one; a few allow for reconnect overlap and several devices. Beyond it a connection is refused
@@ -38,6 +39,11 @@ pub const DEFAULT_MAX_ADMISSION_AGE: Duration = Duration::from_secs(15 * 60);
 pub const MAX_ADMISSION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Hard lower bound (anything shorter would only churn connections).
 pub const MIN_ADMISSION_AGE: Duration = Duration::from_millis(200);
+
+/// A session older than this fraction of the admission age is in its RENEWAL PHASE: a replacement
+/// for it may be admitted beyond the per-agent cap (see `register_admitted`). Viewers renew at
+/// 0.65..0.75 of the age by default (`RenewalPolicy` never starts before 0.4).
+pub const RENEWAL_PHASE: f64 = 0.35;
 
 /// Who may be served. `Private` holds the allow-list; the publisher's own agent is always allowed
 /// in addition (it is not part of the set).
@@ -106,6 +112,7 @@ struct Entry {
     kind: SessionKind,
     key: Key,
     epoch: u64,
+    admitted_at: Instant,
     closer: Arc<dyn Closer>,
 }
 
@@ -122,7 +129,9 @@ struct Inner {
     self_agent: AgentPubKeyB64,
     self_key: Key,
     max_per_agent: usize,
-    max_admission_age: Duration,
+    max_admission_age_ms: AtomicU64,
+    refusals: AtomicU64,
+    overlap_admissions: AtomicU64,
     state: Mutex<RegistryState>,
 }
 
@@ -163,7 +172,9 @@ impl AccessControl {
             session_id,
             self_key: canon(&self_agent),
             max_per_agent,
-            max_admission_age: DEFAULT_MAX_ADMISSION_AGE,
+            max_admission_age_ms: AtomicU64::new(DEFAULT_MAX_ADMISSION_AGE.as_millis() as u64),
+            refusals: AtomicU64::new(0),
+            overlap_admissions: AtomicU64::new(0),
             self_agent,
             state: Mutex::new(RegistryState {
                 epoch: 0,
@@ -174,24 +185,40 @@ impl AccessControl {
         }))
     }
 
-    /// Set the maximum admission age (call BEFORE sharing the handle or binding a publication).
-    /// Zero selects [`DEFAULT_MAX_ADMISSION_AGE`]; values are clamped into
-    /// [`MIN_ADMISSION_AGE`]..=[`MAX_ADMISSION_AGE`]. There is no way to disable it.
-    pub fn with_max_admission_age(mut self, age: Duration) -> Self {
+    /// Builder form of [`Self::set_max_admission_age`].
+    pub fn with_max_admission_age(self, age: Duration) -> Self {
+        self.set_max_admission_age(age);
+        self
+    }
+
+    /// Set the maximum admission age; it applies to sessions registered AFTERWARDS. Zero selects
+    /// [`DEFAULT_MAX_ADMISSION_AGE`]; values are clamped into
+    /// [`MIN_ADMISSION_AGE`]..=[`MAX_ADMISSION_AGE`]. There is no way to disable it. (The 200 ms
+    /// floor exists so tests can exercise expiry; production values are minutes.)
+    pub fn set_max_admission_age(&self, age: Duration) {
         let age = if age.is_zero() {
             DEFAULT_MAX_ADMISSION_AGE
         } else {
             age.clamp(MIN_ADMISSION_AGE, MAX_ADMISSION_AGE)
         };
-        Arc::get_mut(&mut self.0)
-            .expect("with_max_admission_age must be called before the AccessControl is shared")
-            .max_admission_age = age;
-        self
+        self.0
+            .max_admission_age_ms
+            .store(age.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// The enforced maximum admission age of private connections (always finite).
     pub fn max_admission_age(&self) -> Duration {
-        self.0.max_admission_age
+        Duration::from_millis(self.0.max_admission_age_ms.load(Ordering::SeqCst))
+    }
+
+    /// Registrations admitted ABOVE the per-agent cap through the bounded renewal overlap.
+    pub fn overlap_admissions(&self) -> u64 {
+        self.0.overlap_admissions.load(Ordering::SeqCst)
+    }
+
+    /// Registrations refused so far (not allowed, per-agent cap, duplicate): diagnostics/tests.
+    pub fn registration_refusals(&self) -> u64 {
+        self.0.refusals.load(Ordering::SeqCst)
     }
 
     /// The application session id every proof is bound to.
@@ -316,6 +343,7 @@ impl AccessControl {
                 kind: SessionKind::PublicViewer,
                 key: Key::Opaque(String::new()),
                 epoch,
+                admitted_at: Instant::now(),
                 closer,
             },
         );
@@ -344,19 +372,38 @@ impl AccessControl {
             key: canon(&agent),
             kind: SessionKind::Admitted(agent),
             epoch: st.epoch,
+            admitted_at: Instant::now(),
             closer,
         };
         if !Self::entry_allowed(&self.0.self_key, &st.resolved, &entry) {
+            self.0.refusals.fetch_add(1, Ordering::SeqCst);
             return Err(Refusal::Admission(RefusalReason::NotAllowed));
         }
-        let same_agent = st
+        // Per-agent cap, with ONE bounded renewal overlap: a replacement connection (renewal is a
+        // new connection with a fresh proof) may exceed the cap while its predecessor is in its
+        // RENEWAL PHASE (older than `RENEWAL_PHASE` of the admission age, i.e. about to expire).
+        // So the agent can hold at most `cap` normal sessions plus one replacement per
+        // old-enough session: never more than 2 x cap, and only while those old sessions last.
+        let renewal_after = self.max_admission_age().mul_f64(RENEWAL_PHASE);
+        let (same_agent, renewing) = st
             .sessions
             .values()
             .filter(|e| matches!(e.kind, SessionKind::Admitted(_)) && e.key == entry.key)
-            .count();
-        if same_agent >= self.0.max_per_agent {
+            .fold((0usize, 0usize), |(n, r), e| {
+                (
+                    n + 1,
+                    r + usize::from(e.admitted_at.elapsed() >= renewal_after),
+                )
+            });
+        let cap = self.0.max_per_agent;
+        let allowed = same_agent < cap || (same_agent < 2 * cap && renewing > same_agent - cap);
+        if !allowed {
             // One allowed (or compromised) agent cannot take the whole admitted pool.
+            self.0.refusals.fetch_add(1, Ordering::SeqCst);
             return Err(Refusal::Overload);
+        }
+        if same_agent >= cap {
+            self.0.overlap_admissions.fetch_add(1, Ordering::SeqCst);
         }
         let epoch = st.epoch;
         st.sessions.insert(conn_seq, entry);
@@ -611,6 +658,61 @@ mod tests {
                 Err(other) => panic!("unexpected refusal {other:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    //! UNIT tests of the bounded renewal overlap (real clock, tiny admission age).
+    use super::*;
+
+    struct C;
+    impl Closer for C {
+        fn close(&self, _: u32, _: &'static str) {}
+    }
+
+    #[test]
+    fn overlap_is_allowed_only_for_sessions_in_their_renewal_phase_and_never_beyond_twice_the_cap()
+    {
+        let ac = AccessControl::with_max_sessions_per_agent(
+            SessionId(uuid::Uuid::from_u128(1)),
+            "self".into(),
+            AccessPolicy::private(["bob".to_string()]),
+            2,
+        )
+        .with_max_admission_age(Duration::from_millis(400));
+        let reg = |n| ac.register_admitted(n, "bob".into(), Arc::new(C));
+        let _a = reg(1).unwrap();
+        let _b = reg(2).unwrap();
+        // At the cap and nothing is old enough: refused.
+        assert!(matches!(reg(3), Err(Refusal::Overload)));
+        std::thread::sleep(Duration::from_millis(160)); // > 0.35 * 400 ms
+                                                        // Both are now renewing: two replacements fit, a third (beyond 2 x cap) does not.
+        let _c = reg(3).unwrap();
+        let _d = reg(4).unwrap();
+        assert!(matches!(reg(5), Err(Refusal::Overload)));
+        assert_eq!(ac.admitted_agents().len(), 4);
+        assert!(ac.registration_refusals() >= 2);
+    }
+
+    #[test]
+    fn one_old_session_allows_exactly_one_extra() {
+        let ac = AccessControl::with_max_sessions_per_agent(
+            SessionId(uuid::Uuid::from_u128(1)),
+            "self".into(),
+            AccessPolicy::private(["bob".to_string()]),
+            2,
+        )
+        .with_max_admission_age(Duration::from_millis(400));
+        let _a = ac.register_admitted(1, "bob".into(), Arc::new(C)).unwrap();
+        std::thread::sleep(Duration::from_millis(160));
+        let _b = ac.register_admitted(2, "bob".into(), Arc::new(C)).unwrap(); // young
+                                                                              // 2 sessions == cap, only ONE of them is old: exactly one extra replacement.
+        let _c = ac.register_admitted(3, "bob".into(), Arc::new(C)).unwrap();
+        assert!(matches!(
+            ac.register_admitted(4, "bob".into(), Arc::new(C)),
+            Err(Refusal::Overload)
+        ));
     }
 }
 

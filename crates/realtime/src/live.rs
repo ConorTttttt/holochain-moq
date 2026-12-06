@@ -758,7 +758,7 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
         };
         tokio::select! {
             biased;
-            // Maximum admission age (measured from REGISTER): close, retryable once with a fresh
+            // Maximum admission age (measured from REGISTER): close, retryable with a fresh
             // proof on a new connection. The viewer side renews before this (`crate::renewal`).
             _ = expiry => {
                 refuse(&closer, &waiter, Refusal::Expired).await;

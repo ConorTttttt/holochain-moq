@@ -29,7 +29,8 @@ pub use admission::{
     is_admission_refused, present_proof, refusal_reason, retryable_admission_code,
     AdmissionIdentity, AdmissionRefused, AdmissionSetupError, Binding, DecodeError, ProofBytes,
     ProofSignature, ProofV2, Refusal, RefusalReason, RetryableAdmission,
-    ACCESS_POLICY_CHANGED_CODE, ADMISSION_REFUSED_CODE, ADMISSION_REFUSED_REASON, PROOF_V2_LEN,
+    ACCESS_POLICY_CHANGED_CODE, ADMISSION_EXPIRED_CODE, ADMISSION_REFUSED_CODE,
+    ADMISSION_REFUSED_REASON, PROOF_V2_LEN,
 };
 pub use frames::{
     publish_frames, FrameSource, GeneratedFrame, SequenceReport, SyntheticFrameSource,
@@ -53,8 +54,7 @@ pub use renewal::{AdmissionRenewalFailed, RenewalPolicy, RenewingSubscription};
 pub use stats::{PublicationStats, QuicPathStats, Stat, SubscriptionStats};
 pub use subscribe::{
     is_transport_lost, AdmissionSigner, MoqKeyframeRequester, MoqSubscribeNode, MoqSubscription,
-    ReceiveLimitExceeded, ReceiveLimits,
-    TransportLost, SUBSCRIPTION_QUEUE_AGE, SUBSCRIPTION_QUEUE_CAPACITY,
-    SUBSCRIPTION_QUEUE_MAX_BYTES,
+    ReceiveLimitExceeded, ReceiveLimits, TransportLost, SUBSCRIPTION_QUEUE_AGE,
+    SUBSCRIPTION_QUEUE_CAPACITY, SUBSCRIPTION_QUEUE_MAX_BYTES,
 };
 pub use transport::{Publication, PublishTransport, SubscribeTransport, Subscription};

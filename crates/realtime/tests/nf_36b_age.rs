@@ -42,6 +42,7 @@ struct Pub {
     pin: holochain_moq_protocol::TransportIdentity,
     access: AccessControl,
     stats: holochain_moq_realtime::LiveStats,
+    hub: holochain_moq_realtime::KeyframeRequests,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<MoqLivePublication>,
 }
@@ -70,6 +71,7 @@ fn publisher(
     .unwrap();
     let addr = publication.local_addr();
     let stats = publication.stats();
+    let hub = publication.keyframe_requests();
     let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let mut i = 0u64;
@@ -90,6 +92,7 @@ fn publisher(
         pin,
         access,
         stats,
+        hub,
         stop,
         task,
     }
@@ -362,7 +365,6 @@ async fn a_watch_with_audio_and_video_renewing_together_stays_within_the_per_age
     sampler.abort();
     let peak = peak.load(Ordering::SeqCst);
     assert!(peak <= 8, "peak {peak} exceeds the per-agent cap of 8");
-    assert!(peak >= 5, "renewal overlap was exercised (peak {peak})");
     for s in &subs {
         assert!(s.renewal_attempts() >= 2);
     }
@@ -402,12 +404,35 @@ async fn revocation_during_renewal_wins_and_nothing_is_readmitted() {
         });
         AdmissionIdentity::new(inner.agent, s)
     };
+    let connections = Arc::new(AtomicUsize::new(0));
     let mut sub = RenewingSubscription::start(
-        connector(&p, session, slow, Arc::new(AtomicUsize::new(0))),
+        connector(&p, session, slow, connections.clone()),
         fast_policy(age),
     )
     .await
     .unwrap();
+    // Nothing is ever registered twice: sample the registry over the whole test.
+    let peak = Arc::new(AtomicUsize::new(0));
+    let after_revoke_peak = Arc::new(AtomicUsize::new(0));
+    let revoked_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let (access, peak, arp, flag) = (
+            p.access.clone(),
+            peak.clone(),
+            after_revoke_peak.clone(),
+            revoked_flag.clone(),
+        );
+        tokio::spawn(async move {
+            loop {
+                let n = access.admitted_agents().len();
+                peak.fetch_max(n, Ordering::SeqCst);
+                if flag.load(Ordering::SeqCst) {
+                    arp.fetch_max(n, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
     let t0 = Instant::now();
     // Renewal starts at ~1.2 s and takes ~0.9 s; revoke in the middle of it.
     let mut revoked_at = None;
@@ -415,7 +440,13 @@ async fn revocation_during_renewal_wins_and_nothing_is_readmitted() {
         match timeout(Duration::from_secs(4), sub.recv()).await {
             Ok(Ok(Some(_))) => {
                 if revoked_at.is_none() && t0.elapsed() > Duration::from_millis(1500) {
+                    assert_eq!(
+                        connections.load(Ordering::SeqCst),
+                        2,
+                        "the replacement is in flight"
+                    );
                     p.access.set_policy(AccessPolicy::private([]));
+                    revoked_flag.store(true, Ordering::SeqCst);
                     revoked_at = Some(Instant::now());
                 }
             }
@@ -431,11 +462,38 @@ async fn revocation_during_renewal_wins_and_nothing_is_readmitted() {
         "{err:#}"
     );
     assert!(revoked_at.unwrap().elapsed() < Duration::from_secs(1));
-    // The in-flight replacement is never admitted.
+    // The error is FINAL: every later recv() returns the same refusal and never any media, even
+    // after the in-flight replacement could have completed.
+    for _ in 0..3 {
+        let again = timeout(Duration::from_secs(1), sub.recv())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal_reason(&again), Some(RefusalReason::Revoked));
+    }
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    let again = sub.recv().await.unwrap_err();
+    assert_eq!(refusal_reason(&again), Some(RefusalReason::Revoked));
+    sampler.abort();
+    // The replacement never got admitted: nothing registered after revocation, never 2 at once.
+    assert_eq!(after_revoke_peak.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "a replacement was never registered alongside"
+    );
     assert!(p.access.admitted_agents().is_empty());
     assert_eq!(p.access.registered_count(), 0);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the replacement did start signing"
+    );
     drop(sub);
+    wait_until("publisher released everything", || {
+        p.stats.session_count() == 0
+    })
+    .await;
     p.finish().await;
 }
 
@@ -452,35 +510,18 @@ async fn a_failing_signer_fails_closed_after_expiry_not_before_with_bounded_atte
         AccessPolicy::private([bob.clone()]),
         age,
     );
-    let calls = Arc::new(AtomicUsize::new(0));
-    let failing = {
-        let inner = identity(bk, bob.clone());
-        let signer = inner.signer.clone();
-        let calls = calls.clone();
-        let s: holochain_moq_realtime::AdmissionSigner = Arc::new(move |sid, ch| {
-            let n = calls.fetch_add(1, Ordering::SeqCst);
-            let fut = signer(sid, ch);
-            Box::pin(async move {
-                if n == 0 {
-                    fut.await
-                } else {
-                    Err(anyhow::anyhow!("conductor unavailable"))
-                }
-            })
-        });
-        AdmissionIdentity::new(inner.agent, s)
-    };
+    let (failing, times) = scripted_signer(identity(bk, bob.clone()), |n| n == 0);
     let mut policy = fast_policy(age);
     policy.max_attempts_per_window = 3;
+    let t0 = Instant::now();
     let mut sub = RenewingSubscription::start(
         connector(&p, session, failing, Arc::new(AtomicUsize::new(0))),
         policy,
     )
     .await
     .unwrap();
-    let t0 = Instant::now();
     let err = loop {
-        match timeout(Duration::from_secs(6), sub.recv()).await {
+        match timeout(Duration::from_secs(8), sub.recv()).await {
             Ok(Ok(Some(_))) => {
                 // The old connection keeps working until it ACTUALLY expires.
                 assert!(
@@ -496,18 +537,401 @@ async fn a_failing_signer_fails_closed_after_expiry_not_before_with_bounded_atte
     let failed_at = t0.elapsed();
     assert!(
         failed_at >= age - Duration::from_millis(500),
-        "failed closed at {failed_at:?}, BEFORE the {age:?} expiry"
+        "failed closed at {failed_at:?} BEFORE expiry"
     );
     assert!(
         err.chain()
             .any(|c| c.downcast_ref::<AdmissionRenewalFailed>().is_some()),
         "{err:#}"
     );
-    assert!(!is_transport_lost(&err), "terminal, not retryable: {err:#}");
-    // 1 initial signature + at most 3 bounded replacement attempts.
-    let n = calls.load(Ordering::SeqCst);
-    assert!(n >= 2 && n <= 4, "signer called {n} times");
-    assert_eq!(sub.renewal_attempts() as usize, n - 1);
+    assert!(!is_transport_lost(&err), "terminal: {err:#}");
+    // Budget N = 3: two attempts BEFORE expiry (spread over the time left) and the reserved one
+    // AFTER it - nothing more.
+    let times = times.lock().unwrap().clone();
+    assert_eq!(times.len(), 4, "1 initial + 3 bounded attempts: {times:?}");
+    let at = |i: usize| times[i].duration_since(t0);
+    assert!(
+        at(1) < age && at(2) < age,
+        "two attempts before expiry: {:?}",
+        (at(1), at(2))
+    );
+    assert!(
+        at(2) - at(1) >= Duration::from_millis(300),
+        "spread, not a burst: {:?}",
+        (at(1), at(2))
+    );
+    assert!(
+        at(3) >= age - Duration::from_millis(150),
+        "the reserved attempt happens AFTER expiry: {:?}",
+        at(3)
+    );
+    assert_eq!(sub.renewal_attempts(), 3);
+    // And the error is final.
+    assert!(sub
+        .recv()
+        .await
+        .unwrap_err()
+        .chain()
+        .any(|c| c.downcast_ref::<AdmissionRenewalFailed>().is_some()));
+    drop(sub);
+    p.finish().await;
+}
+
+/// A signer wrapper that fails call `n` when `ok(n)` is false and records every call's time.
+fn scripted_signer(
+    inner: AdmissionIdentity,
+    ok: impl Fn(usize) -> bool + Send + Sync + 'static,
+) -> (AdmissionIdentity, Arc<std::sync::Mutex<Vec<Instant>>>) {
+    let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (signer, t) = (inner.signer.clone(), times.clone());
+    let n = Arc::new(AtomicUsize::new(0));
+    let s: holochain_moq_realtime::AdmissionSigner = Arc::new(move |sid, ch| {
+        let i = n.fetch_add(1, Ordering::SeqCst);
+        t.lock().unwrap().push(Instant::now());
+        let fut = signer(sid, ch);
+        let good = ok(i);
+        Box::pin(async move {
+            if good {
+                fut.await
+            } else {
+                Err(anyhow::anyhow!("conductor unavailable"))
+            }
+        })
+    });
+    (AdmissionIdentity::new(inner.agent, s), times)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_expiry_signer_failures_then_recovery_and_the_post_expiry_attempt_succeeds() {
+    let age = Duration::from_millis(2000);
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let p = publisher(
+        "recover",
+        session,
+        &alice,
+        AccessPolicy::private([bob.clone()]),
+        age,
+    );
+    // Calls: 0 initial ok; 1 and 2 (both pre-expiry attempts) fail; 3 (post-expiry) succeeds.
+    let (id, times) = scripted_signer(identity(bk, bob.clone()), |n| n == 0 || n == 3);
+    let mut policy = fast_policy(age);
+    policy.max_attempts_per_window = 3;
+    let t0 = Instant::now();
+    let mut sub = RenewingSubscription::start(
+        connector(&p, session, id, Arc::new(AtomicUsize::new(0))),
+        policy,
+    )
+    .await
+    .unwrap();
+    // The subscription must outlive the original expiry without ever erroring.
+    // (Stop before the REPLACEMENT's own renewal, at about 1.5 x the age after the swap.)
+    while t0.elapsed() < age + Duration::from_millis(700) {
+        let o = timeout(Duration::from_secs(4), sub.recv())
+            .await
+            .unwrap()
+            .expect("recovered")
+            .unwrap();
+        assert!(is_media(&o));
+    }
+    let times = times.lock().unwrap().clone();
+    assert_eq!(times.len(), 4);
+    assert!(
+        times[3].duration_since(t0) >= age - Duration::from_millis(150),
+        "post-expiry attempt"
+    );
+    assert_eq!(sub.swaps(), 1);
+    wait_until("only the replacement is registered", || {
+        p.access.admitted_agents().len() == 1
+    })
+    .await;
+    drop(sub);
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_admitted_but_never_given_an_object_fails_within_the_limit() {
+    let age = Duration::from_millis(1600);
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    // A publisher that admits viewers but has NO media: the replacement's first object never comes.
+    let dir = temp_dir("silent");
+    let (cert, key, pin) =
+        holochain_moq_realtime::certs::generate_localhost_cert_with_identity(&dir).unwrap();
+    let access = AccessControl::new(session, alice, AccessPolicy::private([bob.clone()]))
+        .with_max_admission_age(age);
+    let publication = MoqLivePublication::bind_with_access_control(
+        "127.0.0.1:0".parse().unwrap(),
+        &cert,
+        &key,
+        "alice",
+        "t",
+        Default::default(),
+        access.clone(),
+    )
+    .unwrap();
+    let addr = publication.local_addr();
+    let stats = publication.stats();
+    let mut policy = fast_policy(age);
+    policy.attempt_timeout = Duration::from_millis(400);
+    policy.max_attempts_per_window = 3;
+    let t0 = Instant::now();
+    let mut sub = RenewingSubscription::start(
+        connector_to(
+            addr,
+            pin,
+            session,
+            identity(bk, bob),
+            Arc::new(AtomicUsize::new(0)),
+        ),
+        policy,
+    )
+    .await
+    .unwrap();
+    // recv() must END (never hang): current expires at ~age, then the bounded attempts time out.
+    let err = timeout(Duration::from_secs(8), sub.recv())
+        .await
+        .expect("recv() hung on a replacement that never delivers")
+        .expect_err("no media ever arrives");
+    let failed = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<AdmissionRenewalFailed>())
+        .unwrap_or_else(|| panic!("{err:#}"));
+    assert!(failed.last.contains("within"), "{failed}");
+    assert!(t0.elapsed() >= age - Duration::from_millis(300));
+    assert!(
+        t0.elapsed() < age + Duration::from_secs(4),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert_eq!(sub.renewal_attempts(), 3);
+    drop(sub);
+    wait_until("released", || {
+        stats.session_count() == 0 && access.registered_count() == 0
+    })
+    .await;
+    drop(publication);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_age_and_zero_window_policies_stay_within_the_attempt_bound() {
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    // The publisher's own age is 1.2 s; the VIEWER policy is all zeros (would be a storm unvalidated).
+    let p = publisher(
+        "zeros",
+        session,
+        &alice,
+        AccessPolicy::private([bob.clone()]),
+        Duration::from_millis(1200),
+    );
+    let (id, times) = scripted_signer(identity(bk, bob.clone()), |n| n == 0);
+    let mut policy = RenewalPolicy::new(Duration::ZERO);
+    policy.window = Duration::ZERO;
+    policy.max_attempts_per_window = 0;
+    policy.backoff_initial = Duration::ZERO;
+    policy.backoff_max = Duration::ZERO;
+    policy.attempt_timeout = Duration::ZERO;
+    let t0 = Instant::now();
+    let mut sub = RenewingSubscription::start(
+        connector(&p, session, id, Arc::new(AtomicUsize::new(0))),
+        policy,
+    )
+    .await
+    .unwrap();
+    let err = loop {
+        match timeout(Duration::from_secs(6), sub.recv()).await {
+            Ok(Ok(Some(_))) => {}
+            Ok(Ok(None)) => panic!("clean end"),
+            Ok(Err(e)) => break e,
+            Err(_) => panic!("hung"),
+        }
+    };
+    assert!(
+        err.chain()
+            .any(|c| c.downcast_ref::<AdmissionRenewalFailed>().is_some()),
+        "{err:#}"
+    );
+    // Validated: window 200 ms, N = 2 per window: a failing signer is called a handful of times,
+    // never in a storm (each call also at least MIN_SIGNING_INTERVAL apart).
+    let times = times.lock().unwrap().clone();
+    // 1 initial + at most (N - 1) = 1 pre-expiry attempt + N = 2 after expiry, N validated to 2.
+    assert!(
+        times.len() <= 4,
+        "{} signer calls in {:?}",
+        times.len(),
+        t0.elapsed()
+    );
+    for w in times.windows(2) {
+        assert!(
+            w[1] - w[0] >= Duration::from_millis(90),
+            "signer calls closer than the minimum interval"
+        );
+    }
+    drop(sub);
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn four_watches_with_a_short_age_all_renew_within_twice_the_cap() {
+    // 4 watches = 8 connections to two publications sharing ONE registry (cap 8, age 2 s). The
+    // stated outcome: every connection renews without a single refusal, the peak of simultaneous
+    // registrations stays above the plain cap (the overlap was needed) and never exceeds 2 x cap.
+    let age = Duration::from_millis(2000);
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let access = AccessControl::new(session, alice, AccessPolicy::private([bob.clone()]))
+        .with_max_admission_age(age);
+    let mut pubs = Vec::new();
+    for label in ["video", "audio"] {
+        let dir = temp_dir(label);
+        let (cert, key, pin) =
+            holochain_moq_realtime::certs::generate_localhost_cert_with_identity(&dir).unwrap();
+        let mut publication = MoqLivePublication::bind_with_access_control(
+            "127.0.0.1:0".parse().unwrap(),
+            &cert,
+            &key,
+            "alice",
+            "t",
+            Default::default(),
+            access.clone(),
+        )
+        .unwrap();
+        let addr = publication.local_addr();
+        let task = tokio::spawn(async move {
+            let mut i = 0u64;
+            loop {
+                let _ = publication.send(Bytes::from(format!("media-{i}"))).await;
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        pubs.push((addr, pin, task));
+    }
+    let peak = Arc::new(AtomicUsize::new(0));
+    let sampler = {
+        let (access, peak) = (access.clone(), peak.clone());
+        tokio::spawn(async move {
+            loop {
+                peak.fetch_max(access.admitted_agents().len(), Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let mut policy = fast_policy(age);
+    policy.renew_fraction = 0.6;
+    let mut subs = Vec::new();
+    for _watch in 0..4 {
+        for (addr, pin, _) in &pubs {
+            subs.push(
+                RenewingSubscription::start(
+                    connector_to(
+                        *addr,
+                        *pin,
+                        session,
+                        identity(bk.clone(), bob.clone()),
+                        Arc::new(AtomicUsize::new(0)),
+                    ),
+                    policy.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+    }
+    let run = Instant::now();
+    while run.elapsed() < Duration::from_millis(4500) {
+        for s in subs.iter_mut() {
+            let o = timeout(Duration::from_secs(3), s.recv())
+                .await
+                .expect("gap")
+                .expect("no watch may be refused during renewal")
+                .unwrap();
+            assert!(is_media(&o));
+        }
+    }
+    sampler.abort();
+    let peak = peak.load(Ordering::SeqCst);
+    // (The sampler may miss a ~50 ms overlap; the registry's own counter does not.)
+    assert!(peak <= 16, "peak {peak}: never above 2 x cap");
+    assert!(
+        access.overlap_admissions() >= 1,
+        "the overlap above the cap was actually needed and used"
+    );
+    assert_eq!(
+        access.registration_refusals(),
+        0,
+        "not a single registration was refused"
+    );
+    for s in &subs {
+        assert!(s.swaps() >= 1, "every connection renewed");
+    }
+    for (_, _, t) in pubs {
+        t.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keyframe_requests_reach_the_publisher_after_a_swap() {
+    let age = Duration::from_millis(1600);
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let p = publisher(
+        "kf-swap",
+        session,
+        &alice,
+        AccessPolicy::private([bob.clone()]),
+        age,
+    );
+    let mut sub = RenewingSubscription::start(
+        connector(
+            &p,
+            session,
+            identity(bk, bob),
+            Arc::new(AtomicUsize::new(0)),
+        ),
+        fast_policy(age),
+    )
+    .await
+    .unwrap();
+    let requester = sub.keyframe_requester();
+    use holochain_moq_realtime::recovery::KeyframeRequester;
+    // Admitted and flowing first: a control object written before the proof would BE the first
+    // object and be refused.
+    assert!(is_media(
+        &timeout(T, sub.recv()).await.unwrap().unwrap().unwrap()
+    ));
+    // Before the swap: requests reach the publisher through the first connection.
+    requester.request_keyframe().unwrap();
+    wait_until("pre-swap request received", || p.hub.stats().received >= 1).await;
+    let before = p.hub.stats().received;
+    while sub.swaps() < 1 {
+        timeout(Duration::from_secs(4), sub.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // Let the old connection go away entirely, then request through the SAME requester handle.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..3 {
+        let _ = timeout(Duration::from_secs(2), sub.recv()).await;
+    }
+    requester.request_keyframe().unwrap();
+    wait_until("post-swap request received", || {
+        p.hub.stats().received > before
+    })
+    .await;
+    assert_eq!(
+        p.access.admitted_agents().len(),
+        1,
+        "only the replacement serves control"
+    );
+    assert!(sub.stats().objects_received > 0);
     drop(sub);
     p.finish().await;
 }

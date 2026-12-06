@@ -300,14 +300,24 @@ async fn cancel_racing_admission_never_leaves_a_registration() {
             .subscribe_with_cancel("t", after(Duration::from_millis(i * 2)))
             .await
             .unwrap();
-        // Whatever won, once the viewer's subscription ended the registry must drain.
-        let _ = timeout(Duration::from_secs(3), async {
+        // The cancel always fires eventually, so the ONLY way this subscription can end is
+        // `Cancelled` (never a clean end, a refusal or a transport loss), whoever won the race.
+        let ended = timeout(Duration::from_secs(3), async {
             loop {
                 match sub.recv().await {
                     Ok(Some(_)) => {}
-                    _ => break,
+                    other => break other,
                 }
             }
+        })
+        .await
+        .expect("cancel must end the subscription");
+        let err = ended.expect_err("a cancelled viewer's recv() must error, not end cleanly");
+        assert!(is_cancelled(&err), "iteration {i}: {err:#}");
+        // Registry state BEFORE the node/subscription are dropped: the cancel itself closed the
+        // connection, so the publisher drains without any help from drops.
+        wait_until("cancel alone released the publisher session", || {
+            stats.session_count() == 0 && access.registered_count() == 0
         })
         .await;
         drop(sub);

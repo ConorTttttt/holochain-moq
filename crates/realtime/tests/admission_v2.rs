@@ -1102,6 +1102,10 @@ async fn aggregate_preadmission_pool_cap() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn zero_holochain_calls_after_admission() {
+    // NOTE: the invariant tested is: one signature per connection ATTEMPT, none for any media
+    // object or keyframe recovery. Maximum-admission-age renewal (`crate::renewal`) is a documented
+    // EXPLICIT EXCEPTION that signs once per renewal while media flows (see the `admission`
+    // module docs); it is pending owner acceptance and does not relax this test.
     let session = sid();
     let (_ak, alice) = keypair(1);
     let (bk, bob) = keypair(2);

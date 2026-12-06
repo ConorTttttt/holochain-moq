@@ -39,8 +39,8 @@ use crate::{directory::PeerDirectory, error::NodeError, node::AdmissionProof, no
 use bytes::Bytes;
 use holochain_moq_protocol::{AgentPubKeyB64, Stream};
 use holochain_moq_realtime::{
-    is_transport_lost, transport::Subscription, MoqSubscribeNode, MoqSubscription,
-    SubscriptionStats, TransportPath,
+    is_transport_lost, retryable_admission_code, transport::Subscription, MoqSubscribeNode,
+    MoqSubscription, SubscriptionStats, TransportPath, ADMISSION_EXPIRED_CODE,
 };
 use std::{sync::Arc, time::Duration};
 use thiserror::Error;
@@ -116,6 +116,51 @@ fn random_unit() -> f64 {
         .build_hasher()
         .finish();
     (bits >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Minimum pause before reconnecting after an admission-coded close (jittered 75-100%).
+pub const ADMISSION_CLOSE_MIN_DELAY: Duration = Duration::from_secs(1);
+/// At most this many admission-coded closes are retried per minute; beyond it the subscription
+/// fails (each retry costs a signature, i.e. an application-side zome call).
+pub const MAX_ADMISSION_CLOSES_PER_MINUTE: usize = 6;
+/// An age-expiry close (`0x4145`) is retried with a fresh proof; but if the NEW session is expired
+/// again within this long, the publisher's age is not workable for this viewer and it is terminal.
+pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
+
+/// Rate and recurrence gate for admission-coded closes (see the constants above).
+#[derive(Debug, Default)]
+pub struct AdmissionCloseGate {
+    closes: std::collections::VecDeque<tokio::time::Instant>,
+    session_started: Option<tokio::time::Instant>,
+}
+
+impl AdmissionCloseGate {
+    pub fn session_started(&mut self, at: tokio::time::Instant) {
+        self.session_started = Some(at);
+    }
+
+    /// `Ok(delay)`: reconnect after `delay`. `Err(())`: do not retry.
+    pub fn on_close(&mut self, code: u32, now: tokio::time::Instant) -> Result<Duration, ()> {
+        if code == ADMISSION_EXPIRED_CODE
+            && self
+                .session_started
+                .is_some_and(|t| now.saturating_duration_since(t) < EXPIRY_RETRY_FLOOR)
+        {
+            return Err(());
+        }
+        while self
+            .closes
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(60))
+        {
+            self.closes.pop_front();
+        }
+        if self.closes.len() >= MAX_ADMISSION_CLOSES_PER_MINUTE {
+            return Err(());
+        }
+        self.closes.push_back(now);
+        Ok(ADMISSION_CLOSE_MIN_DELAY.mul_f64(0.75 + 0.25 * (1.0 - random_unit())))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +249,8 @@ pub struct ReconnectingSubscriber<D: PeerDirectory> {
     session: Option<Session>,
     state: watch::Sender<ConnectionState>,
     reconnects: u32,
+    /// Bounds how fast admission-coded closes (0x4145/0x4146/0x4147) can cause new signatures.
+    close_gate: AdmissionCloseGate,
 }
 
 impl<D: PeerDirectory> ReconnectingSubscriber<D> {
@@ -302,9 +349,11 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             session: None,
             state,
             reconnects: 0,
+            close_gate: AdmissionCloseGate::default(),
         };
         match this.establish().await {
             Ok((session, _)) => {
+                this.close_gate.session_started(tokio::time::Instant::now());
                 this.session = Some(session);
                 this.state.send_replace(ConnectionState::Connected);
                 Ok(this)
@@ -383,6 +432,25 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                     return Ok(Event::Completed);
                 }
                 Err(e) if is_transport_lost(&e) => {
+                    // An admission-coded close (age expired / overload / policy changed) makes
+                    // the next attempt SIGN again: bound how fast and how often that can happen.
+                    if let Some(code) = retryable_admission_code(&e) {
+                        match self.close_gate.on_close(code, tokio::time::Instant::now()) {
+                            Ok(delay) => {
+                                self.session = None;
+                                self.state
+                                    .send_replace(ConnectionState::Reconnecting { attempt: 1 });
+                                tokio::time::sleep(delay).await;
+                                return self.reconnect().await;
+                            }
+                            Err(()) => {
+                                tracing::warn!(code, "admission closes recur too fast; giving up");
+                                self.session = None;
+                                self.state.send_replace(ConnectionState::Failed);
+                                return Err(ReconnectError::Subscription(e));
+                            }
+                        }
+                    }
                     tracing::warn!(error = %e, "session lost; establishing a new one");
                     // The failed session is dropped here and never reused.
                     self.session = None;
@@ -402,6 +470,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
     async fn reconnect(&mut self) -> Result<Event, ReconnectError> {
         match self.establish().await {
             Ok((session, attempts)) => {
+                self.close_gate.session_started(tokio::time::Instant::now());
                 self.session = Some(session);
                 self.reconnects += 1;
                 self.state.send_replace(ConnectionState::Connected);
@@ -558,6 +627,38 @@ mod tests {
         let d: Vec<u128> = (1..=6).map(|a| p.delay_before(a).as_millis()).collect();
         assert_eq!(d, [0, 100, 200, 350, 350, 350]);
         assert_eq!(p.delay_before(u32::MAX), Duration::from_millis(350));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_closes_are_delayed_rate_limited_and_expiry_is_not_retried_in_a_loop() {
+        use tokio::time::{advance, Instant};
+        let mut g = AdmissionCloseGate::default();
+        // A session that lived long expires: retried once, after a pause.
+        g.session_started(Instant::now());
+        advance(Duration::from_secs(30)).await;
+        let d = g.on_close(ADMISSION_EXPIRED_CODE, Instant::now()).unwrap();
+        assert!(d >= ADMISSION_CLOSE_MIN_DELAY.mul_f64(0.75) && d <= ADMISSION_CLOSE_MIN_DELAY);
+        // The replacement session is expired again within seconds: terminal.
+        g.session_started(Instant::now());
+        advance(Duration::from_secs(2)).await;
+        assert!(g.on_close(ADMISSION_EXPIRED_CODE, Instant::now()).is_err());
+        // Overload / policy closes are retried but at most N per minute (signer calls bounded).
+        let mut allowed = 0;
+        for _ in 0..50 {
+            g.session_started(Instant::now());
+            advance(Duration::from_secs(1)).await;
+            if g.on_close(0x4146, Instant::now()).is_ok() {
+                allowed += 1;
+            }
+        }
+        assert_eq!(
+            allowed,
+            MAX_ADMISSION_CLOSES_PER_MINUTE - 1,
+            "{allowed} signer-triggering reconnects in 50 s"
+        );
+        // A minute later the budget is back.
+        advance(Duration::from_secs(61)).await;
+        assert!(g.on_close(0x4147, Instant::now()).is_ok());
     }
 
     #[test]
