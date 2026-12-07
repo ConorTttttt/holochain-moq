@@ -596,7 +596,9 @@ pub async fn present_proof(
     // 5. Sign (exactly one signer call per attempt), no faster than MIN_SIGNING_INTERVAL per
     // (publisher, session): a misbehaving renewal or reconnect loop cannot turn into a stream of
     // conductor zome calls.
-    signing_slot(pin, session_id).await;
+    signing_slot(pin, session_id)
+        .await
+        .map_err(anyhow::Error::from)?;
     let (agent, signature) = (identity.signer)(session_id, *binding.as_challenge())
         .await
         .context("signing the admission proof")?;
@@ -612,41 +614,265 @@ pub async fn present_proof(
         .map_err(|_| AdmissionSetupError::MalformedOwnAgent.into())
 }
 
-/// DEF: minimum spacing between signer calls for one (publisher certificate fingerprint,
-/// session id). WHERE IT SITS: inside [`present_proof`], immediately before the signer is called;
-/// `MoqSubscribeNode::subscribe` calls `present_proof` once per connection, in the session task,
-/// AFTER the QUIC and MoQ setup succeeded. The spacing table is process-global (shared by every
-/// node, reconnect and renewal in the process). Later callers are DELAYED, not refused. It does not
-/// limit connection attempts, only signatures; the reconnect layer's close gate
-/// (`holochain_moq_node::AdmissionCloseGate`) bounds redials. Not a security boundary (a caller can
-/// bypass it by calling its signer directly); it bounds accidental amplification.
+// ------------------------------------------------------------------------------------------
+// Signer budget (sliding window) and spacing
+// ------------------------------------------------------------------------------------------
+
+/// DEF: SIGNER BUDGET - the enforced bound on signer (Holochain zome) calls made through
+/// [`present_proof`], checked BEFORE every signer call (so `establish` retries, reconnects and
+/// renewals alike), under one lock, as THREE sliding windows that must all have room:
+///
+/// 1. per SESSION id (`SIGNER_SESSION_*`): the key a hostile publisher CANNOT rotate (it does not
+///    control the session id the viewer asks for; rotating its certificate or advertising a relay
+///    pin gives it nothing);
+/// 2. per (publisher certificate fingerprint, session id) (`SIGNER_PIN_*`): an ADDITIONAL limit per
+///    publication. It has the same per-minute cap as the session window and a LOWER hourly cap
+///    (a pin carries about half of a session's connections);
+/// 3. one process-wide ceiling (`SIGNER_GLOBAL_*`) across every session.
+///
+/// SIZING (production minimum admission age: 5 minutes; `MIN_ADMISSION_AGE`, 200 ms, is a TEST
+/// floor only). Supported maximum: 4 audio+video watches of one stream = 8 connections per session
+/// (2 pins, 4 connections per pin). A renewal cycle is 0.75 x age minus up to 0.10 x age of
+/// jitter, i.e. 0.65 to 0.75 x age. At 300 s that is 195 to 225 s, so 16.0 to 18.5 cycles per hour
+/// per connection. Per hour per session: 8 x 18.5 = 148 renewals + 3 network blips x 8 = 24 =
+/// 172, cap 240 (about 1.4x margin for retries). Per pin: 4 x 18.5 = 74 + 12 = 86, cap 120. At the
+/// 15-minute default it is 5.3 cycles per hour, far below. A blip reconnects all 8 connections at
+/// once, so the per-minute caps are 8. Global hourly cap 960 = 4 sessions at the session cap.
+///
+/// WORST CASE (stated, not prevented): the process-wide window is shared by every session in the
+/// process. Hostile PRIVATE sessions that the viewer is made to watch can consume it, after which
+/// EVERY legitimate private renewal and reconnect in the process is refused; after
+/// `max_budget_wait` those streams fail terminally (`AdmissionRenewalFailed` or `Failed`). The
+/// budget bounds Holochain signer calls from the viewer process; it does NOT protect availability
+/// and can reduce it under attack. See the handoff "Known limitations (release blockers)".
+pub const SIGNER_SHORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+pub const SIGNER_LONG_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+pub const SIGNER_SESSION_SHORT_CAP: usize = 8;
+pub const SIGNER_SESSION_LONG_CAP: usize = 240;
+pub const SIGNER_PIN_SHORT_CAP: usize = 8;
+pub const SIGNER_PIN_LONG_CAP: usize = 120;
+pub const SIGNER_GLOBAL_SHORT_CAP: usize = 64;
+pub const SIGNER_GLOBAL_LONG_CAP: usize = 960;
+
+/// DEF: minimum spacing between signer calls for one key (a DELAY, never a refusal). A cheap
+/// burst-smoother in front of the budget; it is NOT the bound (the budget is) and not a security
+/// boundary: a caller can bypass both by calling its signer directly. WHERE both sit: inside
+/// [`present_proof`], immediately before the signer is called; `MoqSubscribeNode::subscribe` calls
+/// it once per connection, in the session task, AFTER QUIC and MoQ setup succeeded.
 pub const MIN_SIGNING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
-type SlotKey = ([u8; 32], [u8; 16]);
-
-fn slots() -> &'static std::sync::Mutex<std::collections::HashMap<SlotKey, tokio::time::Instant>> {
-    static SLOTS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<SlotKey, tokio::time::Instant>>,
-    > = std::sync::OnceLock::new();
-    SLOTS.get_or_init(Default::default)
+/// The signer budget is exhausted for this (publisher, session): the signer was NOT called. It is
+/// retryable after `retry_after` (not terminal, not a refusal, not a failed admission) and wraps a
+/// [`crate::TransportLost`], so the reconnect layer retries; the layers above wait `retry_after`
+/// instead of retrying at once.
+#[derive(Debug, thiserror::Error)]
+#[error("the signer budget is exhausted; retry after {retry_after:?}")]
+pub struct SignerBudgetExhausted {
+    pub retry_after: std::time::Duration,
+    #[source]
+    lost: crate::subscribe::TransportLost,
 }
 
-/// Reserve the next signing slot for `(pin, session)` and wait for it.
-async fn signing_slot(pin: &TransportIdentity, session_id: SessionId) {
-    let now = tokio::time::Instant::now();
-    let at = {
-        let mut m = slots().lock().unwrap();
-        if m.len() > 1024 {
-            m.retain(|_, t| *t + std::time::Duration::from_secs(60) > now);
+impl SignerBudgetExhausted {
+    pub fn new(retry_after: std::time::Duration) -> Self {
+        Self {
+            retry_after,
+            lost: crate::subscribe::TransportLost("signer budget exhausted".into()),
         }
-        let key = (pin.fingerprint, *session_id.0.as_bytes());
-        let at = m.get(&key).map_or(now, |next| (*next).max(now));
-        m.insert(key, at + MIN_SIGNING_INTERVAL);
-        at
+    }
+}
+
+/// How long to wait before signing again, if `err` is (or wraps) a [`SignerBudgetExhausted`].
+pub fn signer_budget_wait(err: &anyhow::Error) -> Option<std::time::Duration> {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<SignerBudgetExhausted>())
+        .map(|b| b.retry_after)
+}
+
+#[derive(Clone, Copy)]
+struct BudgetLimits {
+    session: (usize, usize),
+    pin: (usize, usize),
+    global: (usize, usize),
+}
+
+const PRODUCTION_LIMITS: BudgetLimits = BudgetLimits {
+    session: (SIGNER_SESSION_SHORT_CAP, SIGNER_SESSION_LONG_CAP),
+    pin: (SIGNER_PIN_SHORT_CAP, SIGNER_PIN_LONG_CAP),
+    global: (SIGNER_GLOBAL_SHORT_CAP, SIGNER_GLOBAL_LONG_CAP),
+};
+
+type SlotKey = ([u8; 32], [u8; 16]);
+type Log = std::collections::VecDeque<tokio::time::Instant>;
+
+struct Slots {
+    /// Next allowed signing instant per (pin, session) (spacing).
+    next: std::collections::HashMap<SlotKey, tokio::time::Instant>,
+    pin: std::collections::HashMap<SlotKey, Log>,
+    session: std::collections::HashMap<[u8; 16], Log>,
+    global: Log,
+    limits: BudgetLimits,
+}
+
+impl Slots {
+    fn new(limits: BudgetLimits) -> Self {
+        Slots {
+            next: Default::default(),
+            pin: Default::default(),
+            session: Default::default(),
+            global: Default::default(),
+            limits,
+        }
+    }
+}
+
+fn slots() -> &'static std::sync::Mutex<Slots> {
+    static SLOTS: std::sync::OnceLock<std::sync::Mutex<Slots>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Mutex::new(Slots::new(PRODUCTION_LIMITS)))
+}
+
+/// TEST ONLY: lift the signer budget so the many-connection regression suites are not throttled
+/// (production limits are constants and cannot be changed).
+#[cfg(any(test, feature = "test-insecure"))]
+pub fn relax_signer_budget_for_tests() {
+    let m = (usize::MAX, usize::MAX);
+    slots().lock().unwrap().limits = BudgetLimits {
+        session: m,
+        pin: m,
+        global: m,
+    };
+}
+
+/// TEST ONLY: record `count` grants for `session_id` as if they were taken `ago` ago (the
+/// PRODUCTION caps and window logic stay in force), so a test can start from an exhausted or
+/// nearly exhausted budget without making that many real signatures.
+#[cfg(any(test, feature = "test-insecure"))]
+pub fn inject_signer_grants_for_tests(
+    session_id: SessionId,
+    count: usize,
+    ago: std::time::Duration,
+) {
+    let at = tokio::time::Instant::now() - ago;
+    let mut s = slots().lock().unwrap();
+    let log = s.session.entry(*session_id.0.as_bytes()).or_default();
+    for _ in 0..count {
+        log.push_back(at);
+    }
+}
+
+/// TEST ONLY: restore the production limits and forget all history.
+#[cfg(any(test, feature = "test-insecure"))]
+pub fn reset_signer_budget_for_tests() {
+    *slots().lock().unwrap() = Slots::new(PRODUCTION_LIMITS);
+}
+
+/// Prune `log` and say how long until one more grant fits under `(short, long)`, or `None`.
+fn wait_for(
+    log: &mut Log,
+    caps: (usize, usize),
+    now: tokio::time::Instant,
+) -> Option<std::time::Duration> {
+    while log
+        .front()
+        .is_some_and(|t| now.saturating_duration_since(*t) >= SIGNER_LONG_WINDOW)
+    {
+        log.pop_front();
+    }
+    let pad = std::time::Duration::from_millis(1);
+    let mut wait: Option<std::time::Duration> = None;
+    let in_short: Vec<_> = log
+        .iter()
+        .filter(|t| now.saturating_duration_since(**t) < SIGNER_SHORT_WINDOW)
+        .copied()
+        .collect();
+    if in_short.len() >= caps.0 {
+        // The grant whose departure leaves room is the (len - cap + 1)-th oldest.
+        let t = in_short[in_short.len() - caps.0];
+        wait = Some((t + SIGNER_SHORT_WINDOW).saturating_duration_since(now) + pad);
+    }
+    if log.len() >= caps.1 {
+        let t = log[log.len() - caps.1];
+        let w = (t + SIGNER_LONG_WINDOW).saturating_duration_since(now) + pad;
+        wait = Some(wait.map_or(w, |x| x.max(w)));
+    }
+    wait
+}
+
+/// Take one signature from the budget for `key` at `now`, or say how long until one frees up.
+/// All three windows are checked first; a grant is recorded in all three or none.
+fn take_budget(
+    s: &mut Slots,
+    key: SlotKey,
+    now: tokio::time::Instant,
+) -> Result<(), std::time::Duration> {
+    if s.pin.len() > 1024 {
+        s.pin.retain(|_, g| {
+            g.back()
+                .is_some_and(|t| now.duration_since(*t) < SIGNER_LONG_WINDOW)
+        });
+    }
+    if s.session.len() > 1024 {
+        s.session.retain(|_, g| {
+            g.back()
+                .is_some_and(|t| now.duration_since(*t) < SIGNER_LONG_WINDOW)
+        });
+    }
+    let l = s.limits;
+    let waits = [
+        wait_for(s.session.entry(key.1).or_default(), l.session, now),
+        wait_for(s.pin.entry(key).or_default(), l.pin, now),
+        wait_for(&mut s.global, l.global, now),
+    ];
+    if let Some(w) = waits.into_iter().flatten().max() {
+        return Err(w);
+    }
+    s.session.entry(key.1).or_default().push_back(now);
+    s.pin.entry(key).or_default().push_back(now);
+    s.global.push_back(now);
+    Ok(())
+}
+
+/// How long until the SESSION-level and process-wide windows have room for one more signature
+/// (`None` = room now). Does NOT take a grant. The per-pin window is not known before dialling,
+/// so a `None` here does not guarantee the signer budget at `present_proof`; a `Some` is a sure
+/// refusal, so callers use it to avoid dialling a throttled attempt.
+pub fn signer_budget_peek(session_id: SessionId) -> Option<std::time::Duration> {
+    let mut s = slots().lock().unwrap();
+    let now = tokio::time::Instant::now();
+    let l = s.limits;
+    let a = wait_for(
+        s.session.entry(*session_id.0.as_bytes()).or_default(),
+        l.session,
+        now,
+    );
+    let b = wait_for(&mut s.global, l.global, now);
+    a.into_iter().chain(b).max()
+}
+
+/// Budget check (no waiting: an exhausted budget is an immediate typed error, never a busy wait),
+/// then the spacing delay (cancellable: it is just an await inside the caller's select).
+async fn signing_slot(
+    pin: &TransportIdentity,
+    session_id: SessionId,
+) -> Result<(), SignerBudgetExhausted> {
+    let key = (pin.fingerprint, *session_id.0.as_bytes());
+    let (now, at) = {
+        let mut s = slots().lock().unwrap();
+        // `now` is taken INSIDE the lock so the window logs stay sorted across threads.
+        let now = tokio::time::Instant::now();
+        take_budget(&mut s, key, now).map_err(SignerBudgetExhausted::new)?;
+        if s.next.len() > 1024 {
+            s.next
+                .retain(|_, t| *t + std::time::Duration::from_secs(60) > now);
+        }
+        let at = s.next.get(&key).map_or(now, |next| (*next).max(now));
+        s.next.insert(key, at + MIN_SIGNING_INTERVAL);
+        (now, at)
     };
     if at > now {
         tokio::time::sleep_until(at).await;
     }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1030,5 +1256,213 @@ mod tests {
             );
         }
         assert_eq!(format!("{p:?}"), "<redacted>");
+    }
+
+    // ---- signer budget (paused-time UNIT tests of the sliding windows) ----
+
+    fn key(pin: u8, session: u8) -> SlotKey {
+        ([pin; 32], [session; 16])
+    }
+
+    fn fresh() -> Slots {
+        Slots::new(PRODUCTION_LIMITS)
+    }
+
+    fn secs(n: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(n)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eight_signatures_per_minute_then_a_typed_wait_then_it_frees_up() {
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        for _ in 0..8 {
+            take_budget(&mut s, key(1, 1), t0).unwrap();
+        }
+        let wait = take_budget(&mut s, key(1, 1), t0).unwrap_err();
+        assert!(wait > secs(59) && wait <= secs(61), "{wait:?}");
+        // Another session (and pin) has its own budget.
+        take_budget(&mut s, key(2, 2), t0).unwrap();
+        tokio::time::advance(secs(59)).await;
+        assert!(take_budget(&mut s, key(1, 1), tokio::time::Instant::now()).is_err());
+        tokio::time::advance(secs(2)).await;
+        take_budget(&mut s, key(1, 1), tokio::time::Instant::now()).unwrap();
+    }
+
+    /// H1: a hostile publisher that rotates its certificate (a NEW pin per connection) for the
+    /// SAME session cannot get a fresh budget: the per-session window caps it.
+    #[tokio::test(start_paused = true)]
+    async fn rotating_the_pin_does_not_buy_a_fresh_budget_and_relay_and_direct_share_it() {
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        let mut granted = 0;
+        for i in 0..40u8 {
+            if take_budget(&mut s, key(i, 7), t0).is_ok() {
+                granted += 1;
+            }
+        }
+        assert_eq!(granted, SIGNER_SESSION_SHORT_CAP);
+        // A relay pin and a direct pin of one session share the session budget.
+        let mut s = fresh();
+        for _ in 0..4 {
+            take_budget(&mut s, key(1, 9), t0).unwrap(); // direct
+            take_budget(&mut s, key(2, 9), t0).unwrap(); // relay
+        }
+        assert!(take_budget(&mut s, key(1, 9), t0).is_err());
+        assert!(take_budget(&mut s, key(2, 9), t0).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_process_wide_ceiling_bounds_many_sessions() {
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        let granted = (0..200u8)
+            .filter(|i| take_budget(&mut s, key(*i, *i), t0).is_ok())
+            .count();
+        assert_eq!(granted, SIGNER_GLOBAL_SHORT_CAP);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_long_window_caps_sustained_signing() {
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        let mut granted = 0;
+        for minute in 0..59u64 {
+            for _ in 0..8 {
+                if take_budget(&mut s, key(1, 1), t0 + secs(minute * 61)).is_ok() {
+                    granted += 1;
+                }
+            }
+        }
+        assert_eq!(granted, SIGNER_PIN_LONG_CAP, "the hourly pin cap holds");
+        let wait = take_budget(&mut s, key(1, 1), t0 + secs(59 * 61)).unwrap_err();
+        assert!(wait > std::time::Duration::ZERO);
+    }
+
+    /// M1: the supported maximum (4 audio+video watches = 8 connections on 2 pins, one session)
+    /// at the 15-minute default with 3 network blips per hour never hits the budget over 4 hours.
+    #[tokio::test(start_paused = true)]
+    async fn four_av_watches_with_three_blips_per_hour_never_exhaust_the_budget() {
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        let mut events: Vec<(u64, u8)> = Vec::new(); // (second, pin)
+        for conn in 0..8u64 {
+            let pin = (conn % 2) as u8;
+            // Connections start 10 s apart; a renewal every 630 s (70% of 900 s) signs once (the
+            // long A/V renewal test measures exactly one signature per connection per cycle).
+            let mut t = conn * 10;
+            while t < 4 * 3600 {
+                events.push((t, pin)); // one signature per connection per renewal cycle
+                t += 630;
+            }
+        }
+        // 3 blips per hour: every connection reconnects within the same few seconds (1 sign each).
+        // A blip is placed where no renewal cycle falls within 70 s (a coincidence would merely
+        // WAIT up to a minute, which is the designed behaviour, not what this test measures).
+        let renewal_times: Vec<u64> = events.iter().map(|(t, _)| *t).collect();
+        for h in 0..4u64 {
+            for b in 0..3u64 {
+                let mut t = h * 3600 + 500 + b * 1100;
+                while renewal_times.iter().any(|r| r.abs_diff(t) < 70 + 8) {
+                    t += 10;
+                }
+                for conn in 0..8u64 {
+                    events.push((t + conn, (conn % 2) as u8));
+                }
+            }
+        }
+        events.sort();
+        for (t, pin) in events {
+            let now = t0 + secs(t);
+            tokio::time::advance(now.saturating_duration_since(tokio::time::Instant::now())).await;
+            take_budget(&mut s, key(pin, 1), now)
+                .unwrap_or_else(|w| panic!("legitimate use throttled at t={t}s (wait {w:?})"));
+        }
+    }
+
+    /// M3: the production minimum age (300 s) with the jitter extremes (renewal cycle 0.65 and
+    /// 0.75 x age = 195 s and 225 s): 8 connections on 2 pins and 3 blips per hour, over 4 hours,
+    /// never hit the budget.
+    #[tokio::test(start_paused = true)]
+    async fn four_av_watches_at_the_five_minute_minimum_age_fit_at_both_jitter_extremes() {
+        for cycle in [195u64, 225] {
+            let mut s = fresh();
+            let t0 = tokio::time::Instant::now();
+            let mut events: Vec<(u64, u8)> = Vec::new();
+            for conn in 0..8u64 {
+                let mut t = conn * 8; // the 8 connections renew within 56 s of each other
+                while t < 4 * 3600 {
+                    events.push((t, (conn % 2) as u8));
+                    t += cycle;
+                }
+            }
+            let renewals: Vec<u64> = events.iter().map(|(t, _)| *t).collect();
+            for h in 0..4u64 {
+                for b in 0..3u64 {
+                    let mut t = h * 3600 + 500 + b * 1100;
+                    // A blip (8 signatures within 7 s) must not share a 60 s window with a renewal
+                    // (the per-minute cap is 8): a coincidence would only WAIT, which is designed.
+                    while renewals.iter().any(|r| *r + 60 > t && *r < t + 7 + 60) {
+                        t += 10;
+                    }
+                    for conn in 0..8u64 {
+                        events.push((t + conn, (conn % 2) as u8));
+                    }
+                }
+            }
+            events.sort();
+            let mut per_hour = [0usize; 5];
+            for (t, pin) in events {
+                per_hour[(t / 3600) as usize] += 1;
+                let now = t0 + secs(t);
+                tokio::time::advance(now.saturating_duration_since(tokio::time::Instant::now()))
+                    .await;
+                take_budget(&mut s, key(pin, 1), now)
+                    .unwrap_or_else(|w| panic!("cycle {cycle}: throttled at t={t}s (wait {w:?})"));
+            }
+            // The worst hour stays well inside the caps (session 240, pin 120).
+            assert!(
+                per_hour
+                    .iter()
+                    .all(|n| *n <= SIGNER_SESSION_LONG_CAP * 3 / 4),
+                "{per_hour:?}"
+            );
+        }
+    }
+
+    /// L3: the process-wide hourly cap (960) with injected history: 960 grants half an hour ago
+    /// fill it; one fewer leaves room. (The per-minute global window is empty.)
+    #[tokio::test(start_paused = true)]
+    async fn the_global_hourly_cap_holds_with_injected_history() {
+        let t0 = tokio::time::Instant::now();
+        tokio::time::advance(secs(1800)).await;
+        let now = tokio::time::Instant::now();
+        let mut s = fresh();
+        for _ in 0..SIGNER_GLOBAL_LONG_CAP - 1 {
+            s.global.push_back(t0);
+        }
+        take_budget(&mut s, key(1, 1), now).expect("one below the cap still fits");
+        let wait = take_budget(&mut s, key(2, 2), now).unwrap_err();
+        assert!(wait > secs(1790) && wait <= secs(1801), "{wait:?}");
+    }
+
+    #[test]
+    fn an_exhausted_budget_is_a_typed_retryable_error_that_wraps_a_transport_loss() {
+        let e = anyhow::Error::new(SignerBudgetExhausted::new(std::time::Duration::from_secs(
+            7,
+        )));
+        assert_eq!(
+            signer_budget_wait(&e),
+            Some(std::time::Duration::from_secs(7))
+        );
+        assert!(
+            crate::subscribe::is_transport_lost(&e),
+            "the reconnect layer retries it"
+        );
+        assert!(!is_admission_refused(&e));
+        assert!(
+            admission_setup_error(&e).is_none(),
+            "not a terminal setup error"
+        );
     }
 }

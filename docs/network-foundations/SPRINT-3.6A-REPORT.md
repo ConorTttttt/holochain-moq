@@ -42,15 +42,16 @@ Reviews are code reading and are not test evidence.
 | R2 viewer RSS, hostile 48 MiB declared object, default ceiling / unlimited | 15.8 to 16.2 MiB / 15.6 to 68.2 MiB (peak 117.4) | MEASURED |
 | Heap per retained 128-byte object | about 2.2 KiB | derived |
 | Admitted-pool attacker cost to drain | about 4 /24 blocks and about 142 addresses (v4); IPv6 gains little | ESTIMATED |
-| Hostile publisher signer calls per minute | 7 first minute then about 1/min; 5-6/min for a 10 s hold; mixed up to about 14-16; with `establish` retries about 25-30 | ESTIMATED |
+| Hostile publisher signer calls (redial gate alone) | 7 first minute then about 1/min; 5-6/min for a 10 s hold; mixed 14-16; with `establish` retries 25-30 | UNMEASURED ESTIMATE of the redial gate only, superseded |
+| Hostile publisher signer calls with the signer budget (per session 8 per 60 s, 240 per hour; per pin 8 and 120; process 64 and 960), including a NEW certificate per connection | exactly 8 in 30 attempts under 60 s, for each close code, a dropped connection and 30 rotated certificates | MEASURED (nf_36c_signer_budget) |
 | Release-profile RSS | not measured | skipped |
 
 ## Findings
 Reviews found no Critical or High at the final code. Fixed during the sprint: renewal retry storm and unbounded waits (M1-M3), signer amplification, security-claim wording, keyframe after swap, R1 reserve blocking renewal, R2 breach not reaching the caller, 0x4146/0x4147 terminal after overload, unbounded subgroup feeds (introduced and fixed in this sprint), cross-track close of the A/V sibling (fixed by publication scope), budget accounting race.
 Open Mediums and Lows:
 - Reconnect loop still retries `AuthRejected`/`UnsupportedPeerVersion` (joint item).
-- Signer-call rate has no hard token bucket in `ReconnectingSubscriber`.
-- Second tab of the same publication and source can close the first after 30 s; two tabs can take each other as predecessor (wire change needed to name the predecessor).
+- Signer-call rate is bounded by the process-wide signer budget (per session, per pin, process); see NF-H-TRANSPORT-NOTES.md. No per-subscriber fair share.
+- Server-side predecessor eviction was REMOVED (Sprint 3.6): two tabs never close each other. Tab B can consume tab A's renewal exemption, so A's renewal can be refused near the cap or reserve line, sustainably, until a slot frees. Naming the replaced connection needs a wire change (RENEWAL-PREDECESSOR-PROPOSAL.md).
 - Datagram tracks not covered by receive limits; real-QUIC memory test for repeated feed drops missing; N-2/M-1 tests use in-process readers.
 - Per-agent cap lets a signer-oracle holder fill the 8 slots; shared CGNAT /24 can be refused inside the reserve.
 - `RenewingSubscription` has no production caller; the delta `ad2eab6..e8d2a2a` was lead-reviewed only.
