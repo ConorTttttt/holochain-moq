@@ -2725,8 +2725,8 @@ mod lifecycle {
 mod observability {
     use super::lifecycle_support::*;
     use super::private_sessions::{
-        first_keyframe, frames_until_close, keypair, publisher, serve, start_raw_private_publisher,
-        stop_watch, viewer, wait_finished, ws_connect_as,
+        close_code, first_keyframe, frames_until_close, keypair, publisher, serve,
+        start_raw_private_publisher, stop_watch, viewer, wait_finished, ws_connect_as,
     };
     use super::*;
     use holochain_moq_app::lifecycle::{OpKind, OpSnapshot};

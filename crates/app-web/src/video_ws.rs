@@ -226,14 +226,6 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                 // longer the active one (stopped, abandoned, replaced) no further frame leaves,
                 // not even ones already queued.
                 if !handle.registry().is_current(&watch_id) {
-                    let _ = send_within(
-                        SEND_STALL_LIMIT,
-                        socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                            code: 4001,
-                            reason: "watch ended".into(),
-                        }))),
-                    )
-                    .await;
                     break 'serve "watch_ended";
                 }
                 let mut events = initial_epoch
