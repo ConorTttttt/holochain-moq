@@ -1,0 +1,141 @@
+name: CI - Admission v2 real-conductor verification (disposable)
+
+# DISPOSABLE VERIFICATION WORKFLOW. It runs ONLY on pushes to the throw-away branch
+# `verify/admission-v2-real-conductor` (and by hand). No pull_request, no schedule, no secrets,
+# read-only token, no deploy, nothing uploaded. All conductors, lair keystores and networks it
+# starts live on this runner and bind loopback only. Delete the branch after the evidence is read.
+#
+# The scripts under scripts/ci are byte-identical copies of Codex's verified files (see
+# docs/network-foundations/REAL-CONDUCTOR-RUNBOOK.md for the source commit). The action pins and
+# the Rust toolchain version are copied from Codex's `.github/workflows/ci-holochain-e2e.yml`.
+
+on:
+  push:
+    branches:
+      - verify/admission-v2-real-conductor
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-admission-v2-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: "1.99.0"
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+jobs:
+  admission-v2-verify:
+    name: Admission v2 on real Holochain 0.7.0 conductors (disposable)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Record the tested SHA
+        run: |
+          set -euo pipefail
+          {
+            echo "## Tested commit"
+            echo '```'
+            echo "git rev-parse HEAD: $(git rev-parse HEAD)"
+            echo "GITHUB_SHA:         ${GITHUB_SHA}"
+            echo "GITHUB_REF:         ${GITHUB_REF}"
+            echo "event:              ${GITHUB_EVENT_NAME}"
+            echo "runner image:       ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo '```'
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+          git rev-parse HEAD
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev cmake nasm pkg-config perl libssl-dev curl ca-certificates gdb
+
+      - name: Install pinned Rust toolchain and wasm32 target
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --target wasm32-unknown-unknown
+          rustup default "${RUST_TOOLCHAIN}"
+          rustc --version
+          cargo --version
+
+      - name: Install SHA-256-verified Holochain 0.7.0 binaries
+        run: bash scripts/ci/install-holochain-linux.sh
+
+      - name: RC-1 prerequisite - verify DNA/hApp SHA-256 checksums and exact DnaHash values
+        env:
+          REQUIRE_HC: "1"
+        run: ./scripts/ci/verify-dna-artifacts.sh
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: linux-admission-v2-verify-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-admission-v2-verify-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Run RC-1..RC-11 serially on disposable conductors
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          mkdir -p "${RUNNER_TEMP}/rc-tmp"
+          export TMPDIR="${RUNNER_TEMP}/rc-tmp"
+          export RC_RESULTS_FILE="${RUNNER_TEMP}/rc-results.txt"
+          : > "${RC_RESULTS_FILE}"
+          status=0
+          cargo test --locked --target-dir target-e2e -p holochain-moq-e2e \
+            --test admission_v2_real_conductor -- --test-threads=1 --nocapture || status=$?
+          {
+            echo "## RC results (RC-n PASS|FAIL|EXPECTED-EXPOSURE detail)"
+            echo '```'
+            cat "${RC_RESULTS_FILE}"
+            echo '```'
+            echo "test binary exit status: ${status}"
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+          exit "${status}"
+
+      - name: Release-profile NF-H6 hold measurement (publisher RSS)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          mkdir -p "${RUNNER_TEMP}/rc-tmp"
+          export TMPDIR="${RUNNER_TEMP}/rc-tmp"
+          # The requested command. The harness is a no-op unless NFH6_ROLE is set; the driver
+          # script below starts the server and client roles as separate processes.
+          cargo test --release --locked --target-dir target-e2e -p holochain-moq-realtime \
+            --test nf_h6_measure -- --ignored --nocapture
+          BIN="$(cargo test --release --locked --target-dir target-e2e -p holochain-moq-realtime --test nf_h6_measure --no-run --message-format=json | jq -r 'select(.reason=="compiler-artifact" and .target.name=="nf_h6_measure" and .executable!=null) | .executable' | tail -1)"
+          echo "release test binary: ${BIN}"
+          test -x "${BIN}"
+          {
+            echo "## NF-H6 release-profile publisher RSS (MEASURED on this runner, loopback)"
+            echo "Debug-build reference (shared dev host): baseline 15.2 MiB, 15.3 -> 28.7 MiB after 500 held connections (allocator retention, see NF-H-TRANSPORT-NOTES.md)."
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+          for arena in default 1; do
+            label="rel-hold-arena-${arena}"
+            envs=(NFH6_MAX_PER_SOURCE=64 REPEAT=6 RECOVER=4)
+            if [ "${arena}" = "1" ]; then envs+=(MALLOC_ARENA_MAX=1); fi
+            out="$(env "${envs[@]}" bash docs/network-foundations/nf-h6-measure.sh "${BIN}" "${label}" hold NFH6_N=50 2>&1 | tee "${RUNNER_TEMP}/${label}.log")"
+            {
+              echo "### ${label} (MALLOC_ARENA_MAX=${arena})"
+              echo '```'
+              echo "${out}" | grep -E "wave|baseline_rss|recovered_rss|final_heap|rss_after_malloc_trim|SUMMARY" || true
+              echo '```'
+            } | tee -a "${GITHUB_STEP_SUMMARY}"
+          done
