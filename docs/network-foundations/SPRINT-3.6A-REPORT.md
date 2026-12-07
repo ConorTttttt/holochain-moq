@@ -63,3 +63,5 @@ Open Mediums and Lows:
 3. Commit the Codex Sprint 3.5A report and agree the reconnect classification in a joint review.
 4. Decide on F-05 mitigation scope. No DNA change is proposed here.
 NF-3, NF-4, relays, merging and internet exposure remain unauthorised.
+
+Signer-budget sizing assumptions and release blockers: see NF-H-TRANSPORT-NOTES.md, Known limitations (release blockers).
