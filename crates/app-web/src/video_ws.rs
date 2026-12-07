@@ -234,7 +234,7 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                         }))),
                     )
                     .await;
-                    break 'serve "watch_not_current";
+                    break 'serve "watch_ended";
                 }
                 let mut events = initial_epoch
                     .take()
@@ -302,11 +302,18 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                 // socket left open after a Leave was never closed server-side (Stage 15.3).
                 let (finished, mine) = tokio::select! {
                     biased;
-                    _ = &mut cancelled => break 'serve "watch_ended",
+                    _ = &mut cancelled => {
+                        let reason = if handle.registry().is_current(&watch_id) {
+                            "superseded"
+                        } else {
+                            "watch_ended"
+                        };
+                        break 'serve reason;
+                    },
                     app = handle.app.lock() => {
-                    let mine = app
-                        .encoded_video_queue()
-                        .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &queue));
+                        let mine = app
+                            .encoded_video_queue()
+                            .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &queue));
                         (app.watch_finished(), mine)
                     }
                 };

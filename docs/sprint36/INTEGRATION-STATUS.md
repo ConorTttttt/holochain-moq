@@ -63,10 +63,11 @@ tests have not yet run; Claude security review is required before acceptance.
 Ending an application watch now retires its browser watch identity, advances both browser socket
 generations and signals the active audio and video sockets to close. The close signal is biased
 ahead of queue drain and app-lock waits. Video liveness checks no longer send a close-without-code
-before the 4001 watch-ended close, and the finalizer emits one close frame. Graceful application
-shutdown now uses the same watch finalizer to retire the token and cancel sockets. The focused
-loopback test allows frames already buffered before stop, then requires an explicit 4001 close for
-both authenticated audio and video sockets. It has **not** been run on the final candidate commit.
+before the 4001 watch-ended close, the finalizer emits one close frame, and replacement sockets keep
+the 4009 supersession result. On successful bounded graceful shutdown, the same watch finalizer
+retires the token and cancels sockets. Focused loopback tests allow frames already buffered before
+stop and require explicit 4001 close codes for leave, shutdown, and authenticated audio/video stop.
+They have **not** been run on the final candidate commit.
 
 ## Secure audio discovery gate
 

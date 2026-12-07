@@ -2925,16 +2925,16 @@ mod observability {
 
         // Leave while the socket is still open (the page has not closed it yet).
         stop_watch(&v).await;
-        let (_f, closed) = frames_until_close(&mut ws, Duration::from_secs(10)).await;
-        assert!(
-            closed,
-            "the server must close a socket whose watch was left"
+        assert_eq!(
+            close_code(&mut ws, Duration::from_secs(10)).await,
+            Some(4001),
+            "the server closes a left watch with the watch-ended code"
         );
         let end = wait_terminal(&v, watch_id).await;
         poll_event(&v, &end.id, "ws.closed").await;
         let end = v.handle.lifecycle.snapshot(&end.id).unwrap();
         assert!(
-            has_detail(&end, "ws.closed", "watch_not_current"),
+            has_detail(&end, "ws.closed", "watch_ended"),
             "{:?}",
             detail_of(&end, "ws.closed")
         );
@@ -4023,8 +4023,8 @@ mod hardening {
 mod resources {
     use super::lifecycle_support::*;
     use super::private_sessions::{
-        first_keyframe, frames_until_close, keypair, publisher, serve, start_raw_private_publisher,
-        stop_watch, viewer, wait_finished, ws_connect_as, Viewer,
+        close_code, first_keyframe, frames_until_close, keypair, publisher, serve,
+        start_raw_private_publisher, stop_watch, viewer, wait_finished, ws_connect_as, Viewer,
     };
     use super::*;
     use crate::diag::ResourceView;
