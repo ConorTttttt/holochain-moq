@@ -96,9 +96,7 @@ fn conductor_identity(directory: HolochainPeerDirectory) -> AdmissionIdentity {
 }
 
 /// Same, counting every call to the real signer.
-fn counting_identity(
-    directory: HolochainPeerDirectory,
-) -> (AdmissionIdentity, Arc<AtomicUsize>) {
+fn counting_identity(directory: HolochainPeerDirectory) -> (AdmissionIdentity, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let inner = conductor_identity(directory);
     let (agent, signer) = (inner.agent.clone(), inner.signer.clone());
@@ -162,7 +160,9 @@ impl Publisher {
         let task = tokio::spawn(async move {
             let mut i = 0u64;
             loop {
-                let _ = publication.send(bytes::Bytes::from(format!("obj{i}"))).await;
+                let _ = publication
+                    .send(bytes::Bytes::from(format!("obj{i}")))
+                    .await;
                 i += 1;
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
@@ -279,7 +279,11 @@ async fn rc_01_dna_hashes_before_and_after() {
     };
     let before = hashes(&net);
     let alice_dir = net.directory(ALICE).await;
-    let p = Publisher::bind(&alice_dir.local_agent(), Some(vec![net.agent_b64(BOB)]), None);
+    let p = Publisher::bind(
+        &alice_dir.local_agent(),
+        Some(vec![net.agent_b64(BOB)]),
+        None,
+    );
     p.announce(&alice_dir, Some(vec![net.agent_b64(BOB)]))
         .await
         .expect("announce");
@@ -291,12 +295,18 @@ async fn rc_01_dna_hashes_before_and_after() {
     let after = hashes(&net);
     let committed = before.iter().all(|h| h == DIRECTORY_DNA_HASH);
     if before != after {
-        rc_fail(1, format!("DNA hash changed during the run: {before:?} -> {after:?}"));
+        rc_fail(
+            1,
+            format!("DNA hash changed during the run: {before:?} -> {after:?}"),
+        );
     }
     if !committed {
         rc_fail(
             1,
-            format!("running hash {:?} != committed {DIRECTORY_DNA_HASH}", before[0]),
+            format!(
+                "running hash {:?} != committed {DIRECTORY_DNA_HASH}",
+                before[0]
+            ),
         );
     }
     rc(
@@ -384,7 +394,10 @@ async fn rc_03_private_discovery() {
         .iter()
         .any(|s| s.session_id == session.session_id);
     if bob_sees.is_none() {
-        rc_fail(3, "the allow-listed agent cannot discover the private session");
+        rc_fail(
+            3,
+            "the allow-listed agent cannot discover the private session",
+        );
     }
     match carol_sees {
         None => rc_fail(3, "carol cannot read the session record (the F-05 analysis needs updating)"),
@@ -423,10 +436,19 @@ async fn rc_04_private_admission_end_to_end() {
         .await
         .expect("bob joins");
     if let Err(e) = recv_n(&mut bob, 3, Duration::from_secs(30)).await {
-        rc_fail(4, format!("bob (allow-listed, real signer) received no media: {e}"));
+        rc_fail(
+            4,
+            format!("bob (allow-listed, real signer) received no media: {e}"),
+        );
     }
     if p.access.admitted_agents() != vec![bob_id.clone()] {
-        rc_fail(4, format!("admitted agents are {:?}, expected only bob", p.access.admitted_agents()));
+        rc_fail(
+            4,
+            format!(
+                "admitted agents are {:?}, expected only bob",
+                p.access.admitted_agents()
+            ),
+        );
     }
     let mut carol = p
         .join(Some(conductor_identity(net.directory(CAROL).await)))
@@ -468,7 +490,8 @@ async fn rc_05_revocation() {
         rc_fail(5, format!("bob never started receiving: {e}"));
     }
     let t0 = Instant::now();
-    p.access.set_policy(AccessPolicy::private(Vec::<AgentPubKeyB64>::new()));
+    p.access
+        .set_policy(AccessPolicy::private(Vec::<AgentPubKeyB64>::new()));
     let closed = wait_for(|| p.stats.session_count() == 0, Duration::from_secs(2)).await;
     let Some(closed_after) = closed else {
         rc_fail(5, "bob's session was still connected 2 s after revocation");
@@ -511,7 +534,11 @@ async fn rc_06_renewal_through_the_real_signer() {
     let alice_dir = net.directory(ALICE).await;
     let bob_id = net.agent_b64(BOB);
     let age = Duration::from_secs(3);
-    let p = Arc::new(Publisher::bind(&alice_dir.local_agent(), Some(vec![bob_id]), Some(age)));
+    let p = Arc::new(Publisher::bind(
+        &alice_dir.local_agent(),
+        Some(vec![bob_id]),
+        Some(age),
+    ));
     let (identity, calls) = counting_identity(net.directory(BOB).await);
     let (addr, fp, sid) = (p.addr, p.fp, p.session_id);
     let connect = move || {
@@ -525,7 +552,10 @@ async fn rc_06_renewal_through_the_real_signer() {
             .with_admission_proof(sid, identity);
             node.connect().await?;
             node.subscribe(TRACK).await
-        }) as std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<MoqSubscription>> + Send>>
+        })
+            as std::pin::Pin<
+                Box<dyn std::future::Future<Output = anyhow::Result<MoqSubscription>> + Send>,
+            >
     };
     let mut sub = RenewingSubscription::start(connect, RenewalPolicy::new(age))
         .await
@@ -541,15 +571,28 @@ async fn rc_06_renewal_through_the_real_signer() {
                 last = Instant::now();
                 received += 1;
             }
-            other => rc_fail(6, format!("media stopped after {received} objects: {other:?}")),
+            other => rc_fail(
+                6,
+                format!("media stopped after {received} objects: {other:?}"),
+            ),
         }
     }
-    let (swaps, attempts, signer_calls) = (sub.swaps(), sub.renewal_attempts(), calls.load(Ordering::SeqCst));
+    let (swaps, attempts, signer_calls) = (
+        sub.swaps(),
+        sub.renewal_attempts(),
+        calls.load(Ordering::SeqCst),
+    );
     if swaps < 1 {
-        rc_fail(6, format!("no renewal swap in 9 s with a 3 s age (attempts={attempts})"));
+        rc_fail(
+            6,
+            format!("no renewal swap in 9 s with a 3 s age (attempts={attempts})"),
+        );
     }
     if signer_calls != 1 + attempts as usize {
-        rc_fail(6, format!("signer calls {signer_calls} != 1 + attempts {attempts}"));
+        rc_fail(
+            6,
+            format!("signer calls {signer_calls} != 1 + attempts {attempts}"),
+        );
     }
     rc(
         6,
@@ -586,14 +629,19 @@ async fn rc_07_signer_unavailable_at_renewal() {
             .with_admission_proof(sid, identity);
             node.connect().await?;
             node.subscribe(TRACK).await
-        }) as std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<MoqSubscription>> + Send>>
+        })
+            as std::pin::Pin<
+                Box<dyn std::future::Future<Output = anyhow::Result<MoqSubscription>> + Send>,
+            >
     };
     let policy = RenewalPolicy::new(age);
     let max_attempts = policy.clone().validated().max_attempts_per_window as usize;
     let mut sub = RenewingSubscription::start(connect, policy)
         .await
         .expect("first connection");
-    recv_n(&mut sub, 2, Duration::from_secs(20)).await.expect("media flows first");
+    recv_n(&mut sub, 2, Duration::from_secs(20))
+        .await
+        .expect("media flows first");
     net.conductors[BOB].shutdown().await; // the signer is now unreachable
     let t0 = Instant::now();
     let mut served_after_stop = 0usize;
@@ -602,16 +650,25 @@ async fn rc_07_signer_unavailable_at_renewal() {
             Ok(Ok(Some(_))) => served_after_stop += 1,
             Ok(Ok(None)) => break "ended".to_string(),
             Ok(Err(e)) => break format!("error: {e:#}"),
-            Err(_) => rc_fail(7, "no failure surfaced within 20 s of the signer going away"),
+            Err(_) => rc_fail(
+                7,
+                "no failure surfaced within 20 s of the signer going away",
+            ),
         }
     };
     let elapsed = t0.elapsed();
     if elapsed > age + Duration::from_secs(8) {
-        rc_fail(7, format!("failed closed only after {elapsed:?} (age {age:?})"));
+        rc_fail(
+            7,
+            format!("failed closed only after {elapsed:?} (age {age:?})"),
+        );
     }
     let attempts = sub.renewal_attempts() as usize;
     if attempts > max_attempts {
-        rc_fail(7, format!("{attempts} replacement attempts exceed the bound {max_attempts}"));
+        rc_fail(
+            7,
+            format!("{attempts} replacement attempts exceed the bound {max_attempts}"),
+        );
     }
     rc(
         7,
@@ -701,18 +758,33 @@ async fn rc_09_minimum_credentials() {
     signer.add_credentials(cell_id, creds);
     let dyn_signer: DynAgentSigner = signer.into();
     let port = admin
-        .attach_app_interface(0, None, AllowedOrigins::from(origin.clone()), Some(APP_ID.into()))
+        .attach_app_interface(
+            0,
+            None,
+            AllowedOrigins::from(origin.clone()),
+            Some(APP_ID.into()),
+        )
         .await
         .unwrap();
-    let token = admin.issue_app_auth_token(APP_ID.to_string().into()).await.unwrap().token;
-    let app_ws = AppWebsocket::connect((Ipv4Addr::LOCALHOST, port), token, dyn_signer, Some(origin))
+    let token = admin
+        .issue_app_auth_token(APP_ID.to_string().into())
         .await
-        .unwrap();
+        .unwrap()
+        .token;
+    let app_ws =
+        AppWebsocket::connect((Ipv4Addr::LOCALHOST, port), token, dyn_signer, Some(origin))
+            .await
+            .unwrap();
     let call = |name: &'static str, payload: ExternIO| {
         let (app_ws, role) = (&app_ws, role.clone());
         async move {
             app_ws
-                .call_zome(ZomeCallTarget::RoleName(role), ZOME.into(), name.into(), payload)
+                .call_zome(
+                    ZomeCallTarget::RoleName(role),
+                    ZOME.into(),
+                    name.into(),
+                    payload,
+                )
                 .await
         }
     };
@@ -732,7 +804,8 @@ async fn rc_09_minimum_credentials() {
         .is_some();
     let other = call("list_live_sessions", ExternIO::encode(()).unwrap()).await;
     let other_refused = other.is_err();
-    let detail = format!(
+    let detail =
+        format!(
         "restricted credentials issued; sign_admission_proof {} ({}); list_live_sessions {} ({})",
         if sign_ok { "ALLOWED" } else { "REFUSED" },
         sign.as_ref().err().map(|e| format!("{e}")).unwrap_or_else(|| "ok".into()),
@@ -786,21 +859,44 @@ async fn rc_10_f05_empty_allowlist() {
         ));
     }
     // 3. Local enforcement still holds (HARD assertion).
-    let mut bob = p.join(Some(conductor_identity(bob_dir.clone()))).await.expect("bob connects");
+    let mut bob = p
+        .join(Some(conductor_identity(bob_dir.clone())))
+        .await
+        .expect("bob connects");
     let bob_ok = recv_n(&mut bob, 2, Duration::from_secs(30)).await;
-    let mut carol = p.join(Some(conductor_identity(carol_dir.clone()))).await.expect("carol connects");
+    let mut carol = p
+        .join(Some(conductor_identity(carol_dir.clone())))
+        .await
+        .expect("carol connects");
     let carol_res = recv_n(&mut carol, 1, Duration::from_secs(15)).await;
-    facts.push(format!("3.local-enforcement: bob {:?}, carol {:?}", bob_ok.is_ok(), carol_res.is_ok()));
+    facts.push(format!(
+        "3.local-enforcement: bob {:?}, carol {:?}",
+        bob_ok.is_ok(),
+        carol_res.is_ok()
+    ));
     // 4. Revocation still works from the local list.
-    p.access.set_policy(AccessPolicy::private(Vec::<AgentPubKeyB64>::new()));
-    let gone = wait_for(|| p.stats.session_count() == 0, Duration::from_secs(2)).await.is_some();
-    let mut again = p.join(Some(conductor_identity(bob_dir.clone()))).await.expect("connects");
-    let revoked_refused = recv_n(&mut again, 1, Duration::from_secs(10)).await.is_err();
-    facts.push(format!("4.revocation: bob disconnected={gone}, re-join refused={revoked_refused}"));
+    p.access
+        .set_policy(AccessPolicy::private(Vec::<AgentPubKeyB64>::new()));
+    let gone = wait_for(|| p.stats.session_count() == 0, Duration::from_secs(2))
+        .await
+        .is_some();
+    let mut again = p
+        .join(Some(conductor_identity(bob_dir.clone())))
+        .await
+        .expect("connects");
+    let revoked_refused = recv_n(&mut again, 1, Duration::from_secs(10))
+        .await
+        .is_err();
+    facts.push(format!(
+        "4.revocation: bob disconnected={gone}, re-join refused={revoked_refused}"
+    ));
     // 5. Restart: a new publisher process starts with only what is persisted. Nothing persists the
     // local list in this code, so a restarted publisher has no list (ACTUAL result recorded).
     let restarted = Publisher::bind(&alice_dir.local_agent(), Some(vec![]), None);
-    let mut after = restarted.join(Some(conductor_identity(bob_dir.clone()))).await.expect("connects");
+    let mut after = restarted
+        .join(Some(conductor_identity(bob_dir.clone())))
+        .await
+        .expect("connects");
     let bob_after_restart = recv_n(&mut after, 1, Duration::from_secs(10)).await.is_ok();
     facts.push(format!(
         "5.restart: a restarted publisher that reloads the DHT's empty list admits bob={bob_after_restart} (the real list is lost unless persisted locally; the code persists nothing)"
@@ -812,18 +908,37 @@ async fn rc_10_f05_empty_allowlist() {
                 .as_ref()
                 .map(|s| s.clone().with_allowed(vec![carol_id.clone()]))
                 .unwrap_or_else(|_| {
-                    Session::new(p.session_id, alice_dir.local_agent(), StreamKind::Screen, 1, 2, NS, TRACK, None)
-                        .unwrap()
+                    Session::new(
+                        p.session_id,
+                        alice_dir.local_agent(),
+                        StreamKind::Screen,
+                        1,
+                        2,
+                        NS,
+                        TRACK,
+                        None,
+                    )
+                    .unwrap()
                 }),
         )
         .await;
-    facts.push(format!("6.live-to-live list change: {}", match supersede { Ok(()) => "accepted".into(), Err(e) => format!("rejected ({e})") }));
+    facts.push(format!(
+        "6.live-to-live list change: {}",
+        match supersede {
+            Ok(()) => "accepted".into(),
+            Err(e) => format!("rejected ({e})"),
+        }
+    ));
 
     let detail = facts.join(" | ");
     if bob_ok.is_err() || carol_res.is_ok() || !revoked_refused {
         rc_fail(10, format!("local enforcement broke: {detail}"));
     }
-    rc(10, "PASS", format!("(facts only; NOT a privacy claim) {detail}"));
+    rc(
+        10,
+        "PASS",
+        format!("(facts only; NOT a privacy claim) {detail}"),
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -848,7 +963,9 @@ async fn rc_11_cells_and_source_chains_unchanged() {
         async move {
             let mut out = Vec::new();
             for a in net_addr {
-                let admin = AdminWebsocket::connect(a, Some("rc11".into())).await.unwrap();
+                let admin = AdminWebsocket::connect(a, Some("rc11".into()))
+                    .await
+                    .unwrap();
                 let mut v: Vec<String> = admin
                     .list_apps(None)
                     .await
@@ -866,13 +983,16 @@ async fn rc_11_cells_and_source_chains_unchanged() {
     let alice_dir = net.directory(ALICE).await;
     let bob_id = net.agent_b64(BOB);
     let p = Publisher::bind(&alice_dir.local_agent(), Some(vec![bob_id.clone()]), None);
-    p.announce(&alice_dir, Some(vec![bob_id])).await.expect("announce");
+    p.announce(&alice_dir, Some(vec![bob_id]))
+        .await
+        .expect("announce");
     let mut bob = p
         .join(Some(conductor_identity(net.directory(BOB).await)))
         .await
         .expect("join");
     recv_n(&mut bob, 2, Duration::from_secs(30)).await.ok();
-    p.access.set_policy(AccessPolicy::private(Vec::<AgentPubKeyB64>::new()));
+    p.access
+        .set_policy(AccessPolicy::private(Vec::<AgentPubKeyB64>::new()));
     net.settle().await;
     let (cells_after, apps_after) = (snapshot(&net), apps(&net).await);
     if cells_before != cells_after || apps_before != apps_after {

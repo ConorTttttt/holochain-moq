@@ -8,7 +8,7 @@ developer or QA host: it starts conductors, lair keystores and admin websockets,
 | Item | Path |
 |---|---|
 | Workflow | `.github/workflows/ci-admission-v2-verify.yml` (push to `verify/admission-v2-real-conductor`, or `workflow_dispatch`; no `pull_request`, no schedule) |
-| Tests | `crates/holochain-e2e/tests/admission_v2_real_conductor.rs` (one `#[tokio::test]` per RC id, reusing `tests/common/mod.rs`) |
+| Tests | `crates/holochain-e2e/tests/admission_v2_real_conductor.rs` (one `#[tokio::test]` per RC id; fixtures from `tests/common/mod.rs`, but the conductors install the COMMITTED `dna/workdir/moq_directory.dna` bundle, never a runner-rebuilt wasm; first run showed a rebuilt wasm has a different DnaHash) |
 | Codex CI scripts (byte-identical) | `scripts/ci/install-holochain-linux.sh` (pinned SHA-256 Holochain 0.7.0), `verify-dna-artifacts.sh`, `verify-supply-chain-pins.sh`, `validate-workflows.py`, `run-screenshare-with-backtrace.sh` |
 | Codex source | ref `origin/fix/sprint35-browser-qa-readiness` at commit `239a3b4ea799af4554cbdbe9e6e857d1f3558f09` ("test: restore cross-conductor readiness before browser media QA"); the action pins (`actions/checkout`, `actions/cache`) and `RUST_TOOLCHAIN=1.99.0` come from its `ci-holochain-e2e.yml` |
 | Release measurement | `crates/realtime/tests/nf_h6_measure.rs` driven by `docs/network-foundations/nf-h6-measure.sh` |
