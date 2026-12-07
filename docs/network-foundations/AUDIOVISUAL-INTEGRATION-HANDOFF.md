@@ -1,6 +1,6 @@
 # Audiovisual integration handoff (Claude networking -> Codex application work)
 
-Status: DRAFT for the final reviewed commit. The exact reviewed commit is recorded in the
+Status: Sprint 3.6A update appended as section 12 (it supersedes sections 4-7 and 10 where they differ). Code SHA for integration: `e8d2a2a` (see the table at the end). The exact reviewed commit is recorded in the
 "Reviewed commit" table at the end; do not integrate against any other SHA.
 Source of truth is committed code on `fix/network-admission-v2` (PR #16). Examples below are
 copied from the real signatures; if they differ from the code, the code wins.
@@ -133,6 +133,76 @@ documented residual flake (see `NF-H-VERIFICATION.md`).
 | Item | Value |
 |---|---|
 | Branch | `fix/network-admission-v2` |
-| Code reviewed SHA | `faa19bc69d9ff442187a36d83b61d54efc441ec4` (code identical at the later docs-only HEAD; check with `git diff faa19bc..HEAD -- crates`) |
+| Code reviewed SHA (3.5B) | `faa19bc69d9ff442187a36d83b61d54efc441ec4` |
+| Integration code SHA (3.6A) | `e8d2a2a` on `fix/network-admission-v2`. Independently reviewed (code reading) up to `ad2eab6`; the delta `ad2eab6..e8d2a2a` was reviewed by the lead only. Later commits on the branch are docs only (check `git diff e8d2a2a..HEAD -- crates`). |
 | Review | Fresh reviewers A and B, code reading; executed evidence in `NF-H-VERIFICATION*.md`; ledger and open findings in `SPRINT-3.5B-REPORT.md` |
 | Cancel-aware subscribe | `MoqSubscribeNode::subscribe_with_cancel(track, cancel)` |
+
+## 12. Sprint 3.6A contract (isolated integration only; NOT release, NOT internet exposure)
+
+Everything here is code on `fix/network-admission-v2` at `e8d2a2a`. Tests are in `SPRINT-3.6A-REPORT.md`.
+
+### 12.1 Cancellation (replaces the 3.5B limitation)
+`subscribe_with_cancel(track, cancel)` now observes `cancel` in EVERY phase on public and private sessions:
+transport establishment, namespace discovery, signing, admission wait and media reception. A cancelled subscription
+ends with `SetupError::Cancelled` from `recv()`; the connection is closed (`hm-setup/cancelled`) and a cancelled or
+dropped connection never registers later (tests: `nf_36a_cancel`). Plain `subscribe()` does not take a cancel.
+Namespace readiness: `MoqLivePublication` announces during setup before it reads the peer, so a viewer may subscribe
+right after connecting. `MoqPublishNode` (test-only) now announces before reading the peer; see its `publish()` doc.
+
+### 12.2 One browser watch = two connections (audio + video)
+Each `MoqLivePublication` has one track, one endpoint, one admission. Build ONE `AccessControl` and pass `access.clone()` to
+both publications. Each connection is independent: a watch tears both down only because the application passes the SAME cancel
+(for example `futures::FutureExt::shared()` over one oneshot) to both `subscribe_with_cancel` calls, or drops both. Cancelling one
+leaves the other admitted. One `set_policy` revokes both (`0x4144`). Per-agent cap is 8 admitted sessions: 2 per watch, so 4 watches
+per agent; a fifth is refused `0x4146` (retryable) on both connections. Each publication advertises its own endpoint and certificate
+fingerprint (transport identity) through the existing directory advertisement. Do not reuse one fingerprint for two live listeners
+unless the application owns that choice. Transport identity and Holochain identity stay separate.
+
+### 12.3 Finite admission age and renewal (default 15 minutes)
+- Private sessions only. Measured from the moment the viewer is registered. Separate from the session lease (`Session.expires_at`)
+  and from the 3 s/5 s connection deadlines. Configure on the publisher with `AccessControl::with_max_admission_age(d)` or
+  `set_max_admission_age(&self, d)`. `DEFAULT_MAX_ADMISSION_AGE` = 15 min; zero selects the default; values are clamped to 200 ms..24 h
+  (the 200 ms floor exists for tests). There is no unlimited setting.
+- Expiry closes the connection with `0x4145` `hm-admission/expired`: retryable ONCE with a fresh proof on a NEW connection.
+  A proof is bound to one connection and is never reused. `0x4144` stays terminal; `0x4147` unchanged.
+- The viewer cannot read the age from the wire. `RenewalPolicy::max_age` must match the publisher configuration.
+- Recommended viewer path: `renewal::RenewingSubscription` (exported from `holochain_moq_realtime`). It starts a replacement
+  (make-before-break) at about 65-75% of the age, swaps only after the replacement is admitted and delivered its first object,
+  keeps serving the old connection if renewal fails, and fails closed with `AdmissionRenewalFailed` after expiry. Attempts are bounded
+  per cycle. `keyframe_requester()` follows the swap. The first object after a swap may repeat the previous one: keep per-generation
+  de-duplication in the application (section 8).
+- Production viewers that use only `ReconnectingSubscriber` get break-before-make at expiry (a short gap plus a keyframe wait). Codex
+  decides whether to adopt `RenewingSubscription`; it has no production caller yet.
+- Server-side break: when a replacement is confirmed, its predecessor (same agent, same publication scope, same source, at least
+  35% of its age) is closed `0x4145` after `min(30 s, remaining age)`. Known limitation: a second tab of the same publication from
+  the same source can take the first tab as its predecessor.
+- HOLOCHAIN EXCEPTION, NEEDS OWNER ACCEPTANCE: each renewal needs a fresh signature through the application signer, which is a
+  Holochain zome call, while media is flowing. Media objects and keyframe recovery still make zero Holochain calls. If the conductor
+  is down for longer than the renewal window, a private stream ends. Signer-call rate bounds are in `reconnect.rs` docs and
+  `NF-H-TRANSPORT-NOTES.md`; they are estimates for hostile publishers, not hard limits.
+
+### 12.4 Reconnect classification (reconciliation, joint item with Codex)
+`crates/node/src/reconnect.rs` is shared. Claude changed it: `0x4146`/`0x4147` use capped exponential backoff (1 s up to 60 s),
+`0x4145` recurring within 5 s of a new session is terminal, and any session that presented a proof and ended in under 10 s goes through
+the same backoff whatever the close code. `ReceiveLimitExceeded` is terminal (no redial). Other `NodeError` classes are still retried,
+so the 3.5B mismatch for `AuthRejected` and `UnsupportedPeerVersion` is NOT closed. Codex must not rely on the loop for terminal
+classification of those. A joint review is still needed. We did not edit Codex-owned crates.
+
+### 12.5 Viewer memory and pool limits
+`MoqSubscribeNode::with_receive_limits(ReceiveLimits)`: per-object 16 MiB, per-group 64 MiB / 20 000 objects, per-subscription
+64 MiB / 20 000 objects and 64 open subgroups, stall timeout 10 s. A breach closes the connection and `recv()` returns
+`ReceiveLimitExceeded`. `MoqPublishNode` (one endless subgroup) and direct `codec-av1` users with unbounded keyframe intervals must
+use `ReceiveLimits::unlimited()` or higher limits. Datagram tracks are not covered. Publisher-side admitted pool: per source 64,
+per IPv4 /24 256, per IPv6 /48 128, first-session reserve 12.5% with an aggregate cap of 4 per /24 or /48 inside the reserve. A shared
+CGNAT /24 can be refused inside the reserve. All numbers are engineering defaults.
+
+### 12.6 Files released to Codex (unchanged from section 1) and shared
+Released: `crates/app-web`, `crates/app`, `crates/av-reconnect`, `crates/hdk-bridge`, `crates/screenshare`, `crates/holochain-e2e`,
+browser lifecycle and UI. Shared: `crates/node/src/reconnect.rs` (Claude edits listed above; keep them). Claude: `crates/realtime/src/*`
+security files and the `nf*`, `admission*`, `ns_readiness_race` tests. Frozen: `crates/protocol`, `dna/`, `dnas/`, root dependency versions.
+No build lock was agreed with Codex; Claude uses `flock /mnt/holochain/build-cache/shared-build.lock`.
+
+### 12.7 Still not verified (do not claim)
+Real-conductor admission, identity and signing exposure (`REAL-CONDUCTOR-VERIFICATION-PLAN.md`), F-05 mitigation, release-profile memory,
+IPv6 beyond unit tests, browser and physical QA, real-QUIC reconnect-gate test through `next()` (needs a dev dependency we may not add).
