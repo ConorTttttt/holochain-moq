@@ -275,15 +275,6 @@ async function main() {
     assert.equal((await expectStatus(second, '/state', 200)).state, 'ready');
     assert.ok(Array.isArray(await expectStatus(second, '/sessions', 200)));
   });
-  await check('publisher local profile write', () =>
-    expectStatus(publisher, '/social/profile', 200, {
-      method: 'POST', body: { display_name: 'Alice Live QA', bio: 'Synthetic two-conductor QA', avatar_url: null },
-    }));
-  // Wait for a real cross-conductor read before starting the media scenarios.
-  // A failure stays visible and the remaining checks still run independently.
-  await check('cross-conductor profile discovery before media tests', () =>
-    until('profile discovery', async () =>
-      (await api(viewer, `/social/profiles/${alice}`)).json?.display_name === 'Alice Live QA', 75_000));
   async function verifyFollow() {
     await expectStatus(viewer, `/social/follow/${alice}`, 204, { method: 'POST' });
     await until('verified follower', async () =>
@@ -387,18 +378,19 @@ async function main() {
 
   if (browser) {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    const page = await context.newPage();
     const exceptions = [];
     let phase = 'browse';
-    page.on('console', message => {
-      if (message.type() === 'error') consoles.push({ phase, type: 'console', text: sanitize(message.text()), url: sanitize(message.location().url) });
-    });
-    page.on('pageerror', error => {
-      exceptions.push(error);
-      consoles.push({ phase, type: 'pageerror', text: sanitize(error.message) });
+    context.on('page', page => {
+      page.on('console', message => {
+        if (message.type() === 'error') consoles.push({ phase, type: 'console', text: sanitize(message.text()), url: sanitize(message.location().url) });
+      });
+      page.on('pageerror', error => {
+        exceptions.push(error);
+        consoles.push({ phase, type: 'pageerror', text: sanitize(error.message) });
+      });
     });
     // Observe real paints and count only draws from a decoded VideoFrame.
-    await page.addInitScript(() => {
+    await context.addInitScript(() => {
       const original = CanvasRenderingContext2D.prototype.drawImage;
       window.qaVideoPaints = 0;
       CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
@@ -408,6 +400,7 @@ async function main() {
         }
       };
     });
+    const page = await context.newPage();
     await page.addInitScript(() => {
       const OriginalWebSocket = window.WebSocket;
       window.qaVideoSockets = 0;
@@ -511,18 +504,32 @@ async function main() {
         assert.ok(elapsedMs < 20_000, `refresh exceeded the recovery budget: ${elapsedMs} ms`);
         writeEvidence('browser-refresh.json', JSON.stringify({ connections, elapsedMs }, null, 2));
       });
+      phase = 'tab isolation';
       await check('an independent browser tab cannot attach to the running watch', async () => {
+        const watchId = (await expectStatus(viewer, '/state', 200)).watch?.watch_id;
+        assert.ok(watchId, 'no watch to isolate');
         const other = await context.newPage();
         try {
           const sockets = [];
           other.on('websocket', socket => sockets.push(new URL(socket.url()).pathname));
-          await other.goto(page.url());
-          await other.getByText(/Session .* · .* · Idle/).waitFor({ timeout: 8_000 });
+          const [state] = await Promise.all([
+            other.waitForResponse(response => new URL(response.url()).pathname === '/api/state', { timeout: 8_000 }),
+            other.goto(page.url()),
+          ]);
+          assert.equal(state.status(), 200);
+          assert.ok(!(await state.request().headerValue('authorization')), 'the other tab sent an attendance credential');
+          const unowned = await state.json();
+          assert.ok(unowned.watch?.watch_id === watchId, 'the other tab did not observe the running watch');
+          assert.ok(!unowned.watch_owned && !Object.hasOwn(unowned, 'watch_token'), 'the other tab received ownership');
+          await other.getByText(`Session ${publicId} · Idle`, { exact: true }).waitFor({ timeout: 8_000 });
           assert.equal(await other.getByRole('button', { name: 'Leave Stream' }).count(), 0);
           await page.bringToFront();
           const before = await paints();
-          await until('the original tab still receives video', async () => (await paints()) > before, 8_000);
-          assert.ok(!sockets.includes('/api/watch/video'), 'a tab without the grant tried to attach');
+          await until('the original tab still receives video', async () => (await paints()) >= before + 3, 8_000);
+          assert.ok((await expectStatus(viewer, '/state', 200)).watch?.watch_id === watchId, 'the original watch was replaced');
+          assert.equal(await other.evaluate(() => window.qaVideoPaints), 0);
+          assert.ok(!sockets.some(url => url === '/api/watch/video' || url === '/api/watch/audio'),
+            'a tab without the grant tried to attach to media');
         } finally {
           await other.close();
         }
@@ -581,6 +588,49 @@ async function main() {
     }
   });
   await check('cross-conductor verified follow', verifyFollow);
+
+  // The follow check exercises both conductors on the social DNA before the
+  // profile fixture starts its separate bounded propagation check.
+  const displayName = 'Alice Live QA';
+  let profileAction;
+  await check('publisher local profile write', async () => {
+    const profile = await expectStatus(publisher, '/social/profile', 200, {
+      method: 'POST', body: { display_name: displayName, bio: 'Synthetic two-conductor QA', avatar_url: null },
+    });
+    assert.ok(profile?.agent === alice && profile?.display_name === displayName && profile?.action_hash,
+      'publisher did not return the authored profile');
+    profileAction = profile.action_hash;
+  });
+  await check('cross-conductor profile discovery', async () => {
+    assert.ok(profileAction, 'publisher profile write did not return an action');
+    const samples = { missing: 0, nonmatching: 0, requestTimeouts: 0, otherResponses: {} };
+    try {
+      await until('published profile on the viewer conductor', async () => {
+        let result;
+        try {
+          result = await api(viewer, `/social/profiles/${alice}`);
+        } catch (error) {
+          if (error.name !== 'TimeoutError') throw error;
+          samples.requestTimeouts++;
+          return false;
+        }
+        if (result.status !== 200) {
+          samples.otherResponses[result.status] = (samples.otherResponses[result.status] ?? 0) + 1;
+          return false;
+        }
+        if (!result.json) {
+          samples.missing++;
+          return false;
+        }
+        const profile = result.json;
+        const matches = profile.agent === alice && profile.action_hash === profileAction && profile.display_name === displayName;
+        if (!matches) samples.nonmatching++;
+        return matches;
+      }, 75_000);
+    } finally {
+      writeEvidence('profile-discovery.json', JSON.stringify(samples, null, 2));
+    }
+  });
 }
 
 console.log(`Live QA evidence: ${artifacts}`);
