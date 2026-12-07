@@ -1,6 +1,6 @@
 # Audiovisual integration handoff (Claude networking -> Codex application work)
 
-Status: Sprint 3.6A update appended as section 12 (it supersedes sections 4-7 and 10 where they differ). Code SHA for integration: `e8d2a2a` (see the table at the end). The exact reviewed commit is recorded in the
+Status: Sprint 3.6A update appended as section 12 (it supersedes sections 4-7 and 10 where they differ). Code SHA for integration: `0e60714` (Sprint 3.6; see section 13 and the table at the end). Section 12 text that mentions predecessor eviction or the 8 per minute per-pin budget is SUPERSEDED by section 13. The exact reviewed commit is recorded in the
 "Reviewed commit" table at the end; do not integrate against any other SHA.
 Source of truth is committed code on `fix/network-admission-v2` (PR #16). Examples below are
 copied from the real signatures; if they differ from the code, the code wins.
@@ -134,7 +134,8 @@ documented residual flake (see `NF-H-VERIFICATION.md`).
 |---|---|
 | Branch | `fix/network-admission-v2` |
 | Code reviewed SHA (3.5B) | `faa19bc69d9ff442187a36d83b61d54efc441ec4` |
-| Integration code SHA (3.6A) | `e8d2a2a` on `fix/network-admission-v2`. Independently reviewed (code reading) up to `ad2eab6`; the delta `ad2eab6..e8d2a2a` was reviewed by the lead only. Later commits on the branch are docs only (check `git diff e8d2a2a..HEAD -- crates`). |
+| Integration code SHA (3.6A, superseded) | `e8d2a2a` |
+| Integration code SHA (3.6) | `0e60714063e1fdf6e2b743b964e7066284c5be7a` on `fix/network-admission-v2`. Independently reviewed (code reading) in rounds up to `0e60714`; hosted real-conductor evidence on `b237c49`. Later commits are docs only (check `git diff 0e60714..HEAD -- crates`). |
 | Review | Fresh reviewers A and B, code reading; executed evidence in `NF-H-VERIFICATION*.md`; ledger and open findings in `SPRINT-3.5B-REPORT.md` |
 | Cancel-aware subscribe | `MoqSubscribeNode::subscribe_with_cancel(track, cancel)` |
 
@@ -220,3 +221,14 @@ No build lock was agreed with Codex; Claude uses `flock /mnt/holochain/build-cac
 ### 12.7 Still not verified (do not claim)
 Real-conductor admission, identity and signing exposure (`REAL-CONDUCTOR-VERIFICATION-PLAN.md`), F-05 mitigation, release-profile memory,
 IPv6 beyond unit tests, browser and physical QA, real-QUIC reconnect-gate test through `next()` (needs a dev dependency we may not add).
+
+## 13. Sprint 3.6 changes (supersedes section 12 where different)
+
+- **No predecessor eviction.** The server never closes another connection when a replacement registers. Section 12.3's "server-side break" and the 30 s grace no longer exist. Teardown of the replaced connection is application-owned: `RenewingSubscription` drops the old connection after the swap; every session still ends at its `0x4145` admission age and by `set_policy`. Two independent tabs never close one another. A second tab near the reserve line can consume a renewal exemption and have its own renewal refused (retryable `0x4146`); it never causes a close.
+- **Signer budget (replaces the single 8/60 s per (pin, session) rule).** Three windows checked before every signer call: per session id 8 per 60 s and 240 per hour; per (pin, session) 8 per 60 s and 120 per hour; process-wide 64 per 60 s and 960 per hour. An exhausted budget returns `SignerBudgetExhausted{retry_after}` without calling the signer, is retryable, and honours cancel. `ReconnectingSubscriber::with_max_budget_wait` (default 90 s, 65 to 300 s) bounds waiting per loss; `budget_throttle()` exposes the waiting state. These bound signer calls from the viewer process; they do not protect availability (see 12.3a and `NF-H-TRANSPORT-NOTES.md`). Supported minimum admission age for production is 5 minutes (documentation only; the code floor is 200 ms for tests).
+- **Reconnect gate** (`crates/node/src/reconnect.rs`, shared): any session that presented a proof and ended in under 10 s backs off exponentially (1 s to 60 s) whatever the close code; `0x4146`/`0x4147` never terminal; `0x4145` recurring within 5 s of a new session is terminal; `ReceiveLimitExceeded` is terminal; `shutdown()` clears waits. Codex still owns classification of `AuthRejected` and `UnsupportedPeerVersion`, which the loop still retries.
+- **Reserve renewals** are capped at 2 per source and count against the /24 or /48 aggregate; a mark releases only when a same-source permit drops.
+- **Audio and video.** Use ONE `AccessControl` for two publications (works today, tested) or, preferably after approval, one publication with a second audio track on one admitted connection: `AUDIOVISUAL-PUBLICATION-ARCHITECTURE.md`. Do not rely on two endpoints per agent in the directory: it returns one live endpoint per agent.
+- **Real-conductor evidence:** `REAL-CONDUCTOR-RESULTS.md` (RC-1..RC-11 passed or recorded expected exposures at `b237c49`). Do not claim invitation privacy.
+- **File ownership and build lock:** unchanged from section 12.6, plus: Claude edited `crates/app-web/Cargo.toml` (test-only dev-dependency feature `test-insecure` on `holochain-moq-realtime`) and added one `relax_signer_budget_for_tests()` call in `crates/app-web/src/tests.rs`. Codex must confirm or replace it. Codex has not yet agreed the shared build lock `/mnt/holochain/build-cache/shared-build.lock`; Claude uses it for all heavy local builds.
+- **CI check to add:** `cargo tree -e features -p holochain-moq-app-web --release` must not list `test-insecure`.

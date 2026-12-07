@@ -82,3 +82,12 @@ source-chain compatibility and DNA hash before/after; a negative test showing a 
 process with admin access obtains a valid proof. Not run on this shared host: it would run
 conductors, lair keystores and ports beside physical QA and Codex, and expose the very admin
 interface under study. Requires an isolated or hosted runner and approval.
+
+## 5. Real-conductor results (Sprint 3.6, hosted run 47848521228 at `b237c49`)
+
+Executed on disposable hosted conductors (see `REAL-CONDUCTOR-RESULTS.md`). This section replaces the INFERRED statements above where it is specific.
+- F-05 CONFIRMED (RC-3): a non-allow-listed agent reads the full allowlist of a private session.
+- Signing oracle CONFIRMED (RC-8): a second local client holding only Bob's admin port got a valid proof and was admitted as Bob.
+- Restricted credentials WORK (RC-9): credentials limited to `sign_admission_proof` sign but are refused for other zome functions. They do not help against a holder of admin access.
+- Empty allowlist (RC-10), facts only: validation accepts `allowed: Some(vec![])`; the publisher still enforces its local list; revocation works; a restarted publisher reloading the empty DHT list admits nobody because nothing persists the real list. No privacy claim follows. Needs local custody and persistence, an out-of-band invitation channel and UX for "not listed in discovery". No DNA hash change was made or proposed.
+- Spec R17 (cell agent equals bridge `local_agent` equals app initial agent equals signer agent) holds on real conductors (RC-2). DNA hashes and cell identities were unchanged through a full lifecycle (RC-1, RC-11).
