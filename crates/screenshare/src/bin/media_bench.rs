@@ -72,6 +72,8 @@ fn ms(d: Duration) -> f64 {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
+    holochain_moq_realtime::quic_transport::refuse_if_sslkeylogfile_set()?;
     let args = Args::parse();
     let (source, label, fps, policy): (Box<dyn VideoFrameSource>, String, u32, QueuePolicy) =
         match args.source {

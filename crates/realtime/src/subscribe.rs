@@ -2,12 +2,14 @@
 //! client* side of the connection: it dials a publishing node directly (no
 //! relay).
 
+use crate::quic_transport::{ClientEndpoint, PinnedConnection, SetupError};
 use crate::{
     admission::{
-        challenge_from_connection_id, encode_proof, is_admission_refused, AdmissionRefused,
-        ADMISSION_REFUSED_CODE,
+        admission_setup_error, present_proof, refusal_reason, retryable_admission,
+        retryable_admission_code, AdmissionIdentity, AdmissionRefused, AdmissionSetupError,
+        ProofBytes, RefusalReason, RetryableAdmission, ACCESS_POLICY_CHANGED_CODE,
+        ADMISSION_EXPIRED_CODE, ADMISSION_REFUSED_CODE, PREADMISSION_OVERLOAD_CODE,
     },
-    identity::PinnedFingerprintVerifier,
     recovery::{
         encode_request, KeyframeRequester, RecoveryError, CONTROL_NAMESPACE, CONTROL_TRACK,
     },
@@ -21,14 +23,13 @@ use futures::future::BoxFuture;
 use holochain_moq_protocol::{
     AgentPubKeyB64, Challenge, SessionId as AppSessionId, TransportIdentity,
 };
-use moq_native_ietf::{quic, tls};
 use moq_transport::{
     coding::TrackNamespace,
     serve::{
         self, StreamReader, SubgroupsReader, SubgroupsWriter, TrackReader, TrackReaderMode,
         TracksReader, TracksWriter,
     },
-    session::{Publisher, Session, SessionId, Subscriber},
+    session::{Publisher, Session, Subscriber},
 };
 use std::sync::Arc;
 use std::{
@@ -42,13 +43,14 @@ use std::{
 use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 use url::Url;
 
-/// Stage 14F: proves possession of a Holochain agent key over a publisher-issued
-/// challenge, for a specific session. Given `(session_id, challenge)`, returns the
-/// claimed `AgentPubKeyB64` and its 64-byte Ed25519 signature (see
-/// `holochain_moq_protocol::admission` for the exact bytes to sign -
-/// `signing_payload`/`ADMISSION_CONTEXT`). Async because signing may go through a
-/// remote conductor/keystore; this crate never constructs one (no Holochain
-/// dependency here) - the application layer supplies it.
+/// Proves possession of a Holochain agent key over a 32-byte challenge, for a specific session.
+/// Given `(session_id, challenge)`, returns the claimed `AgentPubKeyB64` and its 64-byte Ed25519
+/// signature (see `holochain_moq_protocol::admission` for the exact bytes to sign -
+/// `signing_payload`/`ADMISSION_CONTEXT`). Under Admission v2 the "challenge" is the v2 binding
+/// hash ([`crate::admission::binding_v2`]) computed by this crate, never a publisher- or
+/// peer-chosen value. Async because signing may go through a remote conductor/keystore; this crate
+/// never constructs one (no Holochain dependency here) - the application layer supplies it, paired
+/// with the agent it signs as in an [`AdmissionIdentity`].
 pub type AdmissionSigner = Arc<
     dyn Fn(AppSessionId, Challenge) -> BoxFuture<'static, Result<(AgentPubKeyB64, [u8; 64])>>
         + Send
@@ -57,99 +59,128 @@ pub type AdmissionSigner = Arc<
 
 /// A subscribing node: dials a publishing node's QUIC/MoQ endpoint directly.
 pub struct MoqSubscribeNode {
-    client: quic::Client,
+    client: ClientEndpoint,
     url: Url,
     namespace: String,
     active: Option<(Session, Publisher, Subscriber)>,
-    connection_id: Option<String>,
-    admission: Option<(AppSessionId, AdmissionSigner)>,
+    /// The pin this node dials with (`None` only for the test-only unpinned constructor).
+    pin: Option<TransportIdentity>,
+    /// The live pinned connection (kept for admission: the proof is bound to ITS exporter).
+    pinned: Option<PinnedConnection>,
+    admission: Option<(AppSessionId, AdmissionIdentity)>,
+    setup_timeout: Duration,
+    receive_limits: ReceiveLimits,
 }
 
 impl MoqSubscribeNode {
-    /// `url` is the publisher's address, e.g. `https://127.0.0.1:4443`.
-    /// `trust_localhost_cert` should be `true` when connecting to a node
-    /// using [`crate::certs::generate_localhost_cert`] (a self-signed
-    /// certificate with no CA chain to verify against).
+    /// TEST ONLY (compiled under `cfg(any(test, feature = "test-insecure"))`): `url` is the
+    /// publisher's address, e.g. `https://127.0.0.1:4443`, and `trust_localhost_cert` must be `true`
+    /// (blanket-trust of a self-signed certificate). Production code uses
+    /// [`Self::new_with_pinned_identity`]; there is no unpinned production constructor.
+    #[cfg(any(test, feature = "test-insecure"))]
     pub fn new(url: Url, namespace: &str, trust_localhost_cert: bool) -> Result<Self> {
-        let tls_args = tls::Args {
-            disable_verify: trust_localhost_cert,
-            ..Default::default()
-        };
-        let tls = tls_args.load().context("loading TLS client config")?;
-        Self::from_tls_config(url, namespace, tls)
+        if !trust_localhost_cert {
+            bail!("unpinned connections are test-only; use new_with_pinned_identity");
+        }
+        let client = ClientEndpoint::new_unpinned_for_tests().context("creating QUIC endpoint")?;
+        Ok(Self::with_client(client, url, namespace, None))
     }
 
-    /// Like [`Self::new`], but instead of blanket-trusting (or
-    /// blanket-refusing) the peer's certificate, accept the connection only
-    /// if the peer presents exactly the certificate fingerprint in
-    /// `expected` - obtained out of band, e.g. from a Holochain
-    /// `PeerEndpoint` record (see `holochain_moq_protocol::endpoint` and
-    /// PROTOCOL.md "Phase 2: identity binding"). This is the verification
-    /// step brief section 24 asks for: no `disable_verify`, no silent
-    /// trust-on-first-use.
+    /// Accept the connection only if the peer presents exactly the certificate fingerprint in
+    /// `expected` - obtained out of band, e.g. from a Holochain `PeerEndpoint` record (see
+    /// `holochain_moq_protocol::endpoint` and PROTOCOL.md "Phase 2: identity binding"). No
+    /// `disable_verify`, no trust-on-first-use, and TLS resumption is disabled so the pin is
+    /// checked on every connection.
     pub fn new_with_pinned_identity(
         url: Url,
         namespace: &str,
         expected: TransportIdentity,
     ) -> Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let roots = rustls::RootCertStore::empty();
-        let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .context("selecting TLS 1.3")?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        client
-            .dangerous()
-            .set_certificate_verifier(Arc::new(PinnedFingerprintVerifier::new(expected, provider)));
-
-        let tls = tls::Config {
-            client,
-            server: None,
-            fingerprints: Vec::new(),
-        };
-        Self::from_tls_config(url, namespace, tls)
+        let client = ClientEndpoint::new_pinned(expected).context("creating QUIC endpoint")?;
+        Ok(Self::with_client(client, url, namespace, Some(expected)))
     }
 
-    fn from_tls_config(url: Url, namespace: &str, tls: tls::Config) -> Result<Self> {
-        // Prefer IPv6 (dual-stack) but fall back to IPv4-only when the
-        // sandbox/container has no IPv6 support at all (this mirrors the
-        // fallback `moq_native_ietf::quic::Args::load` does for `--bind`).
-        let ipv6: std::net::SocketAddr = "[::]:0".parse().unwrap();
-        let ipv4: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
-        let endpoint =
-            match quic::Config::new(ipv6, None, tls.clone()).and_then(quic::Endpoint::new) {
-                Ok(endpoint) => endpoint,
-                Err(err) => {
-                    tracing::warn!(%err, "IPv6 client bind failed, falling back to IPv4");
-                    quic::Endpoint::new(
-                        quic::Config::new(ipv4, None, tls).context("building QUIC config")?,
-                    )
-                    .context("creating QUIC endpoint")?
-                }
-            };
-
-        Ok(Self {
-            client: endpoint.client,
+    fn with_client(
+        client: ClientEndpoint,
+        url: Url,
+        namespace: &str,
+        pin: Option<TransportIdentity>,
+    ) -> Self {
+        Self {
+            client,
             url,
             namespace: namespace.to_string(),
             active: None,
-            connection_id: None,
+            pin,
+            pinned: None,
             admission: None,
-        })
+            setup_timeout: crate::quic_transport::MOQ_SETUP_TIMEOUT,
+            receive_limits: ReceiveLimits::default(),
+        }
     }
 
-    /// Configure this node to prove `session_id`'s admission (Stage 14F) using `sign`
-    /// on the next [`connect`](SubscribeTransport::connect)/
-    /// [`subscribe`](SubscribeTransport::subscribe). Call before `connect()`; the same
-    /// signer is used again on a reconnect (a fresh `MoqSubscribeNode` per attempt).
-    /// Not calling this is exactly today's (pre-Stage-14F) behaviour: connecting to a
-    /// *public* session never touches any of this, and connecting to a *private* one
-    /// without a signer simply never presents a proof (the publisher then refuses it,
-    /// same as a hostile client - see `crate::live`'s per-session task).
-    pub fn with_admission_proof(mut self, session_id: AppSessionId, sign: AdmissionSigner) -> Self {
-        self.admission = Some((session_id, sign));
+    /// Configure this node to prove `session_id`'s admission (Admission v2) as
+    /// `identity.agent`, signing through `identity.signer`, on the next
+    /// [`connect`](SubscribeTransport::connect)/[`subscribe`](SubscribeTransport::subscribe). Call
+    /// before `connect()`; the same identity is used again on a reconnect (a fresh
+    /// `MoqSubscribeNode` per attempt, and a fresh signature per connection: a proof is bound to
+    /// one connection and is never cached).
+    ///
+    /// The proof is built only for a connection pinned to the publisher's certificate; a node
+    /// built with the test-only unpinned constructor fails with
+    /// [`AdmissionSetupError::Unpinned`] and sends nothing. Not calling this is the pre-existing
+    /// behaviour for a *public* session (no proof), and a *private* publisher never serves a viewer
+    /// that does not present one (it closes the session at its admission deadline, `0x4146`).
+    pub fn with_admission_proof(
+        mut self,
+        session_id: AppSessionId,
+        identity: AdmissionIdentity,
+    ) -> Self {
+        self.admission = Some((session_id, identity));
         self
+    }
+}
+
+impl MoqSubscribeNode {
+    /// Ceiling on what one hostile publisher can make this viewer buffer (see [`ReceiveLimits`]).
+    pub fn with_receive_limits(mut self, limits: ReceiveLimits) -> Self {
+        self.receive_limits = limits;
+        self
+    }
+
+    /// Bound the MoQ SETUP exchange (default `MOQ_SETUP_TIMEOUT`, 5 s). Transport + CONNECT are
+    /// bounded separately by the client endpoint's connect timeout.
+    pub fn with_setup_timeout(mut self, timeout: Duration) -> Self {
+        self.setup_timeout = timeout;
+        self
+    }
+
+    /// `connect`, abandoning every handshake phase as soon as `cancel` resolves. Failures carry a
+    /// [`crate::quic_transport::SetupError`] (downcast the error chain): transport unavailable,
+    /// auth rejected, admission timeout, local cancellation, or unsupported peer version.
+    pub async fn connect_with_cancel(
+        &mut self,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
+        let crate::quic_transport::MoqClientSession {
+            pinned,
+            session,
+            publisher,
+            subscriber,
+        } = crate::quic_transport::establish_moq_client(
+            &self.client,
+            &self.url,
+            self.setup_timeout,
+            cancel,
+        )
+        .await
+        .map_err(anyhow::Error::new)
+        .context("connecting to the publisher failed")?;
+        tracing::info!(url = %self.url, "MoQT session established");
+
+        self.pinned = Some(pinned);
+        self.active = Some((session, publisher, subscriber));
+        Ok(())
     }
 }
 
@@ -158,39 +189,71 @@ impl SubscribeTransport for MoqSubscribeNode {
     type Subscription = MoqSubscription;
 
     async fn connect(&mut self) -> Result<()> {
-        let (session, connection_id, transport) = self
-            .client
-            .connect(&self.url, None)
-            .await
-            .context("QUIC connect failed")?;
-        tracing::info!(url = %self.url, "connected to publisher");
-
-        // A MoQT session is bidirectional: besides the Subscriber role we keep the
-        // Publisher role, used only to publish the small reverse control track
-        // that carries keyframe requests (see `recovery`).
-        let (session, publisher, subscriber) = Session::connect_with_session_id(
-            session,
-            SessionId::new(connection_id.clone()),
-            None,
-            transport,
-        )
-        .await
-        .context("MoQT session handshake failed")?;
-        tracing::info!("MoQT session established");
-
-        self.connection_id = Some(connection_id);
-        self.active = Some((session, publisher, subscriber));
-        Ok(())
+        self.connect_with_cancel(std::future::pending()).await
     }
 
+    /// Starts the subscription and returns as soon as the session task is running. **`Ok` does not
+    /// mean admitted**: for a private session the proof is built and the admission decision made
+    /// afterwards, in the background, and a refusal (or an admission timeout) surfaces at the first
+    /// `recv()`. Use [`MoqSubscribeNode::subscribe_with_cancel`] to be able to abort that phase.
     async fn subscribe(&mut self, track: &str) -> Result<MoqSubscription> {
+        self.subscribe_inner(track, std::future::pending()).await
+    }
+
+    async fn disconnect(mut self) -> Result<()> {
+        self.active = None;
+        Ok(())
+    }
+}
+
+impl MoqSubscribeNode {
+    /// [`subscribe`](SubscribeTransport::subscribe), with `cancel` observed through the whole
+    /// admission phase: while the (possibly slow) signer runs and while waiting for the publisher
+    /// to admit us. When `cancel` resolves first, the proof is dropped unsent, the connection is
+    /// closed, and the subscription's first `recv()` returns a
+    /// [`crate::quic_transport::SetupError::Cancelled`] (downcast the error chain). A cancelled
+    /// signer can therefore never be admitted afterwards. `cancel` is observed in EVERY phase,
+    /// public or private: namespace discovery, signing, the admission wait and media reception
+    /// (`recv()` then returns `SetupError::Cancelled`, never a clean end or a transport loss).
+    ///
+    /// **`Ok` does not mean admitted**: a refusal or admission timeout shows at `recv()`.
+    pub async fn subscribe_with_cancel(
+        &mut self,
+        track: &str,
+        cancel: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<MoqSubscription> {
+        self.subscribe_inner(track, cancel).await
+    }
+
+    async fn subscribe_inner(
+        &mut self,
+        track: &str,
+        cancel: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<MoqSubscription> {
         let (session, mut publisher, mut subscriber) = self
             .active
             .take()
             .context("subscribe() called before connect()")?;
         let admission = self.admission.clone();
         let presenting_proof = admission.is_some();
-        let connection_id = self.connection_id.clone();
+        let pinned = self.pinned.take();
+        let pin = self.pin;
+        // `cancel` is observed in EVERY phase (signing, admission wait, namespace discovery,
+        // subscription setup and media reception, public or private) through one watch channel the
+        // session task and its inner phases all listen to. The watcher task ends as soon as the
+        // session task (the only receiver holder) is gone.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let fired = tokio::select! {
+                _ = cancel => true,
+                _ = cancel_tx.closed() => false,
+            };
+            if fired {
+                cancel_tx.send_replace(true);
+            }
+        });
+        let outer_closer = pinned.as_ref().map(|p| p.closer().clone());
+        let limit_closer = outer_closer.clone();
 
         let track_namespace = TrackNamespace::from_utf8_path(&self.namespace);
         let (track_writer, track_reader) = serve::Track::new(track_namespace, track).produce();
@@ -214,7 +277,11 @@ impl SubscribeTransport for MoqSubscribeNode {
         // so a clean end always wins over the session closing right after it.
         let (control, control_reader) = ControlWriter::new()?;
         let control_for_task = control.clone();
+        let session_queue = queue.clone();
         let session_task: JoinHandle<Result<()>> = tokio::spawn(async move {
+            let res: Result<()> = async move {
+            let mut outer_cancel = cancel_rx.clone();
+            let mut cancel_rx = cancel_rx;
             // Stage 14F: if this node was told to prove a session's admission, do so
             // first - writing the proof into `control` before its namespace is ever
             // announced - and only then proceed to the pre-Stage-14F sequence
@@ -236,20 +303,53 @@ impl SubscribeTransport for MoqSubscribeNode {
                 // things" issue as the abandoned challenge-track design (see
                 // `admission.rs`'s module docs) and `MoqLivePublication::finish`.
                 let mut announced_keepalive = None;
-                if let Some((session_id, sign)) = admission {
-                    let connection_id = connection_id
+                if let Some((session_id, identity)) = admission {
+                    let pinned = pinned
+                        .as_ref()
                         .context("presenting an admission proof requires a connected session")?;
-                    authenticate(&control_for_task, &connection_id, session_id, &sign)
-                        .await
+                    // Build the proof FIRST (pin, own agent, binding, one signer call, identity
+                    // and self-verification checks): on any failure nothing has been sent.
+                    let built = tokio::select! {
+                        biased;
+                        _ = cancelled(&mut cancel_rx) => None,
+                        r = present_proof(pinned, pin.as_ref(), session_id, &identity) => Some(r),
+                    };
+                    let Some(built) = built else {
+                        // Cancelled while the signer was working: nothing was sent, and the
+                        // connection is closed so the publisher can never admit it.
+                        pinned.closer.close(0, "hm-setup/cancelled");
+                        return Err(anyhow::Error::new(SetupError::Cancelled));
+                    };
+                    let proof = match built {
+                        Ok(proof) => proof,
+                        Err(err) => {
+                            if admission_setup_error(&err).is_some() {
+                                // Local, terminal setup failure: do not hold the publisher's
+                                // pre-admission slot until its deadline.
+                                pinned.closer.close(0, "hm-admission/viewer-abort");
+                            }
+                            return Err(err.context("presenting the admission proof"));
+                        }
+                    };
+                    write_proof(&control_for_task, proof)
                         .context("presenting the admission proof")?;
                     // Wait for the publisher's content-namespace announcement before
                     // subscribing to it, exactly as the publisher already waits for
                     // ours on the reverse track (`live.rs`'s
-                    // `read_one_proof`/`serve_control`) - a private session's
+                    // `open_control`/`first_proof`) - a private session's
                     // `publish_namespace` for the main content is now gated on
                     // successful admission, so it can genuinely lag the session being
                     // accepted; a public session (no `admission`) never hits this path.
-                    let Some(mut announced) = subscriber.published_namespace().await else {
+                    let waited = tokio::select! {
+                        biased;
+                        _ = cancelled(&mut cancel_rx) => None,
+                        r = subscriber.published_namespace() => Some(r),
+                    };
+                    let Some(waited) = waited else {
+                        pinned.closer.close(0, "hm-setup/cancelled");
+                        return Err(anyhow::Error::new(SetupError::Cancelled));
+                    };
+                    let Some(mut announced) = waited else {
                         bail!("the publisher never announced its content namespace");
                     };
                     announced
@@ -321,16 +421,38 @@ impl SubscribeTransport for MoqSubscribeNode {
             let mut work = Box::pin(work);
             let classify_run =
                 |res: std::result::Result<(), moq_transport::session::SessionError>| match res {
-                    // The publisher ended this session with the refusal close code (Stage
-                    // 15.2): definitive, and deliberately not a `TransportLost`.
-                    Err(err) if is_refusal_close(&err) => Err(anyhow::Error::new(AdmissionRefused)),
-                    Err(err) => Err(anyhow::Error::new(err).context("session error")),
+                    // The publisher ended this session with an admission close code: `0x4144`
+                    // is definitive and deliberately not a `TransportLost`; `0x4146`/`0x4147`
+                    // are retryable (a `TransportLost` carrying a typed `RetryableAdmission`).
+                    Err(err) => match classify_close(&err) {
+                        Some(Close::Refused(reason)) => {
+                            Err(anyhow::Error::new(AdmissionRefused { reason }))
+                        }
+                        Some(Close::Retryable(code, reason)) => {
+                            Err(anyhow::Error::new(RetryableAdmission::new(code, &reason)))
+                        }
+                        // Never echo a peer-supplied close reason for a code we do not own.
+                        None => match peer_close(&err) {
+                            Some((code, _)) => Err(anyhow::anyhow!(
+                                "session closed by the publisher (application code {code:#x})"
+                            )),
+                            None => Err(anyhow::Error::new(err).context("session error")),
+                        },
+                    },
                     Ok(()) => Err(anyhow::anyhow!(
                         "session closed before the publisher ended the track"
                     )),
                 };
             tokio::select! {
                 biased;
+                // Cancel wins any race with admission completing or media flowing: the connection
+                // is closed now, so a cancelled viewer is never (or no longer) registered.
+                _ = cancelled(&mut outer_cancel) => {
+                    if let Some(c) = &outer_closer {
+                        c.close(0, "hm-setup/cancelled");
+                    }
+                    Err(anyhow::Error::new(SetupError::Cancelled))
+                }
                 res = &mut work => match res {
                     // While presenting a proof, the work can fail (the publisher never
                     // announced its content namespace) at the very moment the publisher's
@@ -339,7 +461,12 @@ impl SubscribeTransport for MoqSubscribeNode {
                     Err(e) if presenting_proof => {
                         match tokio::time::timeout(std::time::Duration::from_millis(500), &mut run).await {
                             Ok(res) => match classify_run(res) {
-                                Err(refusal) if is_admission_refused(&refusal) => Err(refusal),
+                                Err(typed)
+                                    if refusal_reason(&typed).is_some()
+                                        || retryable_admission_code(&typed).is_some() =>
+                                {
+                                    Err(typed)
+                                }
                                 _ => Err(e),
                             },
                             Err(_) => Err(e),
@@ -349,10 +476,30 @@ impl SubscribeTransport for MoqSubscribeNode {
                 },
                 res = &mut run => classify_run(res),
             }
+            }
+            .await;
+            // A FAILED session ends the subscription even if the track never produced an object
+            // (so `forward_objects` is still waiting for its mode): without this `recv()` would
+            // wait forever on a silent publisher that expired or refused us. A clean end is left to
+            // `forward_objects`, which delivers every remaining object first.
+            if res.is_err() {
+                session_queue.close();
+            }
+            res
         });
+        let limits = self.receive_limits;
+        let breach: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+        let forward_breach = breach.clone();
         let forward_task: JoinHandle<Result<()>> = tokio::spawn(async move {
             let _close = CloseOnDrop(forward_queue.clone());
-            let res = forward_objects(track_reader, forward_queue).await;
+            let res = forward_objects(
+                track_reader,
+                forward_queue,
+                limits,
+                limit_closer,
+                forward_breach,
+            )
+            .await;
             if let Err(err) = &res {
                 tracing::warn!(?err, "forwarding objects from track ended with an error");
             }
@@ -363,65 +510,484 @@ impl SubscribeTransport for MoqSubscribeNode {
             queue,
             control,
             end: None,
+            breach,
             _session_task: session_task,
             _forward_task: forward_task,
         })
     }
+}
 
-    async fn disconnect(mut self) -> Result<()> {
-        self.active = None;
-        Ok(())
-    }
+/// Resolves once the caller's cancel future has fired.
+async fn cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
 }
 
 /// Reads every ephemeral object delivered on `track_reader`, in whichever
 /// delivery mode the publisher chose (stream / subgroups / datagram - see
 /// ARCHITECTURE.md section 6), and forwards the payload bytes to `queue`.
-async fn forward_objects(track_reader: TrackReader, queue: Arc<ObjectQueue>) -> Result<()> {
-    match track_reader
+async fn forward_objects(
+    track_reader: TrackReader,
+    queue: Arc<ObjectQueue>,
+    limits: ReceiveLimits,
+    closer: Option<crate::quic_transport::SessionCloser>,
+    breach: Arc<Mutex<Option<&'static str>>>,
+) -> Result<()> {
+    let res = match track_reader
         .mode()
         .await
         .context("failed to get track mode")?
     {
-        TrackReaderMode::Stream(stream) => forward_stream(stream, queue).await,
-        TrackReaderMode::Subgroups(subgroups) => forward_subgroups(subgroups, queue).await,
+        TrackReaderMode::Stream(stream) => forward_stream(stream, queue, limits).await,
+        TrackReaderMode::Subgroups(subgroups) => forward_subgroups(subgroups, queue, limits).await,
         TrackReaderMode::Datagrams(mut datagrams) => {
             while let Some(datagram) = datagrams.read().await? {
                 queue.push(datagram.payload);
             }
             Ok(())
         }
+    };
+    if let Err(err) = &res {
+        if let Some(l) = err.downcast_ref::<ReceiveLimitExceeded>() {
+            // Latch FIRST: closing the session makes the session task fail, and `recv()` must
+            // never be able to report that as a plain transport loss for a breach.
+            *breach.lock().unwrap() = Some(l.what);
+            // Close the connection: moq-transport keeps every chunk it has received for the
+            // lifetime of the group, so the only way to release that memory is to end the session.
+            if let Some(closer) = closer {
+                closer.close(0, "hm-viewer/receive-limit");
+            }
+        }
+    }
+    res
+}
+
+/// Ceiling on what a publisher can make this viewer buffer.
+///
+/// moq-transport 0.16.2 retains every received chunk of an object, and every object of a
+/// subgroup/group, until that subgroup is finished and dropped, regardless of how fast the
+/// application reads. QUIC flow-control windows do NOT bound that retention: moq-transport reads
+/// the stream continuously, which returns credit to the peer (windows only bound what quinn holds
+/// that the application layer has not yet read). Byte and object counts are therefore the only
+/// handle: when a limit is exceeded the subscription fails with [`ReceiveLimitExceeded`] (surfaced
+/// from `recv()`, see below) and the connection is closed (`hm-viewer/receive-limit`). The
+/// overshoot before the check is whatever arrived since the last chunk was read (at most the
+/// client receive windows, 2 MiB per stream / 8 MiB per connection). Engineering defaults, not
+/// benchmarked.
+///
+/// Scope. Subgroup tracks (what `MoqLivePublication` produces) are read by one task PER subgroup
+/// and accounted across ALL subgroups of the subscription (`max_subscription_*`), so a stalled
+/// subgroup cannot hide a flood on the next ones. A stream-mode track delivers its groups in
+/// order on one QUIC stream, so only the current group can grow (per-group limits apply).
+/// Datagram tracks are not accounted (a datagram is at most one QUIC packet).
+///
+/// `MoqPublishNode`-style publishers that put EVERY object of a long stream into one never-ending
+/// subgroup, and direct users of the codec crates, need [`ReceiveLimits::unlimited`] or higher
+/// limits: the defaults cut such a stream at `max_group_objects`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiveLimits {
+    /// Largest single object, checked against the declared size first and then against the bytes
+    /// actually received.
+    pub max_object_bytes: usize,
+    /// Most bytes received in one subgroup / stream group (all its objects).
+    pub max_group_bytes: usize,
+    /// Most objects in one subgroup / stream group. Needed in addition to the byte limit:
+    /// MEASURED (nf_r2_viewer_memory): moq-transport spends about 2.2 KiB per retained 128-byte
+    /// object (heap +105 MiB for 49 259 objects), so many tiny objects cost far more memory than
+    /// their bytes suggest.
+    pub max_group_objects: usize,
+    /// Most bytes buffered across ALL subgroups of one subscription (read but not yet handed to
+    /// the application queue).
+    pub max_subscription_bytes: usize,
+    /// Most objects buffered across ALL subgroups of one subscription.
+    pub max_subscription_objects: usize,
+    /// Most subgroup feeds open or not yet fully delivered at once (a feed is a task, a channel
+    /// and a retained subgroup reader; EMPTY subgroups cost nothing against the byte/object
+    /// budget, so they need their own bound).
+    pub max_subscription_subgroups: usize,
+    /// What happens at `max_subscription_subgroups` (live semantics, no permanent failure for a
+    /// merely lossy stream): when a NEW subgroup arrives while the cap is full, the OLDEST feed
+    /// (the stalled front) is dropped and counted as a loss, and the new one is admitted - memory
+    /// stays bounded because at most `max_subscription_subgroups` feeds ever exist. The
+    /// subscription fails with `ReceiveLimitExceeded` ("subscription subgroups") only when the
+    /// cap has been full AND no object has reached the application for this long, counted from
+    /// the LATER of the moment the cap first became full and the last delivery (an idle period
+    /// before a burst is not a stall): a hostile pattern of endless new unfinished subgroups with
+    /// no progress.
+    pub subgroup_stall_timeout: Duration,
+}
+
+impl Default for ReceiveLimits {
+    fn default() -> Self {
+        Self {
+            max_object_bytes: 16 * 1024 * 1024,
+            max_group_bytes: 64 * 1024 * 1024,
+            max_group_objects: 20_000,
+            // Equal to the per-group ceilings (L-4): one subscription may buffer about as much as
+            // one group may. Worst case MEASURED earlier: about 2.4 x the payload for big objects
+            // (64 MiB -> about 150 MiB) and about 2.2 KiB per small object (20 000 -> about
+            // 44 MiB). Not re-measured for the concurrent reader; engineering default.
+            max_subscription_bytes: 64 * 1024 * 1024,
+            max_subscription_objects: 20_000,
+            max_subscription_subgroups: 64,
+            subgroup_stall_timeout: Duration::from_secs(10),
+        }
     }
 }
 
-async fn forward_stream(mut stream_reader: StreamReader, queue: Arc<ObjectQueue>) -> Result<()> {
+impl ReceiveLimits {
+    /// No ceiling (the pre-3.6A behaviour). Only for trusted publishers.
+    pub const fn unlimited() -> Self {
+        Self {
+            max_object_bytes: usize::MAX,
+            max_group_bytes: usize::MAX,
+            max_group_objects: usize::MAX,
+            max_subscription_bytes: usize::MAX,
+            max_subscription_objects: usize::MAX,
+            max_subscription_subgroups: usize::MAX,
+            subgroup_stall_timeout: Duration::MAX,
+        }
+    }
+}
+
+/// A publisher exceeded the viewer's [`ReceiveLimits`].
+#[derive(Debug, thiserror::Error)]
+#[error("publisher exceeded the viewer receive limit ({what})")]
+pub struct ReceiveLimitExceeded {
+    pub what: &'static str,
+}
+
+async fn forward_stream(
+    mut stream_reader: StreamReader,
+    queue: Arc<ObjectQueue>,
+    limits: ReceiveLimits,
+) -> Result<()> {
     while let Some(mut group) = stream_reader.next().await? {
-        while let Some(object) = group.read_next().await? {
-            queue.push(object);
+        let mut group_bytes = 0usize;
+        let mut group_objects = 0usize;
+        while let Some(mut object) = group.next().await? {
+            group_objects += 1;
+            if group_objects > limits.max_group_objects {
+                return Err(ReceiveLimitExceeded {
+                    what: "group objects",
+                }
+                .into());
+            }
+            if object.info.size > limits.max_object_bytes {
+                return Err(ReceiveLimitExceeded {
+                    what: "declared object size",
+                }
+                .into());
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = object.read().await? {
+                group_bytes = group_bytes.saturating_add(chunk.len());
+                if buf.len().saturating_add(chunk.len()) > limits.max_object_bytes {
+                    return Err(ReceiveLimitExceeded {
+                        what: "object bytes",
+                    }
+                    .into());
+                }
+                if group_bytes > limits.max_group_bytes {
+                    return Err(ReceiveLimitExceeded {
+                        what: "group bytes",
+                    }
+                    .into());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            queue.push(Bytes::from(buf));
         }
     }
     Ok(())
+}
+
+/// Bytes/objects buffered across all subgroups of one subscription.
+#[derive(Default)]
+struct Budget {
+    bytes: std::sync::atomic::AtomicUsize,
+    objects: std::sync::atomic::AtomicUsize,
+    /// Highest number of feeds that were open at once (diagnostics and tests).
+    peak_feeds: std::sync::atomic::AtomicUsize,
+    /// Stalled front feeds dropped as a loss when the subgroup cap was full.
+    dropped_feeds: std::sync::atomic::AtomicUsize,
+}
+
+/// Subtract without ever wrapping; returns what was actually removed.
+fn sat_sub(a: &std::sync::atomic::AtomicUsize, n: usize) -> usize {
+    let mut cur = a.load(Ordering::SeqCst);
+    loop {
+        let removed = cur.min(n);
+        match a.compare_exchange_weak(cur, cur - removed, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return removed,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Add without ever wrapping; returns the new value.
+fn sat_add(a: &std::sync::atomic::AtomicUsize, n: usize) -> usize {
+    let mut cur = a.load(Ordering::SeqCst);
+    loop {
+        let new = cur.saturating_add(n);
+        match a.compare_exchange_weak(cur, new, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return new,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+impl Budget {
+    fn add(
+        &self,
+        bytes: usize,
+        objects: usize,
+        limits: &ReceiveLimits,
+    ) -> Result<(), ReceiveLimitExceeded> {
+        let b = sat_add(&self.bytes, bytes);
+        let o = sat_add(&self.objects, objects);
+        if b > limits.max_subscription_bytes {
+            return Err(ReceiveLimitExceeded {
+                what: "subscription bytes",
+            });
+        }
+        if o > limits.max_subscription_objects {
+            return Err(ReceiveLimitExceeded {
+                what: "subscription objects",
+            });
+        }
+        Ok(())
+    }
+
+    fn release(&self, bytes: usize, objects: usize) {
+        sat_sub(&self.bytes, bytes);
+        sat_sub(&self.objects, objects);
+    }
+}
+
+/// What ONE feed currently holds against the [`Budget`]. It is the SINGLE owner of that
+/// accounting: every add goes through it (budget first, then its own counters, so it never claims
+/// more than the budget holds), forwarding releases through it, and `Drop` (when the last `Arc`,
+/// held by the feed AND its reader task, goes away) releases whatever is still held. A feed that
+/// is dropped while chunks are still arriving therefore cannot leak or underflow the budget.
+struct FeedAcct {
+    budget: Arc<Budget>,
+    bytes: std::sync::atomic::AtomicUsize,
+    objects: std::sync::atomic::AtomicUsize,
+}
+
+impl FeedAcct {
+    fn new(budget: Arc<Budget>) -> Self {
+        Self {
+            budget,
+            bytes: Default::default(),
+            objects: Default::default(),
+        }
+    }
+
+    fn add(
+        &self,
+        bytes: usize,
+        objects: usize,
+        limits: &ReceiveLimits,
+    ) -> Result<(), ReceiveLimitExceeded> {
+        let r = self.budget.add(bytes, objects, limits);
+        self.bytes.fetch_add(bytes, Ordering::SeqCst);
+        self.objects.fetch_add(objects, Ordering::SeqCst);
+        r
+    }
+
+    fn release(&self, bytes: usize, objects: usize) {
+        let b = sat_sub(&self.bytes, bytes);
+        let o = sat_sub(&self.objects, objects);
+        self.budget.release(b, o);
+    }
+}
+
+impl Drop for FeedAcct {
+    fn drop(&mut self) {
+        let b = self.bytes.swap(0, Ordering::SeqCst);
+        let o = self.objects.swap(0, Ordering::SeqCst);
+        self.budget.release(b, o);
+    }
+}
+
+/// Aborts its task when dropped (a finished/abandoned subgroup reader must not linger).
+struct AbortOnDrop(JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct SubgroupFeed {
+    acct: Arc<FeedAcct>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<Bytes>>,
+    _task: AbortOnDrop,
+}
+
+/// Reads ONE subgroup to the end (concurrently with its siblings), enforcing the per-object,
+/// per-group and per-subscription ceilings. Ceiling breaches go out of band on `breach` so they
+/// are reported at once even while an earlier subgroup is stalled; stream errors are in order.
+async fn read_subgroup(
+    mut subgroup: moq_transport::serve::SubgroupReader,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<Bytes>>,
+    breach: tokio::sync::mpsc::UnboundedSender<ReceiveLimitExceeded>,
+    limits: ReceiveLimits,
+    acct: Arc<FeedAcct>,
+) {
+    let (mut group_bytes, mut group_objects) = (0usize, 0usize);
+    loop {
+        let mut object = match subgroup.next().await {
+            Ok(Some(o)) => o,
+            Ok(None) => return,
+            Err(e) => {
+                let _ = tx.send(Err(e.into()));
+                return;
+            }
+        };
+        group_objects += 1;
+        let fail = |what| {
+            let _ = breach.send(ReceiveLimitExceeded { what });
+        };
+        if group_objects > limits.max_group_objects {
+            return fail("group objects");
+        }
+        if object.info.size > limits.max_object_bytes {
+            return fail("declared object size");
+        }
+        if let Err(e) = acct.add(0, 1, &limits) {
+            return fail(e.what);
+        }
+        let mut buf = Vec::new();
+        loop {
+            match object.read().await {
+                Ok(Some(chunk)) => {
+                    group_bytes = group_bytes.saturating_add(chunk.len());
+                    if buf.len().saturating_add(chunk.len()) > limits.max_object_bytes {
+                        return fail("object bytes");
+                    }
+                    if group_bytes > limits.max_group_bytes {
+                        return fail("group bytes");
+                    }
+                    if let Err(e) = acct.add(chunk.len(), 0, &limits) {
+                        return fail(e.what);
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(e.into()));
+                    return;
+                }
+            }
+        }
+        if tx.send(Ok(Bytes::from(buf))).is_err() {
+            return;
+        }
+    }
 }
 
 async fn forward_subgroups(
+    subgroups_reader: SubgroupsReader,
+    queue: Arc<ObjectQueue>,
+    limits: ReceiveLimits,
+) -> Result<()> {
+    forward_subgroups_with(subgroups_reader, queue, limits, Arc::new(Budget::default())).await
+}
+
+async fn forward_subgroups_with(
     mut subgroups_reader: SubgroupsReader,
     queue: Arc<ObjectQueue>,
+    limits: ReceiveLimits,
+    budget: Arc<Budget>,
 ) -> Result<()> {
-    while let Some(mut subgroup_reader) = subgroups_reader.next().await? {
-        // Read this subgroup to completion before moving to the next one.
-        // MoqPublication::send opens one subgroup per published message, so
-        // for this milestone "subgroup order" is "message order" and an
-        // out-of-order delivery (which an earlier, concurrent version of
-        // this function could produce by spawning a task per subgroup) is
-        // confusing rather than useful. A real continuous media track
-        // (Phase 6+) is a different situation - there, a slow/late group
-        // genuinely should not block a fresher one, and that tradeoff
-        // should be revisited then rather than assumed here.
-        while let Some(object) = subgroup_reader.read_next().await? {
-            queue.push(object);
+    // Subgroups are read CONCURRENTLY (one task each, so a stalled one cannot hide a flood on the
+    // next) but handed to the application strictly in arrival order of the subgroups (see the
+    // history in `MoqPublication::send`: out-of-order delivery across subgroups is confusing).
+    let (breach_tx, mut breach_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut feeds: std::collections::VecDeque<SubgroupFeed> = std::collections::VecDeque::new();
+    let mut reader_done = false;
+    let mut last_delivery = tokio::time::Instant::now();
+    // When the cap first became full (reset while it is not): the stall clock never counts time
+    // before that, so an idle stream followed by a burst is not a breach.
+    let mut full_since: Option<tokio::time::Instant> = None;
+    loop {
+        if reader_done && feeds.is_empty() {
+            return Ok(());
+        }
+        enum Ev {
+            Breach(ReceiveLimitExceeded),
+            Item(Option<Result<Bytes>>),
+            Next(
+                Result<
+                    Option<moq_transport::serve::SubgroupReader>,
+                    moq_transport::serve::ServeError,
+                >,
+            ),
+        }
+        let ev = tokio::select! {
+            biased;
+            Some(b) = breach_rx.recv() => Ev::Breach(b),
+            item = async { feeds.front_mut().unwrap().rx.recv().await }, if !feeds.is_empty() => Ev::Item(item),
+            next = subgroups_reader.next(), if !reader_done => Ev::Next(next),
+        };
+        match ev {
+            Ev::Breach(b) => return Err(b.into()),
+            Ev::Item(Some(Ok(b))) => {
+                let n = b.len();
+                queue.push(b);
+                last_delivery = tokio::time::Instant::now();
+                if let Some(f) = feeds.front() {
+                    f.acct.release(n, 1);
+                }
+            }
+            Ev::Item(Some(Err(e))) => return Err(e),
+            Ev::Item(None) => {
+                feeds.pop_front();
+            }
+            Ev::Next(next) => match next? {
+                Some(subgroup) => {
+                    // A feed costs a task, a channel and a retained reader even when the subgroup
+                    // is EMPTY: at most `max_subscription_subgroups` exist at once. Rule when the
+                    // cap is full (see `ReceiveLimits::subgroup_stall_timeout`): no progress for
+                    // the stall timeout -> breach; otherwise drop the OLDEST (stalled) feed as a
+                    // loss and admit the new subgroup.
+                    if feeds.len() < limits.max_subscription_subgroups {
+                        full_since = None;
+                    } else {
+                        let since = *full_since.get_or_insert_with(tokio::time::Instant::now);
+                        if since.max(last_delivery).elapsed() > limits.subgroup_stall_timeout {
+                            return Err(ReceiveLimitExceeded {
+                                what: "subscription subgroups",
+                            }
+                            .into());
+                        }
+                        // (Dropping the feed aborts its task; its accounting is released by
+                        // `FeedAcct::drop` when the last reference goes - no eager release here.)
+                        if feeds.pop_front().is_some() {
+                            budget.dropped_feeds.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    let acct = Arc::new(FeedAcct::new(budget.clone()));
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    let task = tokio::spawn(read_subgroup(
+                        subgroup,
+                        tx,
+                        breach_tx.clone(),
+                        limits,
+                        acct.clone(),
+                    ));
+                    feeds.push_back(SubgroupFeed {
+                        acct,
+                        rx,
+                        _task: AbortOnDrop(task),
+                    });
+                    budget.peak_feeds.fetch_max(feeds.len(), Ordering::SeqCst);
+                }
+                None => reader_done = true,
+            },
         }
     }
-    Ok(())
 }
 
 /// Maximum number of objects waiting for the application.
@@ -554,32 +1120,100 @@ const END_SIGNAL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 enum End {
     Clean,
     Failed(String),
-    /// The publisher definitively refused admission (Stage 15.2).
-    Refused,
+    /// The publisher definitively refused admission (`0x4144`).
+    Refused(RefusalReason),
+    /// The publisher closed with a retryable admission code (`0x4146`/`0x4147`) and this fixed reason.
+    Retryable(u32, &'static str),
+    /// A local admission setup failure: terminal, nothing was sent.
+    Setup(AdmissionSetupError),
+    /// The caller cancelled admission (`subscribe_with_cancel`): not a transport loss.
+    Cancelled,
+    /// The publisher exceeded the viewer's [`ReceiveLimits`]: distinct, not a transport loss.
+    ReceiveLimit(&'static str),
 }
 
 impl End {
     fn outcome(&self) -> Result<Option<Bytes>> {
         match self {
             End::Clean => Ok(None),
-            End::Refused => Err(anyhow::Error::new(AdmissionRefused)),
+            End::Refused(reason) => Err(anyhow::Error::new(AdmissionRefused { reason: *reason })),
+            End::Retryable(code, reason) => {
+                Err(anyhow::Error::new(RetryableAdmission::new(*code, reason)))
+            }
+            End::Setup(err) => Err(anyhow::Error::new(*err)),
+            End::Cancelled => Err(anyhow::Error::new(SetupError::Cancelled)),
+            End::ReceiveLimit(what) => Err(anyhow::Error::new(ReceiveLimitExceeded { what })),
             End::Failed(msg) => Err(anyhow::Error::new(TransportLost(msg.clone()))),
+        }
+    }
+
+    /// Classify how the session task failed.
+    fn from_error(err: &anyhow::Error) -> End {
+        if let Some(reason) = refusal_reason(err) {
+            End::Refused(reason)
+        } else if let Some(r) = retryable_admission(err) {
+            End::Retryable(r.code, r.reason)
+        } else if err
+            .chain()
+            .any(|e| e.downcast_ref::<SetupError>() == Some(&SetupError::Cancelled))
+        {
+            End::Cancelled
+        } else if let Some(setup) = admission_setup_error(err) {
+            End::Setup(setup)
+        } else {
+            End::Failed(format!("{err:#}"))
         }
     }
 }
 
-/// Did the publisher end this session with [`crate::admission::ADMISSION_REFUSED_CODE`]?
-/// The one place that knows how `moq-transport`/`web-transport` surface a remote close
-/// code; pinned by `tests/admission.rs`, which exercises it over real QUIC.
-fn is_refusal_close(err: &moq_transport::session::SessionError) -> bool {
+/// What an application close from the peer meant for admission (R9).
+enum Close {
+    /// `0x4144` with its (classified) reason.
+    Refused(RefusalReason),
+    /// `0x4146` / `0x4147` with the received reason (sanitised by [`RetryableAdmission::new`]).
+    Retryable(u32, String),
+}
+
+/// Read the application close code AND reason a peer ended the session with, in both modes. This
+/// is the one place that knows how `moq-transport`/`web-transport` surface a remote close code;
+/// pinned by `tests/admission_v2.rs`, which exercises it over real QUIC in each mode:
+///
+/// * WebTransport mode: the close travels as a WebTransport capsule and surfaces as
+///   `WebTransportError::Closed(code, reason)`.
+/// * Raw QUIC mode: the code is the QUIC application close code (not HTTP/3-mapped) and surfaces as
+///   `ConnectionError::ApplicationClosed`.
+/// * A force-closed WebTransport connection also surfaces as `ApplicationClosed`, with the
+///   HTTP/3-mapped code, which is mapped back with `error_from_http3`.
+fn peer_close(err: &moq_transport::session::SessionError) -> Option<(u32, String)> {
     use moq_transport::session::SessionError;
     use web_transport::quinn::{SessionError as QuinnSession, WebTransportError};
-    matches!(
-        err,
+    match err {
         SessionError::WebTransport(web_transport::Error::Session(
-            QuinnSession::WebTransportError(WebTransportError::Closed(code, _))
-        )) if *code == ADMISSION_REFUSED_CODE
-    )
+            QuinnSession::WebTransportError(WebTransportError::Closed(code, reason)),
+        )) => Some((*code, reason.clone())),
+        SessionError::WebTransport(web_transport::Error::Session(
+            QuinnSession::ConnectionError(quinn::ConnectionError::ApplicationClosed(close)),
+        )) => {
+            // Raw QUIC carries the code as is; a WebTransport connection that was FORCE-closed
+            // (CONNECTION_CLOSE after the capsule grace) carries the HTTP/3-mapped value.
+            let wire = close.error_code.into_inner();
+            let code = web_transport_quinn::proto::error_from_http3(wire)
+                .or_else(|| u32::try_from(wire).ok())?;
+            Some((code, String::from_utf8_lossy(&close.reason).into_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn classify_close(err: &moq_transport::session::SessionError) -> Option<Close> {
+    let (code, reason) = peer_close(err)?;
+    match code {
+        ADMISSION_REFUSED_CODE => Some(Close::Refused(RefusalReason::from_close_reason(&reason))),
+        PREADMISSION_OVERLOAD_CODE | ACCESS_POLICY_CHANGED_CODE | ADMISSION_EXPIRED_CODE => {
+            Some(Close::Retryable(code, reason))
+        }
+        _ => None,
+    }
 }
 
 /// The error a subscription's `recv` returns when its session ended
@@ -616,6 +1250,8 @@ pub struct MoqSubscription {
     queue: Arc<ObjectQueue>,
     control: Arc<Mutex<ControlWriter>>,
     end: Option<End>,
+    /// Set by the forwarder when the publisher exceeded the receive limits.
+    breach: Arc<Mutex<Option<&'static str>>>,
     _session_task: JoinHandle<Result<()>>,
     _forward_task: JoinHandle<Result<()>>,
 }
@@ -695,16 +1331,21 @@ impl Subscription for MoqSubscription {
         if let Some(object) = self.queue.pop().await {
             return Ok(Some(object));
         }
-        // The queue is closed: the track is over. Learn how from the session
-        // task, which finishes at the same moment the end is signalled.
-        let end = match tokio::time::timeout(END_SIGNAL_WAIT, &mut self._session_task).await {
-            Ok(Ok(Ok(()))) => End::Clean,
-            Ok(Ok(Err(err))) if is_admission_refused(&err) => End::Refused,
-            Ok(Ok(Err(err))) => End::Failed(format!("{err:#}")),
-            Ok(Err(join_err)) => End::Failed(format!("subscription task failed: {join_err}")),
-            Err(_) => End::Failed(
-                "the track closed but the publisher never signalled a clean end".to_string(),
-            ),
+        // The queue is closed: the track is over. A receive-limit breach is reported as such
+        // (it also made us close the session, which would otherwise look like a generic loss);
+        // otherwise learn how from the session task, which finishes at the same moment.
+        let breached = *self.breach.lock().unwrap();
+        let end = if let Some(what) = breached {
+            End::ReceiveLimit(what)
+        } else {
+            match tokio::time::timeout(END_SIGNAL_WAIT, &mut self._session_task).await {
+                Ok(Ok(Ok(()))) => End::Clean,
+                Ok(Ok(Err(err))) => End::from_error(&err),
+                Ok(Err(join_err)) => End::Failed(format!("subscription task failed: {join_err}")),
+                Err(_) => End::Failed(
+                    "the track closed but the publisher never signalled a clean end".to_string(),
+                ),
+            }
         };
         let outcome = end.outcome();
         self.end = Some(end);
@@ -712,31 +1353,16 @@ impl Subscription for MoqSubscription {
     }
 }
 
-/// Stage 14F: derive the challenge from `connection_id` (the same value the publisher
-/// derives it from independently - see `crate::admission::challenge_from_connection_id`
-/// for why - so nothing needs to be read from the publisher first), sign it, and write
-/// the resulting proof as the first object on the reverse control track (`control`) -
-/// before that track's namespace is ever announced to the publisher (done afterward,
-/// by the caller), so the proof is already queued and available the moment the
-/// publisher subscribes to read it.
-async fn authenticate(
-    control: &Arc<Mutex<ControlWriter>>,
-    connection_id: &str,
-    session_id: AppSessionId,
-    sign: &AdmissionSigner,
-) -> Result<()> {
-    let challenge = challenge_from_connection_id(connection_id);
-
-    let (agent, signature) = sign(session_id, challenge)
-        .await
-        .context("signing the admission proof")?;
-    let encoded = encode_proof(&agent, &signature)?;
-
+/// Write the already-built, already-self-verified proof as the first object (group 0) on the
+/// reverse control track (`control`) - before that track's namespace is ever announced (done
+/// afterwards, concurrently, by the caller), so the proof is already queued and available the
+/// moment the publisher subscribes to read it.
+fn write_proof(control: &Arc<Mutex<ControlWriter>>, proof: ProofBytes) -> Result<()> {
     let mut c = control.lock().unwrap();
     c.subgroups
         .append(0)
         .context("opening the admission-proof object")?
-        .write(encoded)
+        .write(proof.into_bytes())
         .context("writing the admission proof")?;
     Ok(())
 }
@@ -927,5 +1553,441 @@ mod queue_tests {
             (0, 0, 7),
             "nothing retained after everything was read"
         );
+    }
+}
+
+#[cfg(test)]
+mod close_mapping_tests {
+    //! UNIT tests of how a received connection-level close is classified (no network). The
+    //! capsule-delivered path and both transport modes are covered over real QUIC in
+    //! `tests/admission_v2.rs`; this one pins the force-close (HTTP/3-mapped CONNECTION_CLOSE) path.
+    use super::*;
+    use moq_transport::session::SessionError;
+    use web_transport::quinn::SessionError as QuinnSession;
+
+    fn app_closed(wire: u64, reason: &str) -> SessionError {
+        SessionError::WebTransport(web_transport::Error::Session(
+            QuinnSession::ConnectionError(quinn::ConnectionError::ApplicationClosed(
+                quinn::ApplicationClose {
+                    error_code: quinn::VarInt::from_u64(wire).unwrap(),
+                    reason: Bytes::from(reason.to_string()),
+                },
+            )),
+        ))
+    }
+
+    #[test]
+    fn http3_mapped_and_raw_codes_classify_identically() {
+        for code in [0x4144u32, 0x4146, 0x4147] {
+            let mapped = web_transport_quinn::proto::error_to_http3(code);
+            for wire in [mapped, u64::from(code)] {
+                let (c, r) = peer_close(&app_closed(wire, "hm-admission/revoked")).unwrap();
+                assert_eq!(
+                    (c, r.as_str()),
+                    (code, "hm-admission/revoked"),
+                    "wire {wire:#x}"
+                );
+            }
+        }
+        assert!(matches!(
+            classify_close(&app_closed(
+                web_transport_quinn::proto::error_to_http3(0x4144),
+                "hm-admission/revoked"
+            )),
+            Some(Close::Refused(RefusalReason::Revoked))
+        ));
+        assert!(matches!(
+            classify_close(&app_closed(
+                web_transport_quinn::proto::error_to_http3(0x4147),
+                "hm-admission/policy-changed"
+            )),
+            Some(Close::Retryable(0x4147, _))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    //! IN-PROCESS tests (no network) of the per-subscription budget across concurrently open
+    //! subgroups: a stalled subgroup at the front of the delivery order must not hide a flood on
+    //! the following ones.
+    use super::*;
+    use moq_transport::{
+        coding::TrackNamespace,
+        serve::{Subgroup, Subgroups, Track},
+    };
+
+    fn produce() -> (moq_transport::serve::SubgroupsWriter, SubgroupsReader) {
+        Subgroups {
+            track: Arc::new(Track::new(
+                TrackNamespace::from_utf8_path("ns"),
+                "t".to_string(),
+            )),
+        }
+        .produce()
+    }
+
+    fn sg(g: u64) -> Subgroup {
+        Subgroup {
+            group_id: g,
+            subgroup_id: 0,
+            priority: 0,
+        }
+    }
+
+    async fn flood_behind_a_stalled_subgroup(limits: ReceiveLimits) -> (Result<()>, usize) {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let q = queue.clone();
+        let forward = tokio::spawn(forward_subgroups(reader, q, limits));
+        // Subgroup 0: one object and then it STALLS (the writer stays alive, never finished).
+        let mut g0 = writer.create(sg(0)).unwrap();
+        g0.write(Bytes::from_static(b"first")).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Subgroups 1..: each flooded with small objects (inside every per-group limit) while the
+        // forwarder is concurrently reading, finished at once.
+        let mut keep = Vec::new();
+        for gid in 1..=20u64 {
+            // (create fails with Cancel once the forwarder has given up: that is the breach.)
+            let Ok(mut g) = writer.create(sg(gid)) else {
+                break;
+            };
+            for _ in 0..500 {
+                let _ = g.write(Bytes::from(vec![1u8; 100]));
+            }
+            keep.push(g);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let res = tokio::time::timeout(Duration::from_secs(3), forward).await;
+        let queued = queue.state.lock().unwrap().items.len();
+        drop(g0);
+        match res {
+            Ok(joined) => (joined.unwrap(), queued),
+            Err(_) => (
+                Err(anyhow::anyhow!("forwarder still running (no breach)")),
+                queued,
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_subgroup_cannot_hide_a_flood_behind_it() {
+        let limits = ReceiveLimits {
+            max_subscription_objects: 1_500,
+            ..Default::default()
+        };
+        let (res, _) = flood_behind_a_stalled_subgroup(limits).await;
+        let err = res.expect_err("the per-subscription budget must trip");
+        let breach = err
+            .downcast_ref::<ReceiveLimitExceeded>()
+            .expect("distinct error");
+        assert_eq!(breach.what, "subscription objects");
+    }
+
+    #[tokio::test]
+    async fn without_a_subscription_budget_the_same_flood_is_accepted_silently() {
+        let limits = ReceiveLimits {
+            max_subscription_objects: usize::MAX,
+            max_subscription_bytes: usize::MAX,
+            ..Default::default()
+        };
+        let (res, _) = flood_behind_a_stalled_subgroup(limits).await;
+        assert!(
+            res.unwrap_err().to_string().contains("still running"),
+            "no budget: nothing stops the buffering"
+        );
+    }
+
+    /// M-1 (hostile): a stalled front subgroup plus an endless supply of NEW subgroups with no
+    /// progress. Memory stays bounded (at most the cap of feeds, ever) and the subscription ends
+    /// with a distinct breach once nothing has been delivered for the stall timeout (300 ms here).
+    #[tokio::test]
+    async fn endless_new_subgroups_behind_a_stalled_one_stay_bounded_and_end_in_a_breach() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let limits = ReceiveLimits {
+            subgroup_stall_timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue,
+            limits,
+            budget.clone(),
+        ));
+        let mut g0 = writer.create(sg(0)).unwrap();
+        g0.write(Bytes::from_static(b"first")).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        let mut kept = Vec::new();
+        let mut gid = 1u64;
+        while started.elapsed() < Duration::from_secs(5) {
+            // (create fails with Cancel once the forwarder has given up: that is the breach.)
+            let Ok(g) = writer.create(sg(gid)) else {
+                break;
+            };
+            kept.push(g); // UNFINISHED subgroups: never any progress
+            gid += 1;
+            if gid % 20 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let res = tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .expect("the forwarder must give up")
+            .unwrap();
+        drop((g0, kept));
+        let err = res.expect_err("no progress for the stall timeout must breach");
+        assert_eq!(
+            err.downcast_ref::<ReceiveLimitExceeded>().unwrap().what,
+            "subscription subgroups"
+        );
+        let peak = budget.peak_feeds.load(Ordering::SeqCst);
+        assert!(
+            peak <= ReceiveLimits::default().max_subscription_subgroups,
+            "peak feeds {peak}"
+        );
+    }
+
+    /// N-2: more than 64 FINISHED subgroups with no stall at all must not breach, and EVERY object
+    /// is received. (moq-transport hands a reader only the NEWEST subgroup, so a literal burst would
+    /// be skipped by the reader itself; the writer therefore waits for each object to be received
+    /// before the next subgroup - 300 subgroups in total, 4.6 x the cap.)
+    #[tokio::test]
+    async fn more_than_the_cap_of_finished_subgroups_without_a_stall_never_breaches() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue.clone(),
+            ReceiveLimits::default(),
+            budget.clone(),
+        ));
+        for gid in 0..300u64 {
+            let mut g = writer.create(sg(gid)).unwrap();
+            g.write(Bytes::from(format!("obj-{gid}"))).unwrap();
+            drop(g);
+            let t0 = std::time::Instant::now();
+            while queue.received.load(Ordering::SeqCst) <= gid {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(10),
+                    "object {gid} never received"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("a healthy stream must not breach");
+        assert_eq!(
+            queue.received.load(Ordering::SeqCst),
+            300,
+            "every object was received"
+        );
+        assert_eq!(
+            budget.dropped_feeds.load(Ordering::SeqCst),
+            0,
+            "nothing was dropped"
+        );
+        assert_eq!(budget.bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.objects.load(Ordering::SeqCst), 0);
+    }
+
+    /// N-2: a STALLED front subgroup plus 200 healthy newer ones (live audio: one group per
+    /// packet, the front lost). The stalled front is dropped as a loss when the cap fills and the
+    /// newer media keeps flowing; nothing fails.
+    #[tokio::test]
+    async fn a_stalled_front_plus_two_hundred_healthy_groups_keeps_delivering() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue.clone(),
+            ReceiveLimits::default(),
+            budget.clone(),
+        ));
+        let mut g0 = writer.create(sg(0)).unwrap();
+        g0.write(Bytes::from_static(b"first")).unwrap(); // then it stalls (never finished)
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for gid in 1..=200u64 {
+            let mut g = writer.create(sg(gid)).unwrap();
+            g.write(Bytes::from(format!("obj-{gid}"))).unwrap();
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !forward.is_finished(),
+            "no breach: the stream is merely lossy"
+        );
+        let mut last = 0u64;
+        queue.close();
+        while let Some(o) = queue.pop().await {
+            if let Some(n) = o.strip_prefix(b"obj-") {
+                last = last.max(String::from_utf8_lossy(n).parse().unwrap());
+            }
+        }
+        assert!(
+            last >= 190,
+            "newer media reached the application (newest seen: {last})"
+        );
+        assert!(
+            budget.peak_feeds.load(Ordering::SeqCst)
+                <= ReceiveLimits::default().max_subscription_subgroups
+        );
+        assert!(
+            budget.dropped_feeds.load(Ordering::SeqCst) >= 1,
+            "the cap really filled and the stalled front was dropped as a loss"
+        );
+        drop(g0);
+        forward.abort();
+    }
+
+    /// L-1: the stall clock starts when the cap first becomes FULL, not at the last delivery. A
+    /// long idle period (paused time, 60 s against a 300 ms timeout) followed by a stalled front
+    /// plus many newer subgroups must NOT breach: the front is dropped as a loss instead.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_period_before_the_cap_fills_is_not_a_stall() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let limits = ReceiveLimits {
+            subgroup_stall_timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue.clone(),
+            limits,
+            budget.clone(),
+        ));
+        let mut g0 = writer.create(sg(0)).unwrap();
+        g0.write(Bytes::from_static(b"first")).unwrap(); // delivered, then g0 stalls
+        tokio::time::sleep(Duration::from_secs(60)).await; // IDLE, far longer than the timeout
+        for gid in 1..=150u64 {
+            let mut g = writer.create(sg(gid)).unwrap();
+            g.write(Bytes::from(format!("obj-{gid}"))).unwrap();
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!forward.is_finished(), "an idle period is not a stall");
+        assert!(
+            budget.dropped_feeds.load(Ordering::SeqCst) >= 1,
+            "the cap filled and the stalled front was dropped as a loss"
+        );
+        drop(g0);
+        forward.abort();
+    }
+
+    /// M-2: many feeds are dropped (cap 4) while chunks of their unfinished objects are still
+    /// arriving, on a multi-thread runtime. After everything is drained the budget is back at
+    /// exactly zero (no leak, no wrap-around underflow).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn feed_drops_while_chunks_arrive_leave_the_budget_at_exactly_zero() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let limits = ReceiveLimits {
+            max_subscription_subgroups: 4,
+            subgroup_stall_timeout: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue.clone(),
+            limits,
+            budget.clone(),
+        ));
+        let mut g0 = writer.create(sg(0)).unwrap();
+        g0.write(Bytes::from_static(b"first")).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let chunk = Bytes::from(vec![1u8; 1024]);
+        let mut open = Vec::new();
+        for gid in 1..=300u64 {
+            let Ok(mut g) = writer.create(sg(gid)) else {
+                break;
+            };
+            // An UNFINISHED 64 KiB object that has received a few chunks so far.
+            if let Ok(mut obj) = g.create(64 * 1024, None) {
+                for _ in 0..4 {
+                    let _ = obj.write(chunk.clone());
+                }
+                open.push((g, obj));
+            }
+            if gid % 10 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        // More chunks keep arriving for feeds that were already dropped.
+        for (_, obj) in open.iter_mut() {
+            let _ = obj.write(chunk.clone());
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            budget.dropped_feeds.load(Ordering::SeqCst) >= 1,
+            "feeds really were dropped mid-stream"
+        );
+        drop(open);
+        drop(g0);
+        drop(writer);
+        forward.abort();
+        let _ = forward.await;
+        let t0 = std::time::Instant::now();
+        while budget.bytes.load(Ordering::SeqCst) != 0 || budget.objects.load(Ordering::SeqCst) != 0
+        {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "budget never drained: {} bytes, {} objects",
+                budget.bytes.load(Ordering::SeqCst) as isize,
+                budget.objects.load(Ordering::SeqCst) as isize
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(budget.bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.objects.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_healthy_stream_of_subgroups_is_delivered_in_order_and_never_trips_the_budget() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let forward = tokio::spawn(forward_subgroups(
+            reader,
+            queue.clone(),
+            ReceiveLimits::default(),
+        ));
+        for gid in 0..30u64 {
+            let mut g = writer.create(sg(gid)).unwrap();
+            g.write(Bytes::from(format!("obj-{gid}"))).unwrap();
+            drop(g);
+            // Deterministic under load: the next subgroup is created only after this one was
+            // delivered (the reader hands over only the NEWEST subgroup, so racing it would skip).
+            let t0 = std::time::Instant::now();
+            while queue.received.load(Ordering::SeqCst) <= gid {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(10),
+                    "object {gid} never delivered"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        drop(writer);
+        forward.await.unwrap().unwrap();
+        let mut got = Vec::new();
+        queue.close();
+        while let Some(o) = queue.pop().await {
+            got.push(String::from_utf8(o.to_vec()).unwrap());
+        }
+        assert!(!got.is_empty());
+        // Paced writes (10 ms) against a prompt reader: every subgroup is delivered, in order.
+        let expected: Vec<String> = (0..30).map(|g| format!("obj-{g}")).collect();
+        assert_eq!(got, expected, "the actual delivered sequence");
     }
 }

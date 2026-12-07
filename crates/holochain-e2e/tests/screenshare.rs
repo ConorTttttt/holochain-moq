@@ -257,8 +257,12 @@ async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
 
 /// A real `AdmissionSigner` backed by conductor `i`'s own cached signing credentials
 /// - what `screenshare`'s CLI (`main.rs`) builds for `watch`.
-fn conductor_signer(directory: HolochainPeerDirectory) -> holochain_moq_realtime::AdmissionSigner {
-    Arc::new(move |session_id, challenge| {
+fn conductor_signer(
+    directory: HolochainPeerDirectory,
+) -> holochain_moq_realtime::AdmissionIdentity {
+    // The agent is known BEFORE signing (host-side accessor; the zome is unchanged).
+    let agent = directory.local_agent();
+    let signer: holochain_moq_realtime::AdmissionSigner = Arc::new(move |session_id, challenge| {
         let directory = directory.clone();
         Box::pin(async move {
             directory
@@ -266,7 +270,8 @@ fn conductor_signer(directory: HolochainPeerDirectory) -> holochain_moq_realtime
                 .await
                 .map_err(anyhow::Error::new)
         })
-    })
+    });
+    holochain_moq_realtime::AdmissionIdentity::new(agent, signer)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -783,7 +788,7 @@ async fn the_browser_watch_path_admits_bob_and_definitively_refuses_carol_over_r
         dir: holochain_moq_hdk_bridge::HolochainPeerDirectory,
     ) -> App<holochain_moq_hdk_bridge::HolochainPeerDirectory> {
         let mut app = App::starting(RealtimeNode::new(dir.clone()))
-            .with_admission_signer(conductor_signer(dir));
+            .with_admission_identity(conductor_signer(dir));
         app.connect().await.expect("loading the conductor identity");
         app.choose_watch();
         app.enter_selecting();

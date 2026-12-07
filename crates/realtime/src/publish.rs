@@ -3,26 +3,28 @@
 //! is deliberately relay-free (see ARCHITECTURE.md section 4/14 - a relay is
 //! introduced later, once direct peer-to-peer works).
 
+use crate::quic_transport::{PreAdmissionLimits, ServerEndpoint};
 use crate::transport::{Publication, PublishTransport};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use moq_native_ietf::{quic, tls};
 use moq_transport::{
     coding::TrackNamespace,
     serve::{self, Subgroup, SubgroupWriter},
     session::{Publisher, Session},
 };
-use std::{net::SocketAddr, path::Path};
+use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::task::JoinHandle;
 
 /// A publishing node: binds a UDP/QUIC socket, presents a TLS certificate,
 /// and accepts one MoQ session at a time in the Publisher role.
 pub struct MoqPublishNode {
-    server: quic::Server,
+    server: ServerEndpoint,
     local_addr: SocketAddr,
     namespace: String,
     active: Option<(Session, Publisher)>,
+    setup_timeout: Duration,
+    accept_wait: Option<Duration>,
 }
 
 impl MoqPublishNode {
@@ -35,28 +37,31 @@ impl MoqPublishNode {
         key_path: &Path,
         namespace: &str,
     ) -> Result<Self> {
-        let tls_args = tls::Args {
-            cert: vec![cert_path.to_path_buf()],
-            key: vec![key_path.to_path_buf()],
-            ..Default::default()
-        };
-        let tls = tls_args.load().context("loading TLS server config")?;
-        let config = quic::Config::new(addr, None, tls).context("building QUIC config")?;
-        let endpoint = quic::Endpoint::new(config).context("creating QUIC endpoint")?;
-        let local_addr = endpoint
-            .client
-            .local_addr()
-            .context("reading local address")?;
-        let server = endpoint.server.context(
-            "no server TLS config was set up (cert/key missing) - cannot accept connections",
-        )?;
+        let server = ServerEndpoint::bind(addr, cert_path, key_path, PreAdmissionLimits::default())
+            .context("creating QUIC endpoint")?;
+        let local_addr = server.local_addr();
 
         Ok(Self {
             server,
             local_addr,
             namespace: namespace.to_string(),
             active: None,
+            setup_timeout: crate::quic_transport::MOQ_SETUP_TIMEOUT,
+            accept_wait: None,
         })
+    }
+
+    /// Bound the MoQ SETUP exchange after a peer connected (default `MOQ_SETUP_TIMEOUT`, 5 s).
+    /// On expiry the connection is closed and `connect` fails with `SetupError::AdmissionTimeout`.
+    pub fn with_setup_timeout(mut self, timeout: Duration) -> Self {
+        self.setup_timeout = timeout;
+        self
+    }
+
+    /// Bound how long `connect` waits for a peer to arrive at all (default: wait indefinitely).
+    pub fn with_accept_wait(mut self, wait: Duration) -> Self {
+        self.accept_wait = Some(wait);
+        self
     }
 
     /// The address peers should dial to reach this node.
@@ -70,22 +75,55 @@ impl PublishTransport for MoqPublishNode {
     type Publication = MoqPublication;
 
     async fn connect(&mut self) -> Result<()> {
-        let (session, conn_info) = self
-            .server
-            .accept()
-            .await
-            .context("QUIC endpoint closed before a peer connected")?;
-        tracing::info!(peer = %conn_info.remote_address, "accepted QUIC connection");
+        let accept = self.server.accept();
+        let accepted = match self.accept_wait {
+            Some(wait) => tokio::time::timeout(wait, accept)
+                .await
+                .map_err(|_| crate::quic_transport::SetupError::AdmissionTimeout)?,
+            None => accept.await,
+        }
+        .context("QUIC endpoint closed before a peer connected")?;
+        tracing::info!(peer = %accepted.remote, "accepted QUIC connection");
 
-        let (session, publisher) = Publisher::accept(session, conn_info.transport)
-            .await
-            .context("MoQT publisher handshake failed")?;
+        // The accepted session carries its admission deadline: never spend more than what is left
+        // of it (a peer that waited in the queue has already used part of its time).
+        let remaining = accepted
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            accepted.closer.close(
+                crate::quic_transport::OVERLOAD_CODE,
+                crate::quic_transport::DEADLINE_REASON,
+            );
+            return Err(crate::quic_transport::SetupError::AdmissionTimeout)
+                .context("accepted session passed its admission deadline");
+        }
+        let (session, publisher) = crate::quic_transport::accept_publisher(
+            accepted.session,
+            accepted.transport,
+            &accepted.closer,
+            self.setup_timeout.min(remaining),
+        )
+        .await
+        .context("MoQT publisher handshake failed")?;
         tracing::info!("MoQT publisher session established");
 
         self.active = Some((session, publisher));
         Ok(())
     }
 
+    /// Announce `track` under this node's namespace and start serving the session.
+    ///
+    /// **Namespace-readiness contract.** (1) The namespace is registered with the transport
+    /// before the session processes any message from the peer, so a SUBSCRIBE the viewer sent
+    /// *before* this call (right after its own `connect()`) is held by the connection and served
+    /// as soon as this call has run; it is never answered "not found". (2) Until `publish()` is
+    /// called nothing is announced and a viewer's `subscribe()` (which returns without waiting)
+    /// simply sees no objects yet; moq-transport parks a SUBSCRIBE for an unannounced namespace
+    /// instead of rejecting it, so a publisher that never calls `publish()` leaves viewers
+    /// waiting, and viewers must bound that wait themselves (their setup timeout covers SETUP only).
+    /// (3) `MoqLivePublication` announces during session setup, before it reads the peer, so its
+    /// viewers can subscribe immediately after `connect()`.
     async fn publish(&mut self, track: &str) -> Result<MoqPublication> {
         let (session, mut publisher) = self
             .active
@@ -117,9 +155,17 @@ impl PublishTransport for MoqPublishNode {
         // returned (and dropped `tracks_writer`) by the time it arrived.
         let task: JoinHandle<Result<()>> = tokio::spawn(async move {
             let _keep_tracks_writer_alive = tracks_writer;
+            // `biased`, announce FIRST: `publish_namespace` registers the namespace with the
+            // transport synchronously on its first poll, and only then may `session.run()` start
+            // reading the peer's messages. With the default random branch order, a SUBSCRIBE that
+            // was already waiting (the viewer subscribed before the application called
+            // `publish()`) was read first about half the time, found no announced namespace, and
+            // was parked in moq-transport's "unknown subscription" queue that nothing drains: the
+            // viewer then waited forever (61 of 250 attempts in `ns_readiness_race`).
             tokio::select! {
-                res = session.run() => res.context("session error"),
+                biased;
                 res = publisher.publish_namespace(tracks_reader) => res.context("failed to serve namespace"),
+                res = session.run() => res.context("session error"),
             }
         });
 
