@@ -154,9 +154,11 @@ impl SessionDirectory for ScriptedDirectory {
                     "simulated permanent directory outage".into(),
                 ));
             }
-            let prev = self
-                .fail_live_publishes_remaining
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
+            let prev = self.fail_live_publishes_remaining.try_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |v| v.checked_sub(1),
+            );
             if prev.is_ok() {
                 return Err(DirectoryError::BackendConnectionFailed(
                     "simulated transient directory outage".into(),
@@ -191,9 +193,10 @@ fn holochain_agent_key(seed: u8) -> (AgentPubKeyB64, ed25519_dalek::SigningKey) 
 fn signer_for(
     agent: AgentPubKeyB64,
     key: ed25519_dalek::SigningKey,
-) -> holochain_moq_realtime::AdmissionSigner {
+) -> holochain_moq_realtime::AdmissionIdentity {
     use ed25519_dalek::Signer;
-    Arc::new(move |session_id, challenge| {
+    let claimed = agent.clone();
+    let signer: holochain_moq_realtime::AdmissionSigner = Arc::new(move |session_id, challenge| {
         let agent = agent.clone();
         let key = key.clone();
         Box::pin(async move {
@@ -203,7 +206,8 @@ fn signer_for(
             let sig = key.sign(&payload);
             Ok((agent, sig.to_bytes()))
         })
-    })
+    });
+    holochain_moq_realtime::AdmissionIdentity::new(claimed, signer)
 }
 
 /// Scenarios 1, 2, 3, 4:
@@ -220,7 +224,10 @@ async fn renewal_before_expiry_multiple_consecutive_preserves_identity_and_polic
     let ttl = Duration::from_millis(300);
     let cfg = fast_cfg("multi", ttl);
     let sharer = Sharer::bind_with_allowed(&cfg, "alice".into(), vec!["bob".into()]).unwrap();
-    let initial = sharer.announce(&node, sharer.endpoint(), cfg.title.clone()).await.unwrap();
+    let initial = sharer
+        .announce(&node, sharer.endpoint(), cfg.title.clone())
+        .await
+        .unwrap();
     let initial_expiry = initial.expires_at;
 
     let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
@@ -269,7 +276,15 @@ async fn renewal_before_expiry_multiple_consecutive_preserves_identity_and_polic
     assert!(resolved.expires_at > initial_expiry);
     assert!(resolved.is_joinable_at(now_ms()));
 
-    assert!(events.lock().unwrap().iter().filter(|e| **e == "share.lease_renewed").count() >= 3);
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| **e == "share.lease_renewed")
+            .count()
+            >= 3
+    );
 
     let latest = task.cancel_and_join().await;
     assert_eq!(latest.expires_at, status.expires_at_ms);
@@ -394,7 +409,10 @@ async fn existing_subscriber_continuity_and_new_subscriber_admission_after_origi
         .iter()
         .filter(|e| matches!(e, SinkEvent::Item(_)))
         .count();
-    assert!(carol_frames > 0, "carol must receive frames after original expiry");
+    assert!(
+        carol_frames > 0,
+        "carol must receive frames after original expiry"
+    );
 
     let (bob_res, bob_events) = bob_task.await.unwrap();
     assert!(bob_res.is_ok(), "bob watch failed: {bob_res:?}");
@@ -432,7 +450,10 @@ async fn temporary_directory_failure_and_retry_recovery() {
 
     let cfg = fast_cfg("retry", Duration::from_millis(400));
     let sharer = Sharer::bind(&cfg).unwrap();
-    let initial = sharer.announce(&node, sharer.endpoint(), cfg.title.clone()).await.unwrap();
+    let initial = sharer
+        .announce(&node, sharer.endpoint(), cfg.title.clone())
+        .await
+        .unwrap();
 
     // Fail the next 2 renewal attempts, then allow recovery.
     node.directory().fail_next_live_publishes(2);
@@ -444,7 +465,13 @@ async fn temporary_directory_failure_and_retry_recovery() {
     });
 
     let policy = accelerated_policy(400, 200, 4);
-    let task = LeaseRenewalTask::spawn(node.clone(), initial.clone(), policy, Arc::new(now_ms), hook);
+    let task = LeaseRenewalTask::spawn(
+        node.clone(),
+        initial.clone(),
+        policy,
+        Arc::new(now_ms),
+        hook,
+    );
     let handle = task.handle();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -486,7 +513,10 @@ async fn permanent_renewal_failure_is_bounded_and_reports_failed() {
 
     let cfg = fast_cfg("perm-fail", Duration::from_millis(200));
     let sharer = Sharer::bind(&cfg).unwrap();
-    let initial = sharer.announce(&node, sharer.endpoint(), cfg.title.clone()).await.unwrap();
+    let initial = sharer
+        .announce(&node, sharer.endpoint(), cfg.title.clone())
+        .await
+        .unwrap();
     let initial_writes = node.directory().live_publishes();
 
     // Permanently fail all subsequent live publishes.
@@ -548,14 +578,21 @@ async fn delayed_renewal_from_older_publisher_cannot_resurrect_stopped_session()
 
     let cfg = fast_cfg("delayed", Duration::from_millis(500));
     let sharer = Sharer::bind(&cfg).unwrap();
-    let live = sharer.announce(&alice, sharer.endpoint(), cfg.title.clone()).await.unwrap();
+    let live = sharer
+        .announce(&alice, sharer.endpoint(), cfg.title.clone())
+        .await
+        .unwrap();
 
     // Prepare a valid renewal BEFORE stopping, then stop and end the session.
     let stale_renewal = live.renew(live.expires_at + 5_000).unwrap();
     end_session(&alice, live.clone()).await.unwrap();
 
     // Now the delayed renewal arrives after Ended.
-    alice.directory().publish_session(stale_renewal).await.unwrap();
+    alice
+        .directory()
+        .publish_session(stale_renewal)
+        .await
+        .unwrap();
 
     // Session must remain Ended and NOT appear in live listings.
     let resolved = bob
@@ -565,7 +602,12 @@ async fn delayed_renewal_from_older_publisher_cannot_resurrect_stopped_session()
         .unwrap()
         .unwrap();
     assert_eq!(resolved.state, SessionState::Ended);
-    assert!(bob.directory().list_live_sessions().await.unwrap().is_empty());
+    assert!(bob
+        .directory()
+        .list_live_sessions()
+        .await
+        .unwrap()
+        .is_empty());
     assert!(joinable_sessions(&bob, now_ms()).await.unwrap().is_empty());
 }
 
@@ -579,7 +621,10 @@ async fn unauthorised_agent_cannot_renew_session() {
 
     let cfg = fast_cfg("unauth", Duration::from_millis(500));
     let sharer = Sharer::bind(&cfg).unwrap();
-    let live = sharer.announce(&alice, sharer.endpoint(), cfg.title.clone()).await.unwrap();
+    let live = sharer
+        .announce(&alice, sharer.endpoint(), cfg.title.clone())
+        .await
+        .unwrap();
 
     // 1. Mallory attempts to publish a renewal claiming publisher = alice -> rejected by directory.
     let forged_as_alice = live.renew(live.expires_at + 10_000).unwrap();
@@ -635,7 +680,12 @@ async fn conflicting_announcement_versions_resolve_safely() {
     let ended = r1.clone().end(4_000).unwrap();
 
     // Out-of-order renewals + allowlist expansion attempt -> r2 wins, expansion ignored.
-    let res = resolve_sessions([live.clone(), r2.clone(), r1.clone(), expanded_allowlist.clone()]);
+    let res = resolve_sessions([
+        live.clone(),
+        r2.clone(),
+        r1.clone(),
+        expanded_allowlist.clone(),
+    ]);
     assert_eq!(res, vec![r2.clone()]);
     assert_eq!(res[0].allowed, Some(vec!["bob".into()]));
 
@@ -644,10 +694,7 @@ async fn conflicting_announcement_versions_resolve_safely() {
         resolve_sessions([live.clone(), ended.clone(), r2.clone()]),
         vec![ended.clone()]
     );
-    assert_eq!(
-        resolve_sessions([live, r2, ended.clone()]),
-        vec![ended]
-    );
+    assert_eq!(resolve_sessions([live, r2, ended.clone()]), vec![ended]);
 }
 
 /// Scenario 16:
@@ -679,7 +726,9 @@ async fn expiry_after_permanent_publisher_loss() {
     );
 
     // Joinable before expiry.
-    assert!(find_joinable_session(&bob, &initial.session_id, clock()).await.is_ok());
+    assert!(find_joinable_session(&bob, &initial.session_id, clock())
+        .await
+        .is_ok());
 
     // Simulate abrupt publisher loss (drop renewal task & sharer without calling end_session).
     drop(renewal);
@@ -718,10 +767,14 @@ async fn cancel_during_inflight_renewal_prevents_resurrection() {
 
     let cfg = fast_cfg("inflight-cancel", Duration::from_millis(200));
     let sharer = Sharer::bind(&cfg).unwrap();
-    let initial = sharer.announce(&node, sharer.endpoint(), cfg.title.clone()).await.unwrap();
+    let initial = sharer
+        .announce(&node, sharer.endpoint(), cfg.title.clone())
+        .await
+        .unwrap();
 
     // Make subsequent live publishes take 250ms so cancel hits mid-flight.
-    node.directory().set_publish_delay(Duration::from_millis(250));
+    node.directory()
+        .set_publish_delay(Duration::from_millis(250));
 
     let policy = LeasePolicy::new(
         Duration::from_millis(200),
@@ -764,4 +817,31 @@ async fn cancel_during_inflight_renewal_prevents_resurrection() {
         .unwrap()
         .unwrap();
     assert_eq!(resolved.state, SessionState::Ended);
+}
+
+/// `set_allowed` updates the durable-record list and the ENFORCED policy under one lock: after
+/// racing writers, the two always agree.
+#[tokio::test]
+async fn concurrent_set_allowed_keeps_record_and_enforced_policy_consistent() {
+    let cfg = fast_cfg("race", Duration::from_secs(5));
+    let sharer = Arc::new(Sharer::bind_with_allowed(&cfg, "alice".into(), vec![]).unwrap());
+    let handles: Vec<_> = (0..4)
+        .map(|t| {
+            let s = sharer.clone();
+            std::thread::spawn(move || {
+                for i in 0..300 {
+                    s.set_allowed(vec![format!("agent-{t}-{i}")]);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let record = sharer.allowed().unwrap();
+    let enforced = sharer.access_control().unwrap().policy();
+    assert_eq!(
+        enforced,
+        holochain_moq_realtime::AccessPolicy::private(record)
+    );
 }

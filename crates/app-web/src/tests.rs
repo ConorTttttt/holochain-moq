@@ -1318,7 +1318,7 @@ mod private_sessions {
     use ed25519_dalek::{Signer, SigningKey};
     use futures::StreamExt;
     use holochain_moq_app::AccessConfig;
-    use holochain_moq_realtime::AdmissionSigner;
+    use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1328,6 +1328,9 @@ mod private_sessions {
     /// 3-byte prefix, 32 key bytes and a 4-byte location; the location is not checked
     /// by the admission code, see `agent_verifying_key`).
     pub(super) fn keypair(seed: u8) -> (SigningKey, String) {
+        // These suites sign far more than 8 proofs per minute for one session: lift the signer
+        // budget (test-only hook; production limits are constants).
+        holochain_moq_realtime::admission::relax_signer_budget_for_tests();
         let key = SigningKey::from_bytes(&[seed; 32]);
         let mut raw = vec![0x84, 0x20, 0x24];
         raw.extend_from_slice(key.verifying_key().as_bytes());
@@ -1369,7 +1372,10 @@ mod private_sessions {
     ) -> Viewer {
         let proofs = Arc::new(AtomicUsize::new(0));
         let mut app = App::starting(RealtimeNode::new(dir.as_agent(agent)))
-            .with_admission_signer(signer(key, agent.to_string(), proofs.clone()));
+            .with_admission_identity(AdmissionIdentity::new(
+                agent.to_string(),
+                signer(key, agent.to_string(), proofs.clone()),
+            ));
         app.connect().await.unwrap();
         let handle = AppHandle::new(app);
         Viewer {
@@ -1826,12 +1832,11 @@ mod private_sessions {
                 holochain_moq_screenshare::NAMESPACE,
                 holochain_moq_screenshare::TRACK,
                 Default::default(),
-                session_id,
-                self_agent.to_string(),
-                Arc::new({
-                    let acl = acl.clone();
-                    move || Some(acl.clone())
-                }),
+                holochain_moq_realtime::AccessControl::new(
+                    session_id,
+                    self_agent.to_string(),
+                    holochain_moq_realtime::AccessPolicy::private(acl.iter().cloned()),
+                ),
             ) {
                 Ok(p) => {
                     publication = Some(p);
@@ -2998,7 +3003,9 @@ mod observability {
             })
         };
         let mut app =
-            App::starting(RealtimeNode::new(dir.as_agent(&carol))).with_admission_signer(signer);
+            App::starting(RealtimeNode::new(dir.as_agent(&carol))).with_admission_identity(
+                holochain_moq_realtime::AdmissionIdentity::new(carol.clone(), signer),
+            );
         app.connect().await.unwrap();
         let handle = AppHandle::new(app);
         let r = router(handle.clone());
@@ -5970,11 +5977,13 @@ mod streaming_quality_config {
 
     #[tokio::test]
     async fn capabilities_endpoint_exposes_profiles_encoders_and_limits() {
-        let handle = handle_with_ephemeral_bind().await.with_capabilities(HostCapabilities {
-            cpu_cores: 8,
-            svt_version: None,
-            svt_error: Some("libSvtAv1Enc.so.2 missing".into()),
-        });
+        let handle = handle_with_ephemeral_bind()
+            .await
+            .with_capabilities(HostCapabilities {
+                cpu_cores: 8,
+                svt_version: None,
+                svt_error: Some("libSvtAv1Enc.so.2 missing".into()),
+            });
         let r = router(handle);
         let resp = get(&r, "/api/capabilities").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -5994,11 +6003,13 @@ mod streaming_quality_config {
 
     #[tokio::test]
     async fn invalid_stream_config_fails_cleanly_without_reserving_publisher() {
-        let handle = handle_with_ephemeral_bind().await.with_capabilities(HostCapabilities {
-            cpu_cores: 4,
-            svt_version: None,
-            svt_error: Some("not installed".into()),
-        });
+        let handle = handle_with_ephemeral_bind()
+            .await
+            .with_capabilities(HostCapabilities {
+                cpu_cores: 4,
+                svt_version: None,
+                svt_error: Some("not installed".into()),
+            });
         let r = router(handle.clone());
 
         for invalid in [
@@ -6027,7 +6038,8 @@ mod streaming_quality_config {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn configured_share_exposes_effective_config_in_state_and_diagnostics_and_clears_on_stop() {
+    async fn configured_share_exposes_effective_config_in_state_and_diagnostics_and_clears_on_stop()
+    {
         let _certs = SHARE_PORT.lock().await;
         let handle = handle_with_ephemeral_bind().await;
         let r = router(handle.clone());
@@ -6115,7 +6127,12 @@ mod diagnostics_sprint2 {
         let (mut publ, sid) = publisher(&dir, &alice, "diag-telem", AccessConfig::Public).await;
         let v = viewer(&dir, bk, &bob).await;
 
-        let res = post(&v.router, "/api/watch", json!({ "session_id": sid.to_string() })).await;
+        let res = post(
+            &v.router,
+            "/api/watch",
+            json!({ "session_id": sid.to_string() }),
+        )
+        .await;
         assert_eq!(res.status(), StatusCode::OK);
         let started = json_body(res).await;
         let watch_id = started["watch"]["watch_id"].as_str().unwrap().to_string();
@@ -6145,7 +6162,9 @@ mod diagnostics_sprint2 {
 
         // Missing token -> 401; wrong token -> 403; unknown watch -> 404.
         assert_eq!(
-            post_telemetry(&v.router, &watch_id, None, payload.clone()).await.status(),
+            post_telemetry(&v.router, &watch_id, None, payload.clone())
+                .await
+                .status(),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(

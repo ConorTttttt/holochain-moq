@@ -22,15 +22,16 @@ use holochain_moq_protocol::{
     StreamId,
 };
 use holochain_moq_realtime::{
-    transport::SubscribeTransport, AdmissionSigner, MoqSubscribeNode, MoqSubscription, PathKind,
+    transport::SubscribeTransport, AdmissionIdentity, MoqSubscribeNode, MoqSubscription, PathKind,
     TransportPath,
 };
 
 /// Stage 14F: what to present, if anything, to prove a connecting viewer's admission to
-/// a *private* session - see `holochain_moq_realtime::subscribe::AdmissionSigner`.
+/// a *private* session - see `holochain_moq_realtime::AdmissionIdentity` (the viewer's agent,
+/// known before signing, plus the signer that proves it).
 /// `None` is the pre-Stage-14F behaviour (no proof presented; refused outright by a
 /// private publisher, accepted at once by a public one).
-pub type AdmissionProof = Option<(SessionId, AdmissionSigner)>;
+pub type AdmissionProof = Option<(SessionId, AdmissionIdentity)>;
 
 /// A connected subscriber node together with how it got connected.
 pub struct PathConnection {
@@ -199,8 +200,8 @@ impl<D: PeerDirectory> RealtimeNode<D> {
                 source,
             }
         })?;
-        if let Some((session_id, sign)) = proof {
-            subscriber = subscriber.with_admission_proof(session_id, sign);
+        if let Some((session_id, identity)) = proof {
+            subscriber = subscriber.with_admission_proof(session_id, identity);
         }
         subscriber
             .connect()
