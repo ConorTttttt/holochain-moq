@@ -39,8 +39,9 @@ use crate::{directory::PeerDirectory, error::NodeError, node::AdmissionProof, no
 use bytes::Bytes;
 use holochain_moq_protocol::{AgentPubKeyB64, Stream};
 use holochain_moq_realtime::{
-    is_transport_lost, retryable_admission_code, transport::Subscription, MoqSubscribeNode,
-    MoqSubscription, SubscriptionStats, TransportPath, ADMISSION_EXPIRED_CODE,
+    is_transport_lost, quic_transport::SetupError, retryable_admission_code,
+    transport::Subscription, MoqSubscribeNode, MoqSubscription, SubscriptionStats, TransportPath,
+    ADMISSION_EXPIRED_CODE,
 };
 use std::{sync::Arc, time::Duration};
 use thiserror::Error;
@@ -127,6 +128,36 @@ enum SessionLoss {
     GiveUp,
     /// Not a signature-amplifying loss: the ordinary reconnect policy applies.
     Ungated,
+}
+
+/// Whether a failed connection setup can become successful by trying a fresh endpoint/session.
+/// This is deliberately based on typed transport causes: display strings are not a retry API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupDisposition {
+    Retry,
+    RetryPinMismatchOnce,
+    Terminal,
+}
+
+fn setup_error(err: &NodeError) -> Option<SetupError> {
+    let source = match err {
+        NodeError::ConnectionFailed { source, .. }
+        | NodeError::SubscriptionFailed { source, .. } => source,
+        _ => return None,
+    };
+    source
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SetupError>().copied())
+}
+
+fn setup_disposition(err: &NodeError) -> Option<SetupDisposition> {
+    setup_error(err).map(|cause| match cause {
+        SetupError::TransportUnavailable | SetupError::AdmissionTimeout => SetupDisposition::Retry,
+        SetupError::PinMismatch => SetupDisposition::RetryPinMismatchOnce,
+        SetupError::AuthRejected | SetupError::Cancelled | SetupError::UnsupportedPeerVersion => {
+            SetupDisposition::Terminal
+        }
+    })
 }
 
 /// Pause before reconnecting after the FIRST admission-coded close (jittered 75-100%).
@@ -553,6 +584,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
         let establish_started = std::time::Instant::now();
         let mut last = None;
         let mut tried = 0u32;
+        let mut pin_mismatch_retried = false;
         for attempt in 1..=attempts {
             if attempt > 1 && establish_started.elapsed() >= MAX_ESTABLISH_ELAPSED {
                 break;
@@ -587,10 +619,34 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                         source: e,
                     });
                 }
-                Err(e) => {
-                    tracing::warn!(attempt, error = %e, "session attempt failed");
-                    last = Some(e);
-                }
+                Err(e) => match setup_disposition(&e) {
+                    Some(SetupDisposition::Terminal) => {
+                        tracing::warn!(attempt, error = %e, "terminal session setup failure");
+                        return Err(ReconnectError::Exhausted {
+                            attempts: attempt,
+                            source: e,
+                        });
+                    }
+                    Some(SetupDisposition::RetryPinMismatchOnce) if pin_mismatch_retried => {
+                        tracing::warn!(attempt, error = %e, "transport identity mismatch repeated after endpoint re-resolution");
+                        return Err(ReconnectError::Exhausted {
+                            attempts: attempt,
+                            source: e,
+                        });
+                    }
+                    Some(SetupDisposition::RetryPinMismatchOnce) => {
+                        // try_once rediscovers the endpoint on every attempt. Give one newly
+                        // published transport identity a chance to replace a stale pin, then
+                        // fail closed if the mismatch persists.
+                        pin_mismatch_retried = true;
+                        tracing::warn!(attempt, error = %e, "transport identity mismatch; re-resolving endpoint once");
+                        last = Some(e);
+                    }
+                    Some(SetupDisposition::Retry) | None => {
+                        tracing::warn!(attempt, error = %e, "session attempt failed");
+                        last = Some(e);
+                    }
+                },
             }
         }
         Err(ReconnectError::Exhausted {
@@ -647,6 +703,59 @@ mod tests {
     use super::*;
     use crate::InMemoryPeerDirectory;
     use holochain_moq_protocol::{StreamId, StreamKind, StreamLifecycle};
+
+    fn connection_error(source: anyhow::Error) -> NodeError {
+        NodeError::ConnectionFailed {
+            agent: "alice".to_string(),
+            source,
+        }
+    }
+
+    #[test]
+    fn transient_setup_errors_remain_bounded_retries() {
+        for error in [
+            SetupError::TransportUnavailable,
+            SetupError::AdmissionTimeout,
+        ] {
+            assert_eq!(
+                setup_disposition(&connection_error(anyhow::Error::new(error))),
+                Some(SetupDisposition::Retry),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn authentication_legacy_peer_and_cancellation_are_terminal() {
+        for error in [
+            SetupError::AuthRejected,
+            SetupError::UnsupportedPeerVersion,
+            SetupError::Cancelled,
+        ] {
+            assert_eq!(
+                setup_disposition(&connection_error(anyhow::Error::new(error))),
+                Some(SetupDisposition::Terminal),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pin_mismatch_is_retried_only_after_endpoint_reresolution() {
+        assert_eq!(
+            setup_disposition(&connection_error(anyhow::Error::new(
+                SetupError::PinMismatch
+            ))),
+            Some(SetupDisposition::RetryPinMismatchOnce)
+        );
+    }
+
+    #[test]
+    fn retry_classification_uses_typed_causes_not_error_text() {
+        let untyped = connection_error(anyhow::anyhow!("unsupported peer version"));
+        assert_eq!(setup_error(&untyped), None);
+        assert_eq!(setup_disposition(&untyped), None);
+    }
 
     fn policy(max_attempts: u32) -> RetryPolicy {
         RetryPolicy {
