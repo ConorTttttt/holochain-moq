@@ -46,8 +46,15 @@ Transport unavailability and admission timeout remain within the existing bounde
 elapsed-time limits. A pin mismatch gets at most one retry, with endpoint discovery repeated.
 Claude's jitter, capped admission-close backoff, receive-limit terminal handling, admission-age
 expiry handling and proof/session rules are retained. The direct-first transport path can still
-try its relay inside one `try_once` before this outer classification sees a terminal setup cause;
-review that behavior separately before acceptance.
+try its relay inside one `try_once` before this outer classification sees a terminal setup cause.
+The narrowly approved correction now keeps typed direct authentication/admission rejection,
+revocation, unsupported-version and cancellation errors terminal before relay fallback. Retryable
+connectivity and setup-timeout errors retain the prior separately pinned relay fallback. A final
+relay failure also cannot replace a terminal direct cause. The change is limited to
+`crates/node/src/node.rs`; no relay behavior was added. Unit tests cover terminal classification,
+direct-error precedence, and retryable fallback selection. Existing real-QUIC relay fallback tests
+cover undialable and certificate-mismatch direct endpoints. These new tests have not yet run; Claude
+security review is required before acceptance.
 
 Ending an application watch now retires its browser watch identity, advances both browser socket
 generations and signals the active audio and video sockets to close. The close signal is biased
@@ -77,6 +84,13 @@ shared cancellation token, audio/video generation fencing, and shared timeline a
 unimplemented on this candidate pending that contract. Existing video and video-only behavior is
 preserved by the corrections above; integrated verification has not run.
 
+The network APIs `MoqSubscribeNode::connect_with_cancel` and
+`MoqSubscribeNode::subscribe_with_cancel` are present in the reviewed #16 source, but the current
+app route through `RealtimeNode` and `ReconnectingSubscriber` still invokes legacy `connect` and
+`subscribe` wrappers. Watch end currently cancels app-web media sockets and drops/ends the encoded
+video watch path; cancellation has not yet been explicitly threaded through QUIC setup, endpoint
+dial, signer wait, and admission wait. Do not mark native subscription cancellation complete.
+
 ## Acceptance evidence and open risks
 
 | Check | Result |
@@ -87,18 +101,24 @@ preserved by the corrections above; integrated verification has not run.
 | Formatting and `git diff --check` for lifecycle edit | PASS — static only |
 | Reconnect unit tests | NOT RUN — available RAM 1.5 GiB; swap 4.0 GiB used |
 | app-web lifecycle regression test | NOT RUN — same host resource limit |
-| Integrated Linux, Windows, Holochain and browser workflows | NOT RUN — candidate not yet published |
+| `node.rs` direct-error precedence tests | NOT RUN — added after the currently running CI SHA |
+| Integrated Linux, Windows, Holochain and browser workflows | RUNNING on published head `dc4a90c`; browser result is FAIL overall (Firefox verified-follow timeout), Chromium PASS; see workflow runs below |
 | Actual browser decoded/audible Opus and timeline skew | HARDWARE REQUIRED — not attached |
 
-Fresh read-only review at `8f952a873bbe3ac26d739500adb26bb523d19a8a` found one verified Medium issue:
-`RealtimeNode::connect_direct_first_among` in `crates/node/src/node.rs` attempts relay after any direct
-`ConnectionFailed`, and a subsequent relay error replaces the direct error. If direct setup is
-terminal (`AuthRejected` or `UnsupportedPeerVersion`) but relay setup is transient, the outer
-reconnect classifier sees only the transient relay error and retries both endpoints on a later
-attempt. The `node.rs` path is outside the current Codex reconnect-file assignment and affects
-transport fallback semantics; retain this as a blocker pending Claude's joint decision on whether
-terminal direct errors should bypass relay, be preserved alongside relay errors, or have a deliberate
-bounded failover exception. Do not silently claim terminal handling is complete until resolved.
+Candidate hosted workflows at `dc4a90c41d11c8d000ce5ccee04c95a7b39416e6` (these runs predate the
+`node.rs` correction): Fast [47795203643](https://github.com/ConorTttttt/holochain-moq/actions/runs/47795203643),
+Windows [47795203642](https://github.com/ConorTttttt/holochain-moq/actions/runs/47795203642),
+Holochain [47795203631](https://github.com/ConorTttttt/holochain-moq/actions/runs/47795203631),
+Browser [47795203772](https://github.com/ConorTttttt/holochain-moq/actions/runs/47795203772).
+At the latest poll Windows had passed, Fast and Holochain were still running, and Firefox's sole
+failure was cross-conductor verified follow timeout; Chromium passed the full browser suite. No
+results from this SHA substitute for CI on the corrected commit.
+
+Fresh read-only review at `8f952a873bbe3ac26d739500adb26bb523d19a8a` found one verified Medium issue
+in `RealtimeNode::connect_direct_first_among`: direct terminal setup failures could be masked by a
+later relay error. The user then approved a narrow one-file correction and targeted tests; the final
+commit still requires Claude's independent security review. Until that review and hosted tests pass,
+the finding is corrected in source but not accepted as resolved.
 
 The same independent review found no Critical or High issue and no static watch-end cancellation or
 endpoint-scope defect. It did not run tests or builds. Exact review limitations and finding are
