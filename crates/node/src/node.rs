@@ -471,10 +471,12 @@ fn prefer_direct_error(direct_error: Option<NodeError>, relay_error: NodeError) 
     match direct_error {
         // Preserve a pin mismatch too: the reconnect layer owns its one-time
         // endpoint re-resolution policy. A successful, separately pinned relay
-        // is still allowed; only a failed relay must not hide the pin cause.
+        // is still allowed. A retryable relay failure must not hide the pin
+        // cause, while a terminal relay decision takes precedence.
         Some(direct)
             if is_terminal_direct_error(&direct)
-                || setup_cause(&direct) == Some(SetupError::PinMismatch) =>
+                || (setup_cause(&direct) == Some(SetupError::PinMismatch)
+                    && !is_terminal_direct_error(&relay_error)) =>
         {
             direct
         }
@@ -557,6 +559,16 @@ mod direct_fallback_tests {
             setup_cause(&chosen),
             Some(SetupError::PinMismatch),
             "if relay fallback also fails, preserve the pin mismatch so endpoint re-resolution remains bounded"
+        );
+
+        let chosen = prefer_direct_error(
+            Some(failed_setup(SetupError::PinMismatch)),
+            failed_setup(SetupError::AuthRejected),
+        );
+        assert_eq!(
+            setup_cause(&chosen),
+            Some(SetupError::AuthRejected),
+            "a terminal relay rejection must not be masked by a retryable direct pin mismatch"
         );
     }
 }
