@@ -639,6 +639,13 @@ pub async fn present_proof(
 /// 15-minute default it is 5.3 cycles per hour, far below. A blip reconnects all 8 connections at
 /// once, so the per-minute caps are 8. Global hourly cap 960 = 4 sessions at the session cap.
 ///
+/// ASSUMPTIONS: default `RenewalPolicy` only (a renew fraction down to 0.5 is accepted by
+/// `validated()` and would exceed the session cap at 300 s: 8 x 30 + 24 = 264 > 240); successful
+/// renewals only (retries after `0x4146` can add up to 8 x 4 x 12 = 384 per hour); the 5-minute
+/// minimum is documentation only (`MIN_ADMISSION_AGE` is 200 ms in code); at the 15-minute default
+/// and the 0.65 jitter end it is 6.2 cycles per hour; the process-wide cap supports about 4
+/// sessions at the 5-minute maximum load.
+///
 /// WORST CASE (stated, not prevented): the process-wide window is shared by every session in the
 /// process. Hostile PRIVATE sessions that the viewer is made to watch can consume it, after which
 /// EVERY legitimate private renewal and reconnect in the process is refused; after

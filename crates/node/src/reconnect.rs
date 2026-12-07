@@ -310,7 +310,9 @@ pub struct ReconnectingSubscriber<D: PeerDirectory> {
     /// Bounds how fast admission-coded closes (0x4145/0x4146/0x4147) can cause new signatures.
     close_gate: AdmissionCloseGate,
     /// Longest ONE loss waits for the signer budget in total, counted from its first budget wait
-    /// (`loss_deadline`), however many `next()` calls it spans, before it fails with a typed
+    /// (`loss_deadline`), however many `next()` calls and redials it spans (it is cleared only when
+    /// the new session delivers its first object, or on failure/shutdown; signing happens inside
+    /// the session task, after `establish()` returned), before it fails with a typed
     /// `SignerBudgetExhausted` (default 90 s, clamped 65 s..=300 s: at least the 60 s signer window
     /// plus 5 s). Non-budget (gated) delays are not counted.
     max_budget_wait: Duration,
@@ -523,7 +525,11 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                 return self.reconnect().await;
             };
             match session.sub.recv().await {
-                Ok(Some(object)) => return Ok(Event::Object(object)),
+                Ok(Some(object)) => {
+                    // The new session proved itself (signed, admitted, delivering): the loss is over.
+                    self.loss_deadline = None;
+                    return Ok(Event::Object(object));
+                }
                 Ok(None) => {
                     self.session = None;
                     self.state.send_replace(ConnectionState::Completed);
@@ -647,7 +653,6 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             Ok((session, attempts)) => {
                 self.close_gate.session_started(tokio::time::Instant::now());
                 self.session = Some(session);
-                self.loss_deadline = None;
                 self.reconnects += 1;
                 self.state.send_replace(ConnectionState::Connected);
                 Ok(Event::Reconnected { attempts })
@@ -1015,6 +1020,24 @@ mod tests {
             .await
             .expect("terminal first");
         assert!(matches!(r, Err(ReconnectError::ShutDown)));
+    }
+
+    /// F3: the per-loss deadline is NOT reset by a dropped `next()` future.
+    #[tokio::test(start_paused = true)]
+    async fn the_loss_deadline_persists_across_a_dropped_next() {
+        use tokio::time::{timeout, Instant};
+        let (mut sub, _c) = subscriber_with_counting_signer();
+        sub.session = None;
+        let deadline = Instant::now() + Duration::from_secs(80);
+        sub.loss_deadline = Some(deadline);
+        sub.resume_at = Some(Instant::now() + Duration::from_secs(30));
+        assert!(timeout(Duration::from_secs(5), sub.next()).await.is_err());
+        assert!(timeout(Duration::from_secs(5), sub.next()).await.is_err());
+        assert_eq!(
+            sub.loss_deadline,
+            Some(deadline),
+            "dropped futures never move it"
+        );
     }
 
     #[test]

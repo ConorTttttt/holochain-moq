@@ -799,17 +799,15 @@ struct LimiterState {
     /// reserve only while it replaces an open same-source session, at most
     /// [`RESERVE_RENEWALS_PER_SOURCE`] at once, and they count against the aggregate cap per block.
     /// Each mark is an OUTSTANDING overlap: released when any same-source permit drops (the old
-    /// connection went away) or after [`RESERVE_RENEWAL_OVERLAP`], never held for the whole
+    /// connection went away). There is NO time-based release (it would turn "at most K at once" into
+    /// "K per period"); marks are bounded by the maximum admission age, never held for the whole
     /// lifetime of the renewed connection.
-    reserve_renewals_by_source: HashMap<SourceKey, Vec<(u64, std::time::Instant)>>,
+    reserve_renewals_by_source: HashMap<SourceKey, Vec<u64>>,
     next_mark: u64,
 }
 
 /// Most renewal admissions one source may hold inside the first-session reserve at once.
 pub const RESERVE_RENEWALS_PER_SOURCE: usize = 2;
-
-/// Longest a reserve-renewal mark stays outstanding if the old connection is never dropped.
-pub const RESERVE_RENEWAL_OVERLAP: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A cloneable owned view of an endpoint's [`TransportCounters`].
 #[derive(Clone)]
@@ -1046,11 +1044,6 @@ impl PreAdmissionPermit {
             * limiter.limits.admitted_first_session_reserve_permille
             / 1000;
         let mut reserve_renewal: Option<u64> = None;
-        let wall = std::time::Instant::now();
-        s.reserve_renewals_by_source.retain(|_, marks| {
-            marks.retain(|(_, at)| wall.duration_since(*at) < RESERVE_RENEWAL_OVERLAP);
-            !marks.is_empty()
-        });
         if s.admitted >= limiter.limits.max_admitted_sessions.saturating_sub(reserve) {
             if renewal {
                 // A renewal is exempt from the reserve only while it replaces an OPEN session of
@@ -1139,7 +1132,7 @@ impl PreAdmissionPermit {
             s.reserve_renewals_by_source
                 .entry(key)
                 .or_default()
-                .push((id, wall));
+                .push(id);
         }
         drop(s);
         Ok(AdmittedPermit {
@@ -1187,7 +1180,7 @@ impl Drop for AdmittedPermit {
         if let Some(marks) = s.reserve_renewals_by_source.get_mut(&self.key) {
             let at = self
                 .reserve_renewal
-                .and_then(|id| marks.iter().position(|(m, _)| *m == id))
+                .and_then(|id| marks.iter().position(|m| *m == id))
                 .unwrap_or(0);
             if !marks.is_empty() {
                 marks.remove(at);
@@ -3629,7 +3622,49 @@ mod tests {
             .is_empty());
     }
 
-    /// M4: three sources of ONE /24 renew at once: the block cap (4) is hit.
+    /// F1 acceptance: with the pool at the reserve line and every predecessor HELD, no amount of
+    /// elapsed time releases a mark (there is no time rule): the source still has at most K
+    /// reserve renewals, and the /24 aggregate holds.
+    #[test]
+    fn f1_held_predecessors_keep_marks_outstanding_however_long_it_takes() {
+        let l = Limiter::new(PreAdmissionLimits {
+            max_admitted_sessions: 32,
+            max_admitted_per_source: 100,
+            max_admitted_per_v4_24: 100,
+            admitted_reserve_aggregate_cap: 4,
+            max_per_source: 100,
+            max_preadmission_sessions: 200,
+            ..Default::default()
+        });
+        let ip: IpAddr = "10.9.9.9".parse().unwrap();
+        let mut held = Vec::new();
+        for i in 0..25u8 {
+            let o: IpAddr = format!("10.{}.0.1", 20 + i).parse().unwrap();
+            held.push(l.try_pre(o).ok().unwrap().admit().ok().unwrap());
+        }
+        for _ in 0..3 {
+            held.push(l.try_pre(ip).ok().unwrap().admit().ok().unwrap()); // 28: the line
+        }
+        let mut renewals = Vec::new();
+        for round in 0..3 {
+            // Real time passes between rounds (a time rule, if one existed, would release marks).
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            for _ in 0..5 {
+                if let Ok(Ok(p)) = l.try_pre(ip).map(|p| p.admit_renewal()) {
+                    renewals.push(p);
+                }
+            }
+            assert_eq!(renewals.len(), RESERVE_RENEWALS_PER_SOURCE, "round {round}");
+            assert_eq!(
+                l.state.lock().unwrap().reserve_renewals_by_source[&SourceKey::of(ip)].len(),
+                RESERVE_RENEWALS_PER_SOURCE
+            );
+        }
+    }
+
+    /// M4: three sources of ONE /24 renew at once: the block cap (4) is hit. With K = 2 per
+    /// source, A:2 + B:2 reach the block cap, so C is refused BY THE BLOCK CAP (C itself holds no
+    /// mark, so the per-source K cannot be what refuses it).
     #[test]
     fn m4_three_sources_in_one_block_hit_the_block_cap() {
         let l = Limiter::new(PreAdmissionLimits {

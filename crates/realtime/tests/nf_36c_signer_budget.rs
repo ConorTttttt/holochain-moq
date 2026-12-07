@@ -163,7 +163,7 @@ async fn a_publisher_rotating_its_certificate_per_connection_gets_no_fresh_budge
 }
 
 /// L4: cancellation really wins over a WAIT. Two connections of one (pin, session): the second's
-/// signing slot is spaced 100 ms behind the first, and a cancel at 5 ms ends it BEFORE the signer
+/// signing slot is spaced 100 ms behind the first, and a cancel once A has signed ends it BEFORE the signer
 /// is called (the signer count stays at the first's one call).
 #[tokio::test(flavor = "multi_thread")]
 async fn cancellation_wins_over_the_signing_wait() {
@@ -172,17 +172,19 @@ async fn cancellation_wins_over_the_signing_wait() {
     let (bk, bob) = keypair_strict(3);
     let hostile = HostilePublisher::spawn(HostileEnd::Close(0, ""));
     let session = sid();
-    let (id, calls) = counting_identity(bk, bob);
-    let mut a = viewer(hostile.addr, hostile.identity, session, id.clone());
-    let mut b = viewer(hostile.addr, hostile.identity, session, id);
+    let (id_a, calls_a) = counting_identity(bk.clone(), bob.clone());
+    let (id_b, calls_b) = counting_identity(bk, bob);
+    let mut a = viewer(hostile.addr, hostile.identity, session, id_a);
+    let mut b = viewer(hostile.addr, hostile.identity, session, id_b);
     a.connect().await.unwrap();
     b.connect().await.unwrap();
     let mut sa = a.subscribe("t").await.unwrap();
-    let a_calls = calls.clone();
+    let a_calls = calls_a.clone();
     let mut sb = b
-        // The cancel fires only once A's signer has actually run (A holds the signing slot), so
-        // B is queued behind A's 100 ms spacing and has not signed: the cancel interrupts a real
-        // wait instead of firing before the slot is reached.
+        // The cancel fires only once A's signer has actually run (A holds the signing slot).
+        // NOT asserted (no hook exists): that B had already ENTERED its own slot at that moment;
+        // B's connection is set up concurrently, so it normally queues behind A's 100 ms spacing,
+        // but the test only proves B never signed and ended well inside the spacing.
         .subscribe_with_cancel("t", async move {
             while a_calls.load(Ordering::SeqCst) < 1 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -201,9 +203,10 @@ async fn cancellation_wins_over_the_signing_wait() {
         t0.elapsed()
     );
     let _ = tokio::time::timeout(Duration::from_secs(3), sa.recv()).await;
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1, "A signed once");
     assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
+        calls_b.load(Ordering::SeqCst),
+        0,
         "the cancelled one never signed: {eb:#}"
     );
 }
