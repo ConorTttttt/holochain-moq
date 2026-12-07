@@ -226,8 +226,7 @@ these figures are debug-build numbers.
 * **M-1 subgroup cap.** Each subgroup of a subscription costs a task, a channel and a retained reader even when it is
   EMPTY (which costs nothing against the byte/object budget). `ReceiveLimits::max_subscription_subgroups` (default 64)
   caps the feeds that are open or not yet delivered; exceeding it is a distinct `ReceiveLimitExceeded`
-  (`subscription subgroups`). Test: a stalled front subgroup plus an endless supply of empty subgroups breaches and the
-  feed count never exceeds the cap (`subscribe::budget_tests`).
+  (`subscription subgroups`). Test: `subscribe::budget_tests::endless_new_subgroups_behind_a_stalled_one_stay_bounded_and_end_in_a_breach`.
 * **L-4 budget defaults.** The per-subscription budget is now 64 MiB / 20 000 objects (equal to the per-group ceilings,
   was 128 MiB / 40 000). Basis: the earlier MEASURED worst cases - about 2.4 x the payload for big objects (64 MiB ->
   about 150 MiB) and about 2.2 KiB per small object (20 000 -> about 44 MiB). Not re-measured for the concurrent reader.
@@ -254,3 +253,24 @@ these figures are debug-build numbers.
   loss. `LiveStats::accepted_total()` (cumulative accepted sessions) and `LiveStats::transport_counters()` expose the
   numbers the tests assert on. `AccessControl::peak_admitted()` is a high-water mark of REGISTRATIONS (it also counts one
   that the pool refused an instant later), not an exact admitted count.
+
+### 3.6A fix pass 4
+* **N-1 scope.** A renewal may only replace a session of the SAME publication: every registration carries a scope id
+  (one per `MoqLivePublication`), and a predecessor must have the same scope. Audio and video of one watch share one
+  `AccessControl` but never replace or arm each other; only a second connection in the SAME scope (another tab) arms a
+  close on the first. The replacement does not NAME its predecessor: that would need a proof/wire change, which is out of
+  scope. Paused-time tests (`access::scope_tests`, default 15-minute age) renew audio 60 s before video and assert video is
+  neither taken nor closed before its own renewal, and that the server closes each predecessor at ITS 30 s grace.
+* **N-2 stalled front.** When the subgroup cap (64) is full and a NEW subgroup arrives: if nothing has reached the
+  application for `subgroup_stall_timeout` (10 s) the subscription fails (`subscription subgroups`, a hostile no-progress
+  pattern); otherwise the OLDEST (stalled) feed is dropped and counted as a loss and the new one is admitted. Memory stays
+  bounded (at most the cap of feeds ever exist). A lossy live stream (audio: one group per packet) therefore keeps
+  delivering. Tests: burst of 300 finished subgroups, stalled front plus 200 healthy groups, and the hostile pattern.
+* **L-a/L-d.** The predecessor's close deadline is fixed at the FIRST arming (`min(30 s, its age deadline fixed at
+  registration)`) and survives a replacement that goes away; a later change of `max_admission_age` cannot shorten it.
+* **L-b.** A proof session that lived >= 10 s resets the reconnect backoff on every path. Honest hostile-publisher bound:
+  killing each session at once gives about 7 signatures in the first minute then about one per minute; holding each for
+  exactly 10 s gives about 5-6 per minute.
+* **Test honesty.** The reconnect wiring is tested through `ReconnectingSubscriber::on_session_lost` (the method `next()`
+  calls) with a counting signer and paused time; a real-QUIC run through `next()` needs an ed25519 key, i.e. an
+  `ed25519-dalek` dev-dependency in `crates/node` (already in the workspace lock; Cargo.toml was off limits).

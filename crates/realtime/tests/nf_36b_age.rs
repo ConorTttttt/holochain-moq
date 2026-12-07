@@ -1262,10 +1262,13 @@ async fn cancelled_setup_failed_and_clean_end_are_distinct_latched_outcomes() {
     }
 }
 
-/// M-2 (c): chained renewals from ONE source (a client that keeps making replacements and never
-/// drops its predecessors) cannot grow its share of the pool: the SERVER closes every consumed
-/// predecessor `0x4145` after its grace, so the exemption from the first-session reserve never
-/// accumulates. Pool 16 (reserve line 14), 12 other-agent viewers held from the same source.
+/// M-2 (c), INTEGRATION CHECK over real QUIC (not the proof of the fix): a client makes chained
+/// renewals from ONE source and never drops a predecessor; all links are admitted (the reserve
+/// exemption works) and the pool never holds the whole chain. NOTE the age here (1.6 s) is shorter
+/// than the server's 30 s predecessor grace, so natural expiry would also end the links; what proves
+/// that the SERVER closes a replaced predecessor at its grace (not at natural expiry) are the
+/// paused-time tests `access::scope_tests` (default 15-minute age). Pool 16 (reserve line 14),
+/// 12 other-agent viewers held from the same source.
 #[tokio::test(flavor = "multi_thread")]
 async fn chained_renewals_cannot_fill_the_reserve_because_the_server_closes_predecessors() {
     let age = Duration::from_millis(1600);

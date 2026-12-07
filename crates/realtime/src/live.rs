@@ -244,6 +244,9 @@ impl MoqLivePublication {
 
         let sessions = Arc::new(AtomicUsize::new(0));
         let accepted_total = Arc::new(AtomicU64::new(0));
+        // This publication's scope: a renewal may only replace a session of the SAME publication,
+        // never the audio/video sibling that shares the registry.
+        let scope = NEXT_SCOPE.fetch_add(1, Ordering::SeqCst);
         let transport = server.counters_handle();
         let (control, mut control_rx) = oneshot::channel::<oneshot::Sender<()>>();
         let accept_reader = tracks_reader.clone();
@@ -297,6 +300,7 @@ impl MoqLivePublication {
                             binding,
                             conn_seq,
                             remote,
+                            scope,
                             deadline,
                             closer,
                             permit,
@@ -447,6 +451,9 @@ impl MoqLivePublication {
     }
 }
 
+/// Process-wide source of publication scope ids (see `AccessControl::register_admitted`).
+static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
+
 /// The most subscriber sessions one publication serves at the same time. Each
 /// session holds a task and its buffers until it ends, and a peer can open
 /// connections without limit, so a ceiling is needed; this one is a safety limit
@@ -591,6 +598,7 @@ struct SessionCtx {
     binding: quic_transport::ChannelBinding,
     conn_seq: u64,
     remote: SocketAddr,
+    scope: u64,
     deadline: tokio::time::Instant,
     closer: quic_transport::SessionCloser,
     permit: quic_transport::PreAdmissionPermit,
@@ -625,6 +633,7 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
         binding,
         conn_seq,
         remote,
+        scope,
         deadline,
         closer,
         permit,
@@ -757,6 +766,7 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
                     agent,
                     Arc::new(closer.clone()),
                     Some(remote.ip()),
+                    scope,
                 ) {
                     Ok(r) => r,
                     Err(refusal) => {

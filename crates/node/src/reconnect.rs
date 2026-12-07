@@ -118,6 +118,17 @@ fn random_unit() -> f64 {
     (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// What [`ReconnectingSubscriber::on_session_lost`] decided.
+#[derive(Debug, PartialEq, Eq)]
+enum SessionLoss {
+    /// Redial after this delay (counts a signature).
+    Gated(Duration),
+    /// Do not redial (an age expiry that recurs within seconds).
+    GiveUp,
+    /// Not a signature-amplifying loss: the ordinary reconnect policy applies.
+    Ungated,
+}
+
 /// Pause before reconnecting after the FIRST admission-coded close (jittered 75-100%).
 pub const ADMISSION_CLOSE_MIN_DELAY: Duration = Duration::from_secs(1);
 /// Cap of the exponential backoff between reconnects after repeated admission-coded closes of
@@ -132,9 +143,10 @@ pub const HEALTHY_SESSION: Duration = Duration::from_secs(10);
 pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
 
 /// Backoff and recurrence gate for admission-coded closes. Every retry costs a signature (an
-/// application-side zome call), so the signer-call rate is bounded by the backoff: at most
-/// 1 + 1/2 + 1/4 ... i.e. about 7 calls in the first minute of continuous failure, then one per
-/// 60 s (about 0.9 per minute is the steady state; a healthy session resets the sequence).
+/// application-side zome call), so the signer-call rate is bounded by the backoff. Hostile-publisher
+/// bounds: a publisher that kills every session immediately gets about 7 signatures in the first
+/// minute, then about one per minute; one that holds each session for exactly the 10 s healthy
+/// threshold (resetting the backoff each time) gets about 5-6 per minute (10 s + 1 s redial).
 #[derive(Debug, Default)]
 pub struct AdmissionCloseGate {
     consecutive: u32,
@@ -142,6 +154,11 @@ pub struct AdmissionCloseGate {
 }
 
 impl AdmissionCloseGate {
+    /// Forget the backoff (a healthy proof session ended).
+    pub fn reset(&mut self) {
+        self.consecutive = 0;
+    }
+
     pub fn session_started(&mut self, at: tokio::time::Instant) {
         self.session_started = Some(at);
     }
@@ -441,33 +458,22 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                     return Ok(Event::Completed);
                 }
                 Err(e) if is_transport_lost(&e) => {
-                    // An admission-coded close (age expired / overload / policy changed) makes
-                    // the next attempt SIGN again: bound how fast and how often that can happen.
-                    // The same gate applies to ANY session that presented a proof and ended before
-                    // it proved healthy, whatever the close code (a hostile publisher can close
-                    // with code 0, or just drop the connection, right after the proof to make
-                    // every redial sign again).
-                    let now = tokio::time::Instant::now();
-                    let code = retryable_admission_code(&e);
-                    let short_proof_session = self.admission_proof.is_some()
-                        && self.close_gate.lived(now) < HEALTHY_SESSION;
-                    if code.is_some() || short_proof_session {
-                        let code = code.unwrap_or(0);
-                        match self.close_gate.on_close(code, now) {
-                            Ok(delay) => {
-                                self.session = None;
-                                self.state
-                                    .send_replace(ConnectionState::Reconnecting { attempt: 1 });
-                                tokio::time::sleep(delay).await;
-                                return self.reconnect().await;
-                            }
-                            Err(()) => {
-                                tracing::warn!(code, "admission closes recur too fast; giving up");
-                                self.session = None;
-                                self.state.send_replace(ConnectionState::Failed);
-                                return Err(ReconnectError::Subscription(e));
-                            }
+                    // See `on_session_lost`: the signer-amplification gate.
+                    match self.on_session_lost(&e, tokio::time::Instant::now()) {
+                        SessionLoss::Gated(delay) => {
+                            self.session = None;
+                            self.state
+                                .send_replace(ConnectionState::Reconnecting { attempt: 1 });
+                            tokio::time::sleep(delay).await;
+                            return self.reconnect().await;
                         }
+                        SessionLoss::GiveUp => {
+                            tracing::warn!("admission closes recur too fast; giving up");
+                            self.session = None;
+                            self.state.send_replace(ConnectionState::Failed);
+                            return Err(ReconnectError::Subscription(e));
+                        }
+                        SessionLoss::Ungated => {}
                     }
                     tracing::warn!(error = %e, "session lost; establishing a new one");
                     // The failed session is dropped here and never reused.
@@ -482,6 +488,28 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                     return Err(ReconnectError::Subscription(e));
                 }
             }
+        }
+    }
+
+    /// Decide how a lost session is redialled. An admission-coded close (age expired / overload /
+    /// policy changed) makes the next attempt SIGN again, and so does ANY session that presented a
+    /// proof and ended before it proved healthy, whatever the close code (a hostile publisher can
+    /// close with code 0, or just drop the connection, right after the proof): those go through
+    /// the exponential-backoff gate. A proof session that lived at least [`HEALTHY_SESSION`]
+    /// resets the backoff on EVERY path, including a plain close.
+    fn on_session_lost(&mut self, e: &anyhow::Error, now: tokio::time::Instant) -> SessionLoss {
+        let proof_session = self.admission_proof.is_some();
+        if proof_session && self.close_gate.lived(now) >= HEALTHY_SESSION {
+            self.close_gate.reset();
+        }
+        let code = retryable_admission_code(e);
+        let short_proof_session = proof_session && self.close_gate.lived(now) < HEALTHY_SESSION;
+        if code.is_none() && !short_proof_session {
+            return SessionLoss::Ungated;
+        }
+        match self.close_gate.on_close(code.unwrap_or(0), now) {
+            Ok(delay) => SessionLoss::Gated(delay),
+            Err(()) => SessionLoss::GiveUp,
         }
     }
 
@@ -645,6 +673,121 @@ mod tests {
         let d: Vec<u128> = (1..=6).map(|a| p.delay_before(a).as_millis()).collect();
         assert_eq!(d, [0, 100, 200, 350, 350, 350]);
         assert_eq!(p.delay_before(u32::MAX), Duration::from_millis(350));
+    }
+
+    /// A `ReconnectingSubscriber` configured with a proof identity whose signer counts its calls.
+    /// It has no live session (nothing is dialled): the tests below drive the very method `next()`
+    /// calls when a session is lost, and "redial" by calling the counted signer themselves. This is
+    /// the closest honest alternative to a real-QUIC run through `next()`, which would need an
+    /// ed25519 key (a dev-dependency this crate does not have) to make `present_proof` accept a
+    /// signature.
+    fn subscriber_with_counting_signer() -> (
+        ReconnectingSubscriber<InMemoryPeerDirectory>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let signer: holochain_moq_realtime::AdmissionSigner = Arc::new(move |_, _| {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(anyhow::anyhow!("test signer")) })
+        });
+        let identity = holochain_moq_realtime::AdmissionIdentity::new("bob".into(), signer);
+        let (state, _) = watch::channel(ConnectionState::Connected);
+        let sub = ReconnectingSubscriber {
+            node: Arc::new(RealtimeNode::new(InMemoryPeerDirectory::new("alice"))),
+            clock: None,
+            admission: None,
+            admission_proof: Some((holochain_moq_protocol::SessionId(uuid_like()), identity)),
+            agent: "alice".to_string(),
+            stream: stream(),
+            policy: policy(3),
+            session: None,
+            state,
+            reconnects: 0,
+            close_gate: AdmissionCloseGate::default(),
+        };
+        (sub, calls)
+    }
+
+    async fn redial_signs(sub: &ReconnectingSubscriber<InMemoryPeerDirectory>) {
+        let (sid, id) = sub.admission_proof.clone().unwrap();
+        let _ = (id.signer)(sid, [0; 32]).await;
+    }
+
+    /// M-3 through the reconnect wiring: a publisher that closes EVERY session with code 0 right
+    /// after the proof causes at most about 7 signer calls in 60 s of paused time.
+    #[tokio::test(start_paused = true)]
+    async fn a_publisher_dropping_every_session_after_the_proof_cannot_make_the_viewer_sign_at_full_speed(
+    ) {
+        use tokio::time::{advance, Instant};
+        let (mut sub, calls) = subscriber_with_counting_signer();
+        let lost = anyhow::Error::new(holochain_moq_realtime::TransportLost("closed".into()));
+        let t0 = Instant::now();
+        redial_signs(&sub).await; // the first session signs
+        sub.close_gate.session_started(Instant::now());
+        while Instant::now() - t0 < Duration::from_secs(60) {
+            advance(Duration::from_millis(50)).await;
+            match sub.on_session_lost(&lost, Instant::now()) {
+                SessionLoss::Gated(d) => advance(d).await,
+                other => panic!("a short proof session must be gated: {other:?}"),
+            }
+            if Instant::now() - t0 < Duration::from_secs(60) {
+                redial_signs(&sub).await;
+                sub.close_gate.session_started(Instant::now());
+            }
+        }
+        let n = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((5..=7).contains(&n), "{n} signer calls in 60 s");
+    }
+
+    /// L-b: a publisher that holds each session for exactly the healthy threshold (10 s) and then
+    /// closes with code 0 resets the backoff every time: about 5-6 signatures per minute, and a
+    /// healthy plain close is not gated at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_hostile_publisher_holding_ten_seconds_gets_five_or_six_signatures_a_minute() {
+        use tokio::time::{advance, Instant};
+        let (mut sub, calls) = subscriber_with_counting_signer();
+        let lost = anyhow::Error::new(holochain_moq_realtime::TransportLost("closed".into()));
+        let t0 = Instant::now();
+        redial_signs(&sub).await;
+        sub.close_gate.session_started(Instant::now());
+        while Instant::now() - t0 < Duration::from_secs(60) {
+            advance(HEALTHY_SESSION).await;
+            // A healthy proof session that ends with a plain code-0 close: ordinary reconnect.
+            assert_eq!(
+                sub.on_session_lost(&lost, Instant::now()),
+                SessionLoss::Ungated
+            );
+            advance(Duration::from_secs(1)).await; // the ordinary redial pause
+            if Instant::now() - t0 < Duration::from_secs(60) {
+                redial_signs(&sub).await;
+                sub.close_gate.session_started(Instant::now());
+            }
+        }
+        let n = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((5..=6).contains(&n), "{n} signer calls in 60 s");
+        // The backoff really was reset on that (non-gated) path: after two SHORT sessions deepen
+        // it, one healthy plain close brings the next short session back to the first delay.
+        for _ in 0..2 {
+            sub.close_gate.session_started(Instant::now());
+            advance(Duration::from_millis(50)).await;
+            assert!(matches!(
+                sub.on_session_lost(&lost, Instant::now()),
+                SessionLoss::Gated(_)
+            ));
+        }
+        sub.close_gate.session_started(Instant::now());
+        advance(HEALTHY_SESSION).await;
+        assert_eq!(
+            sub.on_session_lost(&lost, Instant::now()),
+            SessionLoss::Ungated
+        );
+        sub.close_gate.session_started(Instant::now());
+        advance(Duration::from_millis(50)).await;
+        match sub.on_session_lost(&lost, Instant::now()) {
+            SessionLoss::Gated(d) => assert!(d <= ADMISSION_CLOSE_MIN_DELAY, "{d:?}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test(start_paused = true)]

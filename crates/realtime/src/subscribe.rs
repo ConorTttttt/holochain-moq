@@ -604,6 +604,14 @@ pub struct ReceiveLimits {
     /// and a retained subgroup reader; EMPTY subgroups cost nothing against the byte/object
     /// budget, so they need their own bound).
     pub max_subscription_subgroups: usize,
+    /// What happens at `max_subscription_subgroups` (live semantics, no permanent failure for a
+    /// merely lossy stream): when a NEW subgroup arrives while the cap is full, the OLDEST feed
+    /// (the stalled front) is dropped and counted as a loss, and the new one is admitted - memory
+    /// stays bounded because at most `max_subscription_subgroups` feeds ever exist. The
+    /// subscription fails with `ReceiveLimitExceeded` ("subscription subgroups") only when the
+    /// cap is full AND no object has reached the application for this long: a hostile pattern of
+    /// endless new unfinished subgroups with no progress.
+    pub subgroup_stall_timeout: Duration,
 }
 
 impl Default for ReceiveLimits {
@@ -619,6 +627,7 @@ impl Default for ReceiveLimits {
             max_subscription_bytes: 64 * 1024 * 1024,
             max_subscription_objects: 20_000,
             max_subscription_subgroups: 64,
+            subgroup_stall_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -633,6 +642,7 @@ impl ReceiveLimits {
             max_subscription_bytes: usize::MAX,
             max_subscription_objects: usize::MAX,
             max_subscription_subgroups: usize::MAX,
+            subgroup_stall_timeout: Duration::MAX,
         }
     }
 }
@@ -696,6 +706,15 @@ struct Budget {
     objects: std::sync::atomic::AtomicUsize,
     /// Highest number of feeds that were open at once (diagnostics and tests).
     peak_feeds: std::sync::atomic::AtomicUsize,
+    /// Stalled front feeds dropped as a loss when the subgroup cap was full.
+    dropped_feeds: std::sync::atomic::AtomicUsize,
+}
+
+/// What ONE feed currently holds against the [`Budget`] (so dropping the feed can release it).
+#[derive(Default)]
+struct FeedAcct {
+    bytes: std::sync::atomic::AtomicUsize,
+    objects: std::sync::atomic::AtomicUsize,
 }
 
 impl Budget {
@@ -741,6 +760,7 @@ impl Drop for AbortOnDrop {
 }
 
 struct SubgroupFeed {
+    acct: Arc<FeedAcct>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Result<Bytes>>,
     _task: AbortOnDrop,
 }
@@ -754,6 +774,7 @@ async fn read_subgroup(
     breach: tokio::sync::mpsc::UnboundedSender<ReceiveLimitExceeded>,
     limits: ReceiveLimits,
     budget: Arc<Budget>,
+    acct: Arc<FeedAcct>,
 ) {
     let (mut group_bytes, mut group_objects) = (0usize, 0usize);
     loop {
@@ -775,6 +796,7 @@ async fn read_subgroup(
         if object.info.size > limits.max_object_bytes {
             return fail("declared object size");
         }
+        acct.objects.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = budget.add(0, 1, &limits) {
             return fail(e.what);
         }
@@ -789,6 +811,7 @@ async fn read_subgroup(
                     if group_bytes > limits.max_group_bytes {
                         return fail("group bytes");
                     }
+                    acct.bytes.fetch_add(chunk.len(), Ordering::SeqCst);
                     if let Err(e) = budget.add(chunk.len(), 0, &limits) {
                         return fail(e.what);
                     }
@@ -827,6 +850,7 @@ async fn forward_subgroups_with(
     let (breach_tx, mut breach_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut feeds: std::collections::VecDeque<SubgroupFeed> = std::collections::VecDeque::new();
     let mut reader_done = false;
+    let mut last_delivery = tokio::time::Instant::now();
     loop {
         if reader_done && feeds.is_empty() {
             return Ok(());
@@ -852,7 +876,12 @@ async fn forward_subgroups_with(
             Ev::Item(Some(Ok(b))) => {
                 let n = b.len();
                 queue.push(b);
+                last_delivery = tokio::time::Instant::now();
                 budget.release(n, 1);
+                if let Some(f) = feeds.front() {
+                    f.acct.bytes.fetch_sub(n, Ordering::SeqCst);
+                    f.acct.objects.fetch_sub(1, Ordering::SeqCst);
+                }
             }
             Ev::Item(Some(Err(e))) => return Err(e),
             Ev::Item(None) => {
@@ -861,13 +890,26 @@ async fn forward_subgroups_with(
             Ev::Next(next) => match next? {
                 Some(subgroup) => {
                     // A feed costs a task, a channel and a retained reader even when the subgroup
-                    // is EMPTY: bound the number open (or undelivered) at once.
+                    // is EMPTY: at most `max_subscription_subgroups` exist at once. Rule when the
+                    // cap is full (see `ReceiveLimits::subgroup_stall_timeout`): no progress for
+                    // the stall timeout -> breach; otherwise drop the OLDEST (stalled) feed as a
+                    // loss and admit the new subgroup.
                     if feeds.len() >= limits.max_subscription_subgroups {
-                        return Err(ReceiveLimitExceeded {
-                            what: "subscription subgroups",
+                        if last_delivery.elapsed() > limits.subgroup_stall_timeout {
+                            return Err(ReceiveLimitExceeded {
+                                what: "subscription subgroups",
+                            }
+                            .into());
                         }
-                        .into());
+                        if let Some(old) = feeds.pop_front() {
+                            budget.release(
+                                old.acct.bytes.load(Ordering::SeqCst),
+                                old.acct.objects.load(Ordering::SeqCst),
+                            );
+                            budget.dropped_feeds.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
+                    let acct = Arc::new(FeedAcct::default());
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     let task = tokio::spawn(read_subgroup(
                         subgroup,
@@ -875,8 +917,10 @@ async fn forward_subgroups_with(
                         breach_tx.clone(),
                         limits,
                         budget.clone(),
+                        acct.clone(),
                     ));
                     feeds.push_back(SubgroupFeed {
+                        acct,
                         rx,
                         _task: AbortOnDrop(task),
                     });
@@ -1596,39 +1640,47 @@ mod budget_tests {
         );
     }
 
-    /// M-1: a stalled front subgroup plus an endless supply of EMPTY subgroups (which cost nothing
-    /// against the byte/object budget) must not grow memory without bound: the number of feeds is
-    /// capped and the breach is distinct.
+    /// M-1 (hostile): a stalled front subgroup plus an endless supply of NEW subgroups with no
+    /// progress. Memory stays bounded (at most the cap of feeds, ever) and the subscription ends
+    /// with a distinct breach once nothing has been delivered for the stall timeout (300 ms here).
     #[tokio::test]
-    async fn endless_empty_subgroups_behind_a_stalled_one_trip_the_subgroup_cap() {
+    async fn endless_new_subgroups_behind_a_stalled_one_stay_bounded_and_end_in_a_breach() {
         let (mut writer, reader) = produce();
         let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
         let budget = Arc::new(Budget::default());
+        let limits = ReceiveLimits {
+            subgroup_stall_timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
         let forward = tokio::spawn(forward_subgroups_with(
             reader,
             queue,
-            ReceiveLimits::default(),
+            limits,
             budget.clone(),
         ));
         let mut g0 = writer.create(sg(0)).unwrap();
         g0.write(Bytes::from_static(b"first")).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let mut created = 0u64;
-        for gid in 1..=100_000u64 {
+        let started = std::time::Instant::now();
+        let mut kept = Vec::new();
+        let mut gid = 1u64;
+        while started.elapsed() < Duration::from_secs(5) {
             // (create fails with Cancel once the forwarder has given up: that is the breach.)
             let Ok(g) = writer.create(sg(gid)) else {
                 break;
             };
-            drop(g); // an EMPTY, finished subgroup
-            created += 1;
-            tokio::task::yield_now().await;
+            kept.push(g); // UNFINISHED subgroups: never any progress
+            gid += 1;
+            if gid % 20 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
         let res = tokio::time::timeout(Duration::from_secs(5), forward)
             .await
             .expect("the forwarder must give up")
             .unwrap();
-        drop(g0);
-        let err = res.expect_err("empty subgroups must trip a cap");
+        drop((g0, kept));
+        let err = res.expect_err("no progress for the stall timeout must breach");
         assert_eq!(
             err.downcast_ref::<ReceiveLimitExceeded>().unwrap().what,
             "subscription subgroups"
@@ -1638,10 +1690,85 @@ mod budget_tests {
             peak <= ReceiveLimits::default().max_subscription_subgroups,
             "peak feeds {peak}"
         );
+    }
+
+    /// N-2: more than 64 FINISHED subgroups in a burst, no stall at all, must not breach.
+    #[tokio::test]
+    async fn a_burst_of_more_than_the_cap_of_finished_subgroups_does_not_breach() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue.clone(),
+            ReceiveLimits::default(),
+            budget.clone(),
+        ));
+        for gid in 0..300u64 {
+            let mut g = writer.create(sg(gid)).unwrap();
+            g.write(Bytes::from(format!("obj-{gid}"))).unwrap();
+            drop(g);
+            if gid % 25 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        drop(writer);
+        let res = tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .unwrap()
+            .unwrap();
+        res.expect("a healthy burst must not breach");
         assert!(
-            created < 100_000,
-            "stopped after {created} subgroups, not after all of them"
+            queue.received.load(Ordering::SeqCst) > 0,
+            "something was delivered"
         );
+    }
+
+    /// N-2: a STALLED front subgroup plus 200 healthy newer ones (live audio: one group per
+    /// packet, the front lost). The stalled front is dropped as a loss when the cap fills and the
+    /// newer media keeps flowing; nothing fails.
+    #[tokio::test]
+    async fn a_stalled_front_plus_two_hundred_healthy_groups_keeps_delivering() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue.clone(),
+            ReceiveLimits::default(),
+            budget.clone(),
+        ));
+        let mut g0 = writer.create(sg(0)).unwrap();
+        g0.write(Bytes::from_static(b"first")).unwrap(); // then it stalls (never finished)
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for gid in 1..=200u64 {
+            let mut g = writer.create(sg(gid)).unwrap();
+            g.write(Bytes::from(format!("obj-{gid}"))).unwrap();
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !forward.is_finished(),
+            "no breach: the stream is merely lossy"
+        );
+        let mut last = 0u64;
+        queue.close();
+        while let Some(o) = queue.pop().await {
+            if let Some(n) = o.strip_prefix(b"obj-") {
+                last = last.max(String::from_utf8_lossy(n).parse().unwrap());
+            }
+        }
+        assert!(
+            last >= 190,
+            "newer media reached the application (newest seen: {last})"
+        );
+        assert!(
+            budget.peak_feeds.load(Ordering::SeqCst)
+                <= ReceiveLimits::default().max_subscription_subgroups
+        );
+        drop(g0);
+        forward.abort();
     }
 
     #[tokio::test]
@@ -1657,7 +1784,16 @@ mod budget_tests {
             let mut g = writer.create(sg(gid)).unwrap();
             g.write(Bytes::from(format!("obj-{gid}"))).unwrap();
             drop(g);
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Deterministic under load: the next subgroup is created only after this one was
+            // delivered (the reader hands over only the NEWEST subgroup, so racing it would skip).
+            let t0 = std::time::Instant::now();
+            while queue.received.load(Ordering::SeqCst) <= gid {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(10),
+                    "object {gid} never delivered"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
         drop(writer);
         forward.await.unwrap().unwrap();
