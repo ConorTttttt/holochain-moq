@@ -174,6 +174,17 @@ impl WatchRegistry {
         Some(g.watch_id.clone())
     }
 
+    /// Verify that `token` owns the currently active watch WITHOUT refreshing
+    /// `last_owner_contact`. Used by `GET /api/watch/audio` so audio contact alone can never
+    /// extend an abandoned watch after its owning page or video leaves.
+    pub fn verify_owner(&self, token: &str) -> Option<String> {
+        let g = self.current.as_ref()?;
+        if !same(&g.token_hash, &hash(token)) {
+            return None;
+        }
+        Some(g.watch_id.clone())
+    }
+
     /// The authenticated video consumer just disconnected. Give a returning owner
     /// the regular idle interval even if the browser had throttled its state polls.
     pub fn socket_disconnected(&mut self, watch_id: &str) {
@@ -253,6 +264,11 @@ pub fn ws_token(header: Option<&str>) -> Option<&str> {
         .map(str::trim)
         .find_map(|p| p.strip_prefix(WS_TOKEN_PREFIX))
         .filter(|t| !t.is_empty())
+}
+
+/// Whether `Sec-WebSocket-Protocol` explicitly offers `protocol` (e.g. `moq-watch.v1`).
+pub fn ws_has_protocol(header: Option<&str>, protocol: &str) -> bool {
+    header.is_some_and(|h| h.split(',').map(str::trim).any(|p| p == protocol))
 }
 
 #[cfg(test)]
