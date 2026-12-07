@@ -1,0 +1,208 @@
+# Audiovisual integration handoff (Claude networking -> Codex application work)
+
+Status: Sprint 3.6A update appended as section 12 (it supersedes sections 4-7 and 10 where they differ). Code SHA for integration: `e8d2a2a` (see the table at the end). The exact reviewed commit is recorded in the
+"Reviewed commit" table at the end; do not integrate against any other SHA.
+Source of truth is committed code on `fix/network-admission-v2` (PR #16). Examples below are
+copied from the real signatures; if they differ from the code, the code wins.
+
+## 1. Ownership
+
+| Area | Owner | Notes |
+|---|---|---|
+| `crates/realtime/src/{quic_transport,publish,subscribe,live,admission,access}.rs` | Claude | Security-sensitive. Changes need joint review. |
+| `crates/realtime/tests/{nf*,admission*}.rs`, `tests/support` | Claude | Regression gate, see section 11. |
+| `crates/node/src/reconnect.rs` | Shared | Claude added `jittered_delay_before` only. Codex may extend the reconnect loop; keep the jitter. Its retry classification does NOT yet match section 7 (KNOWN MISMATCH). |
+| `crates/app-web/**`, browser watch lifecycle, UI, `crates/app`, `crates/av-reconnect`, `crates/hdk-bridge` | Codex | Released for integration. |
+| `crates/screenshare`, `crates/holochain-e2e` | Codex | Released; Claude has not changed them. |
+| `crates/protocol`, `dna/`, `dnas/`, root dependency versions | Nobody | Frozen. Directory DNA hash `uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`, social `uhC0kvGzdqQD0-sn5KkbXuUa38ZQ7FxnHEgvLzts9xM98AlW9V4YQ`. |
+
+Shared build lock (proposal, not yet agreed by Codex): wrap heavy cargo runs in
+`flock /mnt/holochain/build-cache/shared-build.lock cargo ... -j2`, with `TMPDIR` under
+`/mnt/holochain`, never `/tmp`.
+
+## 2. Stable interfaces (do not change without joint review)
+
+- `MoqPublishNode::bind(addr, cert_path, key_path, namespace)`, `with_setup_timeout`, `with_accept_wait`.
+- `MoqLivePublication::bind_with_access_control(addr, cert, key, namespace, track, keyframe_requests, access)`.
+- `AccessControl::new(session_id, self_agent, policy)`, `set_policy`, `epoch`, `registered_count`.
+- `MoqSubscribeNode::new_with_pinned_identity(url, namespace, expected)`, `with_admission_proof(session_id, identity)`, `with_setup_timeout`, `connect_with_cancel`, `subscribe_with_cancel(track, cancel)` (cancel reaches the signer and the wait for the announcement; on a public session with no admission configured `cancel` is not polled).
+- `AdmissionIdentity::new(agent, signer)`; `AdmissionSigner` = `Arc<dyn Fn(AppSessionId, Challenge) -> BoxFuture<Result<(AgentPubKeyB64, [u8;64])>>>`.
+- Error helpers: `is_admission_refused`, `refusal_reason`, `retryable_admission`, `admission_setup_error`, `is_transport_lost`, `quic_transport::SetupError`.
+- Close codes: `0x4144` terminal, `0x4146` retryable (deadline/overload), `0x4147` policy changed. Wire format: `ADMISSION-V2-SPEC.md` revision 2.
+
+## 3. Publisher construction
+
+```rust
+let access = AccessControl::new(session_id, self_agent_b64, AccessPolicy::private(allowed_agents));
+let publication = MoqLivePublication::bind_with_access_control(
+    addr, &cert_path, &key_path, namespace, track, keyframe_requests, access.clone(),
+)?;
+```
+The certificate fingerprint (SHA-256 of the complete DER cert) is the transport identity published
+through Holochain. The publisher owns `access`; keep the clone to change policy later.
+
+## 4. Subscriber and private admission
+
+```rust
+let identity = AdmissionIdentity::new(my_agent_b64, signer); // signer wraps HolochainPeerDirectory::sign_admission_proof
+let mut node = MoqSubscribeNode::new_with_pinned_identity(url, namespace, expected_transport_identity)?
+    .with_setup_timeout(Duration::from_secs(5))
+    .with_admission_proof(session_id, identity);
+node.connect_with_cancel(cancel_future).await?;   // transport + WebTransport + MoQ SETUP only
+let subscription = node.subscribe_with_cancel(track, cancel_future).await?; // proof is signed and sent inside this phase; cancel covers it
+```
+`subscribe()` returning `Ok` does NOT mean admitted: a refusal surfaces later, at `recv()`, as an
+admission error. To cancel while the signer is slow use `subscribe_with_cancel`; a cancel after `connect_with_cancel` returned does NOT reach the signer unless you use it (or drop the subscription).
+Pinning applies on every dial (resumption and 0-RTT are disabled). Build a fresh node per attempt;
+a proof is bound to one connection and is never reusable. Public sessions need no identity. An
+unpinned node cannot present a proof. `PinnedConnection`/`ChannelBinding` fields are private.
+`MoqPublishNode` has no `AccessControl`: it is always unauthenticated and must never carry private media.
+
+## 5. Audio and video tracks
+
+`MoqLivePublication` creates exactly one track per bind (one endpoint, one admission). Audio and video
+therefore need two publications, two connections and two admissions. Share ONE `AccessControl` between
+them (`bind_with_access_control(..., access.clone())`): one `set_policy` then revokes or closes both
+(regression test required, section 11). No protected track is reachable before admission.
+
+## 6. Connection ownership, cancellation, revocation
+
+- Dropping `MoqSubscribeNode`/`MoqSubscription` tears down the connection; the publisher frees the registration and pool slot (tested).
+- Cancellation: `connect_with_cancel` cancels only the connect phase. To cancel during signing or admission use `subscribe_with_cancel`, or drop the subscription/node.
+  A cancelled subscription reports `SetupError::Cancelled` from the first `recv()` (never `TransportLost`; not auto-reconnected).
+  A cancelled or expired connection is never registered later (publisher-side guard, tested).
+- Browser watch cancellation belongs to Codex; the only supported hooks are drop and cancel. Do not add a second mechanism inside `crates/realtime`.
+- Revocation: `AccessControl::set_policy` closes revoked viewers (`0x4144 hm-admission/revoked`) and
+  closes all viewers on public-to-private (`0x4147`). Objects already queued may be delivered for up to the 50 ms close grace.
+- Maximum admission age (Sprint 3.6A, fix pass): private connections are closed `0x4145 hm-admission/expired` after `AccessControl::max_admission_age` (default 15 min, clamped 200 ms..24 h, never unlimited; the 200 ms floor is for tests) measured from REGISTER; public sessions have none. It is neither the session lease nor a setup deadline, and renewal is checked against the same in-memory policy (it bounds how long any decision lives; it does not detect a stale list). Viewers use `renewal::RenewingSubscription` (make-before-break, jitter, per-attempt timeout, N attempts per window with one reserved for after expiry, fails closed with `AdmissionRenewalFailed`, keyframe requester follows the swap). A replacement may exceed the per-agent cap (8) only while its predecessor is older than 35% of the age, never above 2 x cap, so up to 4 A/V watches renew together. The server then closes the replaced predecessor `0x4145` after min(30 s, remaining age) whether or not the client drops it. **EXPLICIT EXCEPTION needing owner acceptance:** renewal makes one signer (Holochain zome) call per connection per renewal while media flows; no Holochain call happens for media objects or recovery. Signing is rate-limited (100 ms per publisher+session) and the node reconnect layer backs off exponentially after admission-coded closes (1 s doubling to 60 s, reset by a session that lived 10 s, never terminal for 0x4146/0x4147; about 7 signer-triggering reconnects in the first minute of continuous failure; about 5-6 per minute ONLY for a publisher that holds each session exactly 10 s then closes plainly; a mixed strategy reaches roughly 14-16 per minute and the `establish` retries up to roughly 25-30 per minute; the only hard ceiling is the 100 ms per-session signing limiter, and a sliding-window token bucket in `ReconnectingSubscriber` is the recommended follow-up); an age expiry (0x4145) is retried unless it recurs within 5 s of a new session, which is terminal.
+
+## 7. Reconnect and error classification (two phases)
+
+Connect-time (`SetupError` in the error chain): `TransportUnavailable` (retry, jittered), `AdmissionTimeout`
+(retry, bounded), `Cancelled` (do not retry), `UnsupportedPeerVersion` (do not retry; actionable message),
+`PinMismatch` (our verifier rejected the presented certificate; the ONLY class carrying the "transport identity mismatch" marker; the endpoint may have rotated, so re-resolve the advertisement first, then retry at most once), `AuthRejected` (peer TLS alert or peer admission close at connect time; do not retry blindly). Any TLS alert generated locally other than unsupported-version is reported as `PinMismatch`.
+Stream-time (from `recv()`): `0x4144` terminal refusals (`not-allowed`, `invalid-proof`, `wrong-verifier`,
+`v1-unsupported`, `version-unsupported`, `revoked`): never retry. `0x4146` (admission deadline, overload, per-source cap, per-agent cap, duplicate connection: all retryable) retry with jitter.
+`0x4147` re-admit once. Signer failure (conductor down) and plain transport loss surface as
+`TransportLost` and ARE retried, which re-calls the zome signer. Local `AdmissionSetupError`
+(identity mismatch, unpinned, self-verify failure) is terminal.
+KNOWN MISMATCH: `crates/node/src/reconnect.rs` currently retries every `NodeError` except
+`AdmissionRefused`, including `AuthRejected`/`UnsupportedPeerVersion`. Codex must not rely on the
+reconnect loop for terminal classification until that is reconciled (joint review item).
+Do not show transport failures as "access denied".
+
+## 8. Generation fencing and timeline
+
+Each reconnect must carry a new generation in the application layer; discard audio/video objects
+from earlier generations. `crates/realtime` fences its own sessions (global `conn_seq`) but does
+not know about audio/video generations. Keep audio position = `start_sample / sample_rate` and use
+`crates/media-timeline` for skew; arrival time must not drive sync.
+
+## 9. Error classification
+
+| Class | Source | Retry |
+|---|---|---|
+| Transport unavailable | `SetupError::TransportUnavailable` | yes, jittered |
+| Identity mismatch | `SetupError::PinMismatch` ("transport identity mismatch" marker) | re-resolve advertisement, then at most once |
+| Authentication rejected | `SetupError::AuthRejected`, `0x4144` not-allowed / invalid-proof / wrong-verifier / revoked | no |
+| Admission timeout / overload | `SetupError::AdmissionTimeout`, `0x4146` (also per-source/per-agent caps) | yes, bounded |
+| Local cancellation | `SetupError::Cancelled` (connect time or first `recv()`) | no |
+| Unsupported peer / legacy v1 | `SetupError::UnsupportedPeerVersion`, `hm-admission/v1-unsupported`, `version-unsupported` | no; show actionable message |
+
+(The section 7 two-phase rules are authoritative; this table is a summary.)
+
+Transport failures are not evidence that access control worked; do not display them as "denied".
+
+## 10. Outstanding security limitations
+
+See `GATE-G1-REPORT.md`, `NF-H-TRANSPORT-NOTES.md`, `NF-H-VERIFICATION.md`, `F05-AND-SIGNING-EXPOSURE.md`.
+Notably: per-agent cap of 8 admitted sessions (two publications sharing one `AccessControl` use 2 slots per device, so ~4 devices; anyone able to call the victim's signer can hold all 8); admitted per-source cap 64 (shared by users behind one IPv4/CGNAT, no per-agent cap on public sessions); agent keys can still reach warn-level logs through `NodeError::ConnectionFailed`/`EndpointNotFound`/hdk-bridge `InvalidResponse` text (`reconnect.rs:464`, R14 Low, release gate); no hard pre-admission memory cap (moq-transport buffers without a byte cap), pool
+exhaustion from many distinct sources, no maximum admission age, local signing oracle reachable by
+holders of app-interface credentials, allowlist visible in the DHT (F-05). This work does not
+authorise internet-facing deployment.
+
+## 11. Regression requirements for integration
+
+Before merging any change touching the files in section 1: `admission`, `admission_v2`,
+`admission_v2_dos`, `admission_v2_redaction`, `nf1_quic_transport`, `nf_h1_setup`, `live_fanout` and
+`reconnect*` test targets pass, and the DNA hashes above are unchanged. `admission_v2_impaired` has a
+documented residual flake (see `NF-H-VERIFICATION.md`).
+
+## Reviewed commit
+
+| Item | Value |
+|---|---|
+| Branch | `fix/network-admission-v2` |
+| Code reviewed SHA (3.5B) | `faa19bc69d9ff442187a36d83b61d54efc441ec4` |
+| Integration code SHA (3.6A) | `e8d2a2a` on `fix/network-admission-v2`. Independently reviewed (code reading) up to `ad2eab6`; the delta `ad2eab6..e8d2a2a` was reviewed by the lead only. Later commits on the branch are docs only (check `git diff e8d2a2a..HEAD -- crates`). |
+| Review | Fresh reviewers A and B, code reading; executed evidence in `NF-H-VERIFICATION*.md`; ledger and open findings in `SPRINT-3.5B-REPORT.md` |
+| Cancel-aware subscribe | `MoqSubscribeNode::subscribe_with_cancel(track, cancel)` |
+
+## 12. Sprint 3.6A contract (isolated integration only; NOT release, NOT internet exposure)
+
+Everything here is code on `fix/network-admission-v2` at `e8d2a2a`. Tests are in `SPRINT-3.6A-REPORT.md`.
+
+### 12.1 Cancellation (replaces the 3.5B limitation)
+`subscribe_with_cancel(track, cancel)` now observes `cancel` in EVERY phase on public and private sessions:
+transport establishment, namespace discovery, signing, admission wait and media reception. A cancelled subscription
+ends with `SetupError::Cancelled` from `recv()`; the connection is closed (`hm-setup/cancelled`) and a cancelled or
+dropped connection never registers later (tests: `nf_36a_cancel`). Plain `subscribe()` does not take a cancel.
+Namespace readiness: `MoqLivePublication` announces during setup before it reads the peer, so a viewer may subscribe
+right after connecting. `MoqPublishNode` (test-only) now announces before reading the peer; see its `publish()` doc.
+
+### 12.2 One browser watch = two connections (audio + video)
+Each `MoqLivePublication` has one track, one endpoint, one admission. Build ONE `AccessControl` and pass `access.clone()` to
+both publications. Each connection is independent: a watch tears both down only because the application passes the SAME cancel
+(for example `futures::FutureExt::shared()` over one oneshot) to both `subscribe_with_cancel` calls, or drops both. Cancelling one
+leaves the other admitted. One `set_policy` revokes both (`0x4144`). Per-agent cap is 8 admitted sessions: 2 per watch, so 4 watches
+per agent; a fifth is refused `0x4146` (retryable) on both connections. Each publication advertises its own endpoint and certificate
+fingerprint (transport identity) through the existing directory advertisement. Do not reuse one fingerprint for two live listeners
+unless the application owns that choice. Transport identity and Holochain identity stay separate.
+
+### 12.3 Finite admission age and renewal (default 15 minutes)
+- Private sessions only. Measured from the moment the viewer is registered. Separate from the session lease (`Session.expires_at`)
+  and from the 3 s/5 s connection deadlines. Configure on the publisher with `AccessControl::with_max_admission_age(d)` or
+  `set_max_admission_age(&self, d)`. `DEFAULT_MAX_ADMISSION_AGE` = 15 min; zero selects the default; values are clamped to 200 ms..24 h
+  (the 200 ms floor exists for tests). There is no unlimited setting.
+- Expiry closes the connection with `0x4145` `hm-admission/expired`: retryable ONCE with a fresh proof on a NEW connection.
+  A proof is bound to one connection and is never reused. `0x4144` stays terminal; `0x4147` unchanged.
+- The viewer cannot read the age from the wire. `RenewalPolicy::max_age` must match the publisher configuration.
+- Recommended viewer path: `renewal::RenewingSubscription` (exported from `holochain_moq_realtime`). It starts a replacement
+  (make-before-break) at about 65-75% of the age, swaps only after the replacement is admitted and delivered its first object,
+  keeps serving the old connection if renewal fails, and fails closed with `AdmissionRenewalFailed` after expiry. Attempts are bounded
+  per cycle. `keyframe_requester()` follows the swap. The first object after a swap may repeat the previous one: keep per-generation
+  de-duplication in the application (section 8).
+- Production viewers that use only `ReconnectingSubscriber` get break-before-make at expiry (a short gap plus a keyframe wait). Codex
+  decides whether to adopt `RenewingSubscription`; it has no production caller yet.
+- Server-side break: when a replacement is confirmed, its predecessor (same agent, same publication scope, same source, at least
+  35% of its age) is closed `0x4145` after `min(30 s, remaining age)`. Known limitation: a second tab of the same publication from
+  the same source can take the first tab as its predecessor.
+- HOLOCHAIN EXCEPTION, NEEDS OWNER ACCEPTANCE: each renewal needs a fresh signature through the application signer, which is a
+  Holochain zome call, while media is flowing. Media objects and keyframe recovery still make zero Holochain calls. If the conductor
+  is down for longer than the renewal window, a private stream ends. Signer-call rate bounds are in `reconnect.rs` docs and
+  `NF-H-TRANSPORT-NOTES.md`; they are estimates for hostile publishers, not hard limits.
+
+### 12.4 Reconnect classification (reconciliation, joint item with Codex)
+`crates/node/src/reconnect.rs` is shared. Claude changed it: `0x4146`/`0x4147` use capped exponential backoff (1 s up to 60 s),
+`0x4145` recurring within 5 s of a new session is terminal, and any session that presented a proof and ended in under 10 s goes through
+the same backoff whatever the close code. `ReceiveLimitExceeded` is terminal (no redial). Other `NodeError` classes are still retried,
+so the 3.5B mismatch for `AuthRejected` and `UnsupportedPeerVersion` is NOT closed. Codex must not rely on the loop for terminal
+classification of those. A joint review is still needed. We did not edit Codex-owned crates.
+
+### 12.5 Viewer memory and pool limits
+`MoqSubscribeNode::with_receive_limits(ReceiveLimits)`: per-object 16 MiB, per-group 64 MiB / 20 000 objects, per-subscription
+64 MiB / 20 000 objects and 64 open subgroups, stall timeout 10 s. A breach closes the connection and `recv()` returns
+`ReceiveLimitExceeded`. `MoqPublishNode` (one endless subgroup) and direct `codec-av1` users with unbounded keyframe intervals must
+use `ReceiveLimits::unlimited()` or higher limits. Datagram tracks are not covered. Publisher-side admitted pool: per source 64,
+per IPv4 /24 256, per IPv6 /48 128, first-session reserve 12.5% with an aggregate cap of 4 per /24 or /48 inside the reserve. A shared
+CGNAT /24 can be refused inside the reserve. All numbers are engineering defaults.
+
+### 12.6 Files released to Codex (unchanged from section 1) and shared
+Released: `crates/app-web`, `crates/app`, `crates/av-reconnect`, `crates/hdk-bridge`, `crates/screenshare`, `crates/holochain-e2e`,
+browser lifecycle and UI. Shared: `crates/node/src/reconnect.rs` (Claude edits listed above; keep them). Claude: `crates/realtime/src/*`
+security files and the `nf*`, `admission*`, `ns_readiness_race` tests. Frozen: `crates/protocol`, `dna/`, `dnas/`, root dependency versions.
+No build lock was agreed with Codex; Claude uses `flock /mnt/holochain/build-cache/shared-build.lock`.
+
+### 12.7 Still not verified (do not claim)
+Real-conductor admission, identity and signing exposure (`REAL-CONDUCTOR-VERIFICATION-PLAN.md`), F-05 mitigation, release-profile memory,
+IPv6 beyond unit tests, browser and physical QA, real-QUIC reconnect-gate test through `next()` (needs a dev dependency we may not add).

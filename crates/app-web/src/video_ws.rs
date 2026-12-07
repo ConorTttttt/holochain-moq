@@ -196,9 +196,17 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
     let mut sent_media = false;
     let mut interval = tokio::time::interval(DRAIN_INTERVAL);
     // Every way out of the loop names its reason, recorded once as `ws.closed`.
-    let reason: &'static str = 'serve: loop {
+    let mut reason: &'static str = 'serve: loop {
         tokio::select! {
-            _ = &mut cancelled => break 'serve "superseded",
+            biased;
+            _ = &mut cancelled => {
+                let reason = if handle.registry().is_current(&watch_id) {
+                    "superseded"
+                } else {
+                    "watch_ended"
+                };
+                break 'serve reason;
+            },
             // Never actually sends anything meaningful (this route is server-to-browser
             // only), but must still be polled: without reading, a client-initiated close
             // (`static/video.js`'s `VideoWatch.stop()`, on every ordinary Stop) is never
@@ -218,15 +226,7 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                 // longer the active one (stopped, abandoned, replaced) no further frame leaves,
                 // not even ones already queued.
                 if !handle.registry().is_current(&watch_id) {
-                    let _ = send_within(
-                        SEND_STALL_LIMIT,
-                        socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                            code: 4001,
-                            reason: "watch ended".into(),
-                        }))),
-                    )
-                    .await;
-                    break 'serve "watch_not_current";
+                    break 'serve "watch_ended";
                 }
                 let mut events = initial_epoch
                     .take()
@@ -292,20 +292,35 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                 // (`finish_watch` clears it, after which `watch_finished()` is false
                 // forever) or a different watch replaced it. Without the second condition a
                 // socket left open after a Leave was never closed server-side (Stage 15.3).
-                let (finished, mine) = {
-                    let app = handle.app.lock().await;
-                    let mine = app
-                        .encoded_video_queue()
-                        .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &queue));
-                    (app.watch_finished(), mine)
+                let (finished, mine) = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let reason = if handle.registry().is_current(&watch_id) {
+                            "superseded"
+                        } else {
+                            "watch_ended"
+                        };
+                        break 'serve reason;
+                    },
+                    app = handle.app.lock() => {
+                        let mine = app
+                            .encoded_video_queue()
+                            .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &queue));
+                        (app.watch_finished(), mine)
+                    }
                 };
                 if (finished || !mine) && queue.is_empty() {
-                    let _ = send_within(SEND_STALL_LIMIT, socket.send(Message::Close(None))).await;
-                    break 'serve if finished { "watch_ended" } else { "queue_inactive" };
+                    // The finalizer below sends the watch-ended close code once. Sending
+                    // Close(None) here would race that contract and could produce an
+                    // unclassified close before cancellation is observed.
+                    break 'serve "watch_ended";
                 }
             }
         }
     };
+    if reason == "superseded" && !handle.registry().is_current(&watch_id) {
+        reason = "watch_ended";
+    }
     {
         let mut registry = handle.registry();
         if handle.liveness.is_current_video_socket(generation) {
@@ -314,7 +329,16 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
         drop(cancelled);
         drop(guard);
     }
-    if reason == "superseded" {
+    if reason == "watch_ended" {
+        let _ = send_within(
+            SEND_STALL_LIMIT,
+            socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 4001,
+                reason: "watch ended".into(),
+            }))),
+        )
+        .await;
+    } else if reason == "superseded" {
         let _ = send_within(
             SUPERSEDED_CLOSE_LIMIT,
             socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {

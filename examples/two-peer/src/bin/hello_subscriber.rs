@@ -14,6 +14,10 @@ struct Args {
     #[arg(long)]
     url: Url,
 
+    /// The publisher's certificate fingerprint (64 hex chars) as printed by hello-publisher.
+    #[arg(long)]
+    fingerprint: String,
+
     /// MoQ broadcast namespace to subscribe within.
     #[arg(long, default_value = "alice")]
     namespace: String,
@@ -25,6 +29,8 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
+    holochain_moq_realtime::quic_transport::refuse_if_sslkeylogfile_set()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -35,10 +41,11 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     // The publisher uses a locally-generated self-signed certificate (see
-    // holochain_moq_realtime::certs) - there is no CA to verify it against,
-    // so we trust it explicitly. This is fine for this dev-only milestone;
-    // ARCHITECTURE.md section 20/21 covers the security work still needed.
-    let mut node = MoqSubscribeNode::new(args.url.clone(), &args.namespace, true)?;
+    // holochain_moq_realtime::certs); we pin exactly the fingerprint it printed.
+    let identity = holochain_moq_realtime::transport_identity_from_hex(&args.fingerprint)
+        .map_err(anyhow::Error::msg)?;
+    let mut node =
+        MoqSubscribeNode::new_with_pinned_identity(args.url.clone(), &args.namespace, identity)?;
 
     println!("connecting to {}...", args.url);
     node.connect().await?;

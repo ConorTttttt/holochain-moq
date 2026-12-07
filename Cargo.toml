@@ -39,10 +39,11 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/holochain-moq/holochain-moq"
 
 [workspace.dependencies]
-# --- MoQ / QUIC data plane (Cloudflare's moq-rs, IETF draft-14 branch) ---
+# --- MoQ / QUIC data plane (Cloudflare's moq-rs, wire version moqt-16, negotiated via ALPN / WebTransport) ---
 moq-transport = "=0.16.2"
 moq-native-ietf = "=0.10.0"
 web-transport = "=0.10.9"
+web-transport-quinn = "=0.11.12"
 quinn = "0.11"
 rustls = { version = "0.23", features = ["ring"] }
 rcgen = "0.14"

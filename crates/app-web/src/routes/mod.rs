@@ -44,6 +44,8 @@ pub struct AppHandle<D: SessionDirectory + Send + Sync + 'static> {
     pub watches: Arc<std::sync::Mutex<crate::ownership::WatchRegistry>>,
     /// Authenticated, generation-fenced browser rendering telemetry for the active watch.
     pub browser_telemetry: Arc<std::sync::Mutex<crate::telemetry::BrowserTelemetryStore>>,
+    /// Watch-scoped encoded audio bridge state (Deliverable B). Cleared on watch end/stop.
+    pub audio_bridge: Arc<std::sync::Mutex<crate::audio_queue::AudioBridgeSlot>>,
     /// Optional durable social directory (`moq_social` DNA). `None` when running against a
     /// directory-only installation; social routes return 503 rather than simulated data.
     pub social: Option<Arc<dyn SocialDirectory>>,
@@ -98,6 +100,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
             lifecycle: self.lifecycle.clone(),
             watches: self.watches.clone(),
             browser_telemetry: self.browser_telemetry.clone(),
+            audio_bridge: self.audio_bridge.clone(),
             social: self.social.clone(),
             media_bind: self.media_bind,
             media_advertise: self.media_advertise,
@@ -117,6 +120,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             lifecycle,
             watches: Arc::default(),
             browser_telemetry: Arc::default(),
+            audio_bridge: Arc::default(),
             social: None,
             media_bind: crate::config::DEFAULT_MEDIA_BIND,
             media_advertise: None,
@@ -160,6 +164,41 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
+
+    pub(crate) fn audio_bridge_state(
+        &self,
+        watch_id: &str,
+    ) -> crate::audio_queue::AudioBridgeState {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state_for(watch_id)
+    }
+
+    pub(crate) fn active_audio_queue(&self) -> Option<Arc<crate::audio_queue::EncodedAudioQueue>> {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_queue()
+    }
+
+    pub(crate) fn bind_audio_bridge(
+        &self,
+        watch_id: String,
+        state: crate::audio_queue::AudioBridgeState,
+    ) {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bind_watch(watch_id, state);
+    }
+
+    pub(crate) fn clear_audio_bridge(&self) {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
 }
 
 /// Stage 15.3: web-layer bookkeeping about the *browser*, never about the session (session
@@ -173,6 +212,11 @@ pub struct Liveness {
     ws_open: std::sync::atomic::AtomicUsize,
     ws_generation: std::sync::atomic::AtomicU64,
     ws_cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Independent single-consumer audio WebSocket tracking (Deliverable B).
+    /// Never consulted by `spawn_abandoned_watch_watchdog` so audio alone cannot extend a watch.
+    audio_ws_open: std::sync::atomic::AtomicUsize,
+    audio_ws_generation: std::sync::atomic::AtomicU64,
+    audio_ws_cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Liveness {
@@ -182,6 +226,9 @@ impl Liveness {
             ws_open: Default::default(),
             ws_generation: Default::default(),
             ws_cancel: Default::default(),
+            audio_ws_open: Default::default(),
+            audio_ws_generation: Default::default(),
+            audio_ws_cancel: Default::default(),
         };
         l.touch();
         l
@@ -244,6 +291,93 @@ impl Liveness {
 
     pub(crate) fn current_video_socket_generation(&self) -> u64 {
         self.ws_generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn audio_sockets_open(&self) -> usize {
+        self.audio_ws_open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn current_audio_socket_generation(&self) -> u64 {
+        self.audio_ws_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop both browser media sockets when their owning application watch ends.
+    /// Advancing each generation fences queued media before waking the socket task.
+    pub(crate) fn cancel_watch_sockets(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.ws_generation.fetch_add(1, SeqCst);
+        self.audio_ws_generation.fetch_add(1, SeqCst);
+        if let Some(cancel) = self
+            .ws_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = cancel.send(());
+        }
+        if let Some(cancel) = self
+            .audio_ws_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = cancel.send(());
+        }
+    }
+
+    /// Replace the audio consumer under the caller's active-watch registry lock.
+    pub(crate) fn register_audio_socket(
+        self: &Arc<Self>,
+        queue: Arc<crate::audio_queue::EncodedAudioQueue>,
+    ) -> AudioSocketRegistration {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let generation = self.audio_ws_generation.fetch_add(1, SeqCst) + 1;
+        let (epoch, config) = queue.attach_browser(generation);
+        let superseded = self
+            .audio_ws_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(cancel)
+            .is_some_and(|previous| previous.send(()).is_ok());
+        self.audio_ws_open.fetch_add(1, SeqCst);
+        AudioSocketRegistration {
+            generation,
+            epoch,
+            config,
+            cancelled,
+            superseded,
+            guard: AudioSocketGuard {
+                liveness: self.clone(),
+                queue,
+                generation,
+            },
+        }
+    }
+}
+
+pub(crate) struct AudioSocketRegistration {
+    pub generation: u64,
+    pub epoch: u32,
+    pub config: crate::audio_wire::AudioStreamConfig,
+    pub cancelled: tokio::sync::oneshot::Receiver<()>,
+    pub superseded: bool,
+    pub guard: AudioSocketGuard,
+}
+
+pub(crate) struct AudioSocketGuard {
+    liveness: Arc<Liveness>,
+    queue: Arc<crate::audio_queue::EncodedAudioQueue>,
+    generation: u64,
+}
+
+impl Drop for AudioSocketGuard {
+    fn drop(&mut self) {
+        self.queue.detach_browser(self.generation);
+        self.liveness
+            .audio_ws_open
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -357,7 +491,8 @@ pub async fn shutdown_app<D: SessionDirectory + Send + Sync + 'static>(
         }
         if app.request_stop_watch() {
             tracing::info!("shutdown: leaving the active watch");
-            let _ = app.finish_watch().await;
+            let finished = app.finish_watch().await;
+            watch::end_current_watch(handle, &app, finished);
         }
     })
     .await
@@ -614,6 +749,10 @@ pub fn router_with_policy<D: SessionDirectory + Send + Sync + 'static>(
         .route(
             "/api/watch/video",
             get(crate::video_ws::get_watch_video::<D>),
+        )
+        .route(
+            "/api/watch/audio",
+            get(crate::audio_ws::get_watch_audio::<D>),
         )
         // Durable social-plane routes (Phase 5, backed by moq_social DNA).
         .route(
