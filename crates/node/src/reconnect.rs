@@ -143,10 +143,22 @@ pub const HEALTHY_SESSION: Duration = Duration::from_secs(10);
 pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
 
 /// Backoff and recurrence gate for admission-coded closes. Every retry costs a signature (an
-/// application-side zome call), so the signer-call rate is bounded by the backoff. Hostile-publisher
-/// bounds: a publisher that kills every session immediately gets about 7 signatures in the first
-/// minute, then about one per minute; one that holds each session for exactly the 10 s healthy
-/// threshold (resetting the backoff each time) gets about 5-6 per minute (10 s + 1 s redial).
+/// application-side zome call).
+///
+/// HONEST BOUNDS against a hostile publisher (the gate alone does NOT give one number):
+/// * kill every session at once: about 7 signatures in the first minute, then about one per minute;
+/// * hold each session exactly the 10 s healthy threshold and close with a plain code 0, which
+///   resets the backoff each time and takes the ORDINARY (ungated) reconnect path: about 5-6 per
+///   minute IN THAT ONE STRATEGY ONLY (the "1 s pause" in the test models the retry policy's
+///   delay, which can be zero: `RetryPolicy::initial_delay`);
+/// * a MIXED strategy (a 10 s hold followed by several immediate kills, so the backoff keeps
+///   resetting) reaches roughly 14-16 signatures per minute, and the `establish` retries
+///   (`RetryPolicy::max_attempts`, each attempt signs) add up to roughly 25-30 per minute.
+///
+/// The only HARD ceiling is the per-(publisher, session) signing limiter in
+/// `holochain_moq_realtime::admission::present_proof` (100 ms spacing, i.e. at most 10 per second,
+/// which is a delay not a budget). RECOMMENDED FOLLOW-UP: a sliding-window token bucket in
+/// `ReconnectingSubscriber` counting signatures per minute across all paths.
 #[derive(Debug, Default)]
 pub struct AdmissionCloseGate {
     consecutive: u32,
@@ -741,8 +753,9 @@ mod tests {
     }
 
     /// L-b: a publisher that holds each session for exactly the healthy threshold (10 s) and then
-    /// closes with code 0 resets the backoff every time: about 5-6 signatures per minute, and a
-    /// healthy plain close is not gated at all.
+    /// closes with code 0 resets the backoff every time: about 5-6 signatures per minute FOR THIS
+    /// ONE STRATEGY (see the gate's docs for the mixed and `establish` figures), and a healthy
+    /// plain close is not gated at all.
     #[tokio::test(start_paused = true)]
     async fn a_hostile_publisher_holding_ten_seconds_gets_five_or_six_signatures_a_minute() {
         use tokio::time::{advance, Instant};
@@ -758,7 +771,7 @@ mod tests {
                 sub.on_session_lost(&lost, Instant::now()),
                 SessionLoss::Ungated
             );
-            advance(Duration::from_secs(1)).await; // the ordinary redial pause
+            advance(Duration::from_secs(1)).await; // models a 1 s retry-policy delay (it can be zero)
             if Instant::now() - t0 < Duration::from_secs(60) {
                 redial_signs(&sub).await;
                 sub.close_gate.session_started(Instant::now());

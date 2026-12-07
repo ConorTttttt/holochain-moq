@@ -1248,6 +1248,31 @@ mod scope_tests {
         );
     }
 
+    /// N-1, the version that FAILS without the scope filter: the VIDEO connection is registered
+    /// FIRST (lowest `conn_seq`), so an unscoped "oldest same-agent session in its renewal phase"
+    /// choice would pick it for the AUDIO renewal and close it.
+    #[tokio::test(start_paused = true)]
+    async fn video_registered_first_is_still_not_taken_or_closed_by_the_audio_renewal() {
+        let ac = ac();
+        let (rv, ra) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+        let (_v, _a) = (reg(&ac, 1, &rv, 2), reg(&ac, 2, &ra, 1)); // video FIRST, audio second
+        tick(720).await;
+        let ra2 = Arc::new(Rec::default());
+        let a2 = reg(&ac, 3, &ra2, 1);
+        assert!(a2.is_renewal());
+        a2.confirm();
+        tick(31).await;
+        assert!(ra.closed(), "the AUDIO predecessor was the one closed");
+        assert!(
+            !rv.closed(),
+            "the video connection (lowest conn_seq) was not touched"
+        );
+        assert_eq!(
+            *ra.0.lock().unwrap(),
+            vec![(0x4145, "hm-admission/expired")]
+        );
+    }
+
     /// N-1: another connection in the SAME scope (a second tab) is the only thing that arms a
     /// close on the first; a connection in another scope, or time alone, never does.
     #[tokio::test(start_paused = true)]

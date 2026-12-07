@@ -270,7 +270,16 @@ these figures are debug-build numbers.
   registration)`) and survives a replacement that goes away; a later change of `max_admission_age` cannot shorten it.
 * **L-b.** A proof session that lived >= 10 s resets the reconnect backoff on every path. Honest hostile-publisher bound:
   killing each session at once gives about 7 signatures in the first minute then about one per minute; holding each for
-  exactly 10 s gives about 5-6 per minute.
+  exactly 10 s then closing plainly gives about 5-6 per minute FOR THAT ONE STRATEGY ONLY. A mixed strategy (a 10 s hold
+  followed by several immediate kills) reaches roughly 14-16 per minute, and the `establish` retries add up to roughly
+  25-30 per minute. The only hard ceiling is the per-(publisher, session) 100 ms signing limiter; a sliding-window token
+  bucket in `ReconnectingSubscriber` is the recommended follow-up. (There is no built-in 1 s redial pause in the code; the
+  test models the retry-policy delay.)
 * **Test honesty.** The reconnect wiring is tested through `ReconnectingSubscriber::on_session_lost` (the method `next()`
   calls) with a counting signer and paused time; a real-QUIC run through `next()` needs an ed25519 key, i.e. an
   `ed25519-dalek` dev-dependency in `crates/node` (already in the workspace lock; Cargo.toml was off limits).
+* **Pass 5.** The subgroup-feed accounting has ONE owner: `FeedAcct` (budget first, then its own counters; saturating
+  arithmetic; `Drop` releases whatever it still holds when the feed AND its reader task are gone), so dropping a feed
+  while chunks still arrive cannot leak or underflow the budget (multi-thread test: the budget returns to exactly 0). The
+  stall clock starts when the cap FIRST becomes full (or at the last delivery, whichever is later): an idle period before
+  a burst is not a stall.
