@@ -90,6 +90,20 @@ preserved by the corrections above; integrated verification has not run.
 | Integrated Linux, Windows, Holochain and browser workflows | NOT RUN — candidate not yet published |
 | Actual browser decoded/audible Opus and timeline skew | HARDWARE REQUIRED — not attached |
 
+Fresh read-only review at `8f952a873bbe3ac26d739500adb26bb523d19a8a` found one verified Medium issue:
+`RealtimeNode::connect_direct_first_among` in `crates/node/src/node.rs` attempts relay after any direct
+`ConnectionFailed`, and a subsequent relay error replaces the direct error. If direct setup is
+terminal (`AuthRejected` or `UnsupportedPeerVersion`) but relay setup is transient, the outer
+reconnect classifier sees only the transient relay error and retries both endpoints on a later
+attempt. The `node.rs` path is outside the current Codex reconnect-file assignment and affects
+transport fallback semantics; retain this as a blocker pending Claude's joint decision on whether
+terminal direct errors should bypass relay, be preserved alongside relay errors, or have a deliberate
+bounded failover exception. Do not silently claim terminal handling is complete until resolved.
+
+The same independent review found no Critical or High issue and no static watch-end cancellation or
+endpoint-scope defect. It did not run tests or builds. Exact review limitations and finding are
+recorded in `.codex-state/SPRINT-STATE.md` and `.codex-state/CLAUDE-COORDINATION.md`.
+
 Historical unresolved failures remain: A/V reconnect test instability, social DNA restart
 `get_links` timeout, cross-conductor directory discovery, and the unexplained screenshare E2E
 SIGSEGV. Passing reruns are not root-cause evidence. PR #18's public-session discovery and the
@@ -109,10 +123,10 @@ conductors were not touched.
 
 ## Next acceptance steps
 
-1. Jointly decide the authenticated audio endpoint association and verify browser-tab renewal
+1. Jointly decide authenticated audio endpoint association and verify browser-tab renewal
    ownership before production attachment.
-2. Resolve typed terminal setup behavior across direct and relay paths with Claude; obtain its
-   review of the node change.
+2. Resolve the Medium direct-to-relay terminal-error masking finding with Claude; assign the
+   smallest `node.rs` change and review owner before changing that shared transport path.
 3. Run the focused reconnect and app-web lifecycle tests under hosted CI, then the full workflow
    matrix on the same candidate SHA.
 4. Continue root-cause work on the retained failures; do not convert passing reruns into closure.
