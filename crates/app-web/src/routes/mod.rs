@@ -491,7 +491,8 @@ pub async fn shutdown_app<D: SessionDirectory + Send + Sync + 'static>(
         }
         if app.request_stop_watch() {
             tracing::info!("shutdown: leaving the active watch");
-            let _ = app.finish_watch().await;
+            let finished = app.finish_watch().await;
+            watch::end_current_watch(handle, &app, finished);
         }
     })
     .await

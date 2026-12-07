@@ -1446,6 +1446,25 @@ mod private_sessions {
         (frames, closed)
     }
 
+    pub(super) async fn close_code(
+        ws: &mut (impl futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+                  + Unpin),
+        limit: Duration,
+    ) -> Option<u16> {
+        tokio::time::timeout(limit, async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Close(Some(frame)))) => return Some(frame.code.into()),
+                    Some(Ok(WsMessage::Close(None))) | None | Some(Err(_)) => return None,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     pub(super) async fn first_keyframe(
         ws: &mut (impl futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
                   + Unpin),
@@ -4511,8 +4530,11 @@ mod resources {
             began.elapsed() < SHUTDOWN_LIMIT,
             "shutdown used its whole deadline"
         );
-        let (_, closed) = frames_until_close(&mut ws, Duration::from_secs(10)).await;
-        assert!(closed, "the socket is closed once the watch is gone");
+        assert_eq!(
+            close_code(&mut ws, Duration::from_secs(10)).await,
+            Some(4001),
+            "graceful shutdown retires the watch and closes its socket with the watch-ended code"
+        );
         settle(&v, baseline, "after shutdown while watching").await;
         server.abort();
         publ.request_stop();

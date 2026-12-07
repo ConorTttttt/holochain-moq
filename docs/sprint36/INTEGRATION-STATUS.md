@@ -62,9 +62,11 @@ tests have not yet run; Claude security review is required before acceptance.
 
 Ending an application watch now retires its browser watch identity, advances both browser socket
 generations and signals the active audio and video sockets to close. The close signal is biased
-ahead of socket drain work, and cancelled sockets report the watch-ended close code. A focused
-loopback regression test covers authenticated stop with both sockets open. It has **not** been run
-on this commit.
+ahead of queue drain and app-lock waits. Video liveness checks no longer send a close-without-code
+before the 4001 watch-ended close, and the finalizer emits one close frame. Graceful application
+shutdown now uses the same watch finalizer to retire the token and cancel sockets. The focused
+loopback test allows frames already buffered before stop, then requires an explicit 4001 close for
+both authenticated audio and video sockets. It has **not** been run on the final candidate commit.
 
 ## Secure audio discovery gate
 
@@ -104,7 +106,7 @@ dial, signer wait, and admission wait. Do not mark native subscription cancellat
 | Protected `dna/`, `dnas/`, `crates/protocol/` unchanged from #7 | PASS — no candidate diff |
 | Formatting and `git diff --check` for lifecycle edit | PASS — static only |
 | Reconnect unit tests | NOT RUN — available RAM 1.5 GiB; swap 4.0 GiB used |
-| app-web lifecycle regression test | NOT RUN — same host resource limit |
+| app-web watch-stop and graceful-shutdown close-code tests | NOT RUN — same host resource limit |
 | `node.rs` direct-error precedence tests | NOT RUN — added after the currently running CI SHA |
 | Integrated Linux, Windows, Holochain and browser workflows | RUNNING on published head `dc4a90c`; browser result is FAIL overall (Firefox verified-follow timeout), Chromium PASS; see workflow runs below |
 | Actual browser decoded/audible Opus and timeline skew | HARDWARE REQUIRED — not attached |
@@ -120,13 +122,19 @@ results from this SHA substitute for CI on the corrected commit.
 
 Fresh read-only review at `8f952a873bbe3ac26d739500adb26bb523d19a8a` found one verified Medium issue
 in `RealtimeNode::connect_direct_first_among`: direct terminal setup failures could be masked by a
-later relay error. The user then approved a narrow one-file correction and targeted tests; the final
-commit still requires Claude's independent security review. Until that review and hosted tests pass,
-the finding is corrected in source but not accepted as resolved.
+later relay error. The user approved a narrow one-file correction and tests; candidate commit
+`d5cb1ac` passed a fresh Codex static review of the terminal/transient precedence matrix. Claude's
+independent security review and final-SHA hosted tests remain required.
 
-The same independent review found no Critical or High issue and no static watch-end cancellation or
-endpoint-scope defect. It did not run tests or builds. Exact review limitations and finding are
-recorded in `.codex-state/SPRINT-STATE.md` and `.codex-state/CLAUDE-COORDINATION.md`.
+A separate application-lifecycle review at `d5cb1ac` found a Medium close-code race in
+`video_ws.rs` and a test that did not account for frames already buffered at stop. The candidate now
+rechecks cancellation around app-lock wait, sends a single watch-ended close, and uses the shared
+watch finalizer during graceful shutdown. The regression test drains pre-stop buffered frames and
+checks for code 4001. This correction is not yet tested or independently re-reviewed.
+
+Independent review found no Critical or High issue. Reviewers did not run tests or builds. Exact
+review limitations and findings are recorded in `.codex-state/SPRINT-STATE.md` and
+`.codex-state/CLAUDE-COORDINATION.md`.
 
 Historical unresolved failures remain: A/V reconnect test instability, social DNA restart
 `get_links` timeout, cross-conductor directory discovery, and the unexplained screenshare E2E

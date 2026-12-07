@@ -565,20 +565,27 @@ async fn explicit_watch_stop_cancels_video_and_audio_browser_sockets() {
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
 
+    // Frames already written before the stop response can still be buffered in the
+    // client. Drain those until the server's close frame; do not treat a pre-stop frame
+    // as a failure of socket cancellation.
     for (label, ws) in [("audio", &mut audio), ("video", &mut video)] {
-        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        match frame {
-            Message::Close(Some(frame)) => assert_eq!(
-                u16::from(frame.code),
-                CLOSE_WATCH_ENDED,
-                "{label} connection must close with the owning watch"
-            ),
-            other => panic!("expected {label} watch-ended close, got {other:?}"),
-        }
+        let close = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Binary(_))) => continue,
+                    Some(Ok(Message::Close(frame))) => return frame,
+                    other => panic!("expected {label} watch-ended close, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let frame = close.expect("server should send an explicit close code");
+        assert_eq!(
+            u16::from(frame.code),
+            CLOSE_WATCH_ENDED,
+            "{label} connection must close with the owning watch"
+        );
     }
 
     stop_publisher(publisher).await;

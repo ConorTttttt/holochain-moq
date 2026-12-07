@@ -300,16 +300,21 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                 // (`finish_watch` clears it, after which `watch_finished()` is false
                 // forever) or a different watch replaced it. Without the second condition a
                 // socket left open after a Leave was never closed server-side (Stage 15.3).
-                let (finished, mine) = {
-                    let app = handle.app.lock().await;
+                let (finished, mine) = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break 'serve "watch_ended",
+                    app = handle.app.lock() => {
                     let mine = app
                         .encoded_video_queue()
                         .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &queue));
-                    (app.watch_finished(), mine)
+                        (app.watch_finished(), mine)
+                    }
                 };
                 if (finished || !mine) && queue.is_empty() {
-                    let _ = send_within(SEND_STALL_LIMIT, socket.send(Message::Close(None))).await;
-                    break 'serve if finished { "watch_ended" } else { "queue_inactive" };
+                    // The finalizer below sends the watch-ended close code once. Sending
+                    // Close(None) here would race that contract and could produce an
+                    // unclassified close before cancellation is observed.
+                    break 'serve "watch_ended";
                 }
             }
         }
