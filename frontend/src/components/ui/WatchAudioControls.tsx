@@ -26,6 +26,8 @@ export const WatchAudioControls: React.FC<WatchAudioControlsProps> = ({
   state,
   isMuted,
   canUnmute,
+  volume,
+  changeVolume,
   unmute,
   mute,
   retry,
@@ -68,6 +70,18 @@ export const WatchAudioControls: React.FC<WatchAudioControlsProps> = ({
         )}
         <span>{label}</span>
       </button>
+      {canUnmute && (
+        <input
+          type="range"
+          min={0}
+          max={100}
+          value={Math.round(volume * 100)}
+          onChange={(event) => changeVolume(event.currentTarget.valueAsNumber / 100)}
+          aria-label="Audio volume"
+          aria-valuetext={`${Math.round(volume * 100)} percent`}
+          className="w-16 accent-emerald-400"
+        />
+      )}
     </div>
   );
 };
