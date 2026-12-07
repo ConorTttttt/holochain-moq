@@ -469,7 +469,15 @@ fn should_fallback_to_relay(error: &NodeError) -> bool {
 
 fn prefer_direct_error(direct_error: Option<NodeError>, relay_error: NodeError) -> NodeError {
     match direct_error {
-        Some(direct) if is_terminal_direct_error(&direct) => direct,
+        // Preserve a pin mismatch too: the reconnect layer owns its one-time
+        // endpoint re-resolution policy. A successful, separately pinned relay
+        // is still allowed; only a failed relay must not hide the pin cause.
+        Some(direct)
+            if is_terminal_direct_error(&direct)
+                || setup_cause(&direct) == Some(SetupError::PinMismatch) =>
+        {
+            direct
+        }
         _ => relay_error,
     }
 }
@@ -539,6 +547,16 @@ mod direct_fallback_tests {
             setup_cause(&chosen),
             Some(SetupError::TransportUnavailable),
             "for retryable direct failure, report the relay's final failure"
+        );
+
+        let chosen = prefer_direct_error(
+            Some(failed_setup(SetupError::PinMismatch)),
+            failed_setup(SetupError::TransportUnavailable),
+        );
+        assert_eq!(
+            setup_cause(&chosen),
+            Some(SetupError::PinMismatch),
+            "if relay fallback also fails, preserve the pin mismatch so endpoint re-resolution remains bounded"
         );
     }
 }

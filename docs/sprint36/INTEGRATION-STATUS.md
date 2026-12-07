@@ -50,11 +50,13 @@ try its relay inside one `try_once` before this outer classification sees a term
 The narrowly approved correction now keeps typed direct authentication/admission rejection,
 revocation, unsupported-version and cancellation errors terminal before relay fallback. Retryable
 connectivity and setup-timeout errors retain the prior separately pinned relay fallback. A final
-relay failure also cannot replace a terminal direct cause. The change is limited to
+relay failure also cannot replace a terminal direct cause or direct pin mismatch (which the
+reconnect owner retries only once after endpoint re-resolution). A successful relay remains
+eligible after a pin mismatch and is verified against its own identity. The change is limited to
 `crates/node/src/node.rs`; no relay behavior was added. Unit tests cover terminal classification,
-direct-error precedence, and retryable fallback selection. Existing real-QUIC relay fallback tests
-cover undialable and certificate-mismatch direct endpoints. These new tests have not yet run; Claude
-security review is required before acceptance.
+direct-error precedence, pin-mismatch retry precedence, and retryable fallback selection. Existing
+real-QUIC relay fallback tests cover undialable and certificate-mismatch direct endpoints. These new
+tests have not yet run; Claude security review is required before acceptance.
 
 Ending an application watch now retires its browser watch identity, advances both browser socket
 generations and signals the active audio and video sockets to close. The close signal is biased
