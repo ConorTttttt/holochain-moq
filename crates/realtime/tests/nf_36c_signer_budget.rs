@@ -1,19 +1,22 @@
-//! Owner decision 1: ENFORCEABLE bounds on signer calls. This binary runs with the PRODUCTION
-//! signer budget (8 signatures per 60 s, 60 per hour, per (publisher certificate, session)): it
-//! never calls `support::keypair` (which lifts the budget for the other suites).
+//! Enforced signer bounds. This binary runs with the PRODUCTION signer budget (per session 8 per
+//! 60 s and 120 per hour, per (pin, session) 8 and 60, process-wide 64 and 600): it never calls
+//! `support::keypair` (which lifts the budget for the other suites). The tests are SERIALISED by
+//! `LOCK` and each starts from a clean budget history, so they cannot clobber each other.
 //!
-//! The viewer side is the REAL path (`MoqSubscribeNode::connect/subscribe/recv`, real QUIC, real
-//! `present_proof`) against a hostile publisher that ends every session right after the proof. The
-//! reconnect layer's handling of the typed wait is covered by the node crate's
-//! `on_session_lost` unit test; a run through `ReconnectingSubscriber::next` itself would need an
-//! ed25519 key in `crates/node` tests (see the report).
+//! The viewer side is the REAL path (`MoqSubscribeNode`, `RenewingSubscription`, real QUIC, real
+//! `present_proof`) against a hostile publisher that ends every session right after the proof.
+//! `ReconnectingSubscriber::next` itself is covered by unit tests in the node crate; a run through
+//! it here would need an ed25519 dev-dependency in `crates/node` (not added; see the report).
 
 mod support;
 
+use bytes::Bytes;
 use holochain_moq_protocol::SessionId;
 use holochain_moq_realtime::{
-    is_admission_refused, is_transport_lost, signer_budget_wait, MoqSubscribeNode,
-    SubscribeTransport, Subscription,
+    admission::{inject_signer_grants_for_tests, reset_signer_budget_for_tests},
+    is_admission_refused, is_transport_lost, signer_budget_wait, AccessControl, AccessPolicy,
+    AdmissionRenewalFailed, MoqLivePublication, MoqSubscribeNode, Publication, RenewalPolicy,
+    RenewingSubscription, SubscribeTransport, Subscription,
 };
 use std::{
     sync::atomic::Ordering,
@@ -21,9 +24,31 @@ use std::{
 };
 use support::*;
 
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn sid() -> SessionId {
+    SessionId(uuid::Uuid::new_v4())
+}
+
+fn viewer(
+    addr: std::net::SocketAddr,
+    pin: holochain_moq_protocol::TransportIdentity,
+    session: SessionId,
+    id: holochain_moq_realtime::AdmissionIdentity,
+) -> MoqSubscribeNode {
+    MoqSubscribeNode::new_with_pinned_identity(
+        format!("https://{addr}").parse().unwrap(),
+        "alice",
+        pin,
+    )
+    .unwrap()
+    .with_admission_proof(session, id)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hostile_publisher_cannot_make_the_signer_run_more_than_the_budget_whatever_the_close() {
-    holochain_moq_realtime::admission::reset_signer_budget_for_tests();
+    let _g = LOCK.lock().await;
+    reset_signer_budget_for_tests();
     let (bk, bob) = keypair_strict(2);
     for (name, end) in [
         (
@@ -45,19 +70,14 @@ async fn a_hostile_publisher_cannot_make_the_signer_run_more_than_the_budget_wha
         ("code 0", HostileEnd::Close(0, "")),
         ("dropped connection", HostileEnd::Drop),
     ] {
+        reset_signer_budget_for_tests();
         let hostile = HostilePublisher::spawn(end);
-        let session = SessionId(uuid::Uuid::new_v4());
+        let session = sid();
         let (id, calls) = counting_identity(bk.clone(), bob.clone());
         let started = Instant::now();
         let (mut signed, mut throttled) = (0usize, 0usize);
         for attempt in 0..30 {
-            let mut node = MoqSubscribeNode::new_with_pinned_identity(
-                format!("https://{}", hostile.addr).parse().unwrap(),
-                "alice",
-                hostile.identity,
-            )
-            .unwrap()
-            .with_admission_proof(session, id.clone());
+            let mut node = viewer(hostile.addr, hostile.identity, session, id.clone());
             node.connect().await.unwrap();
             let mut sub = node.subscribe("t").await.unwrap();
             let err = tokio::time::timeout(Duration::from_secs(8), sub.recv())
@@ -80,91 +100,277 @@ async fn a_hostile_publisher_cannot_make_the_signer_run_more_than_the_budget_wha
                 None => signed += 1,
             }
         }
-        let n = calls.load(Ordering::SeqCst);
         assert_eq!(
-            n,
+            calls.load(Ordering::SeqCst),
             8,
-            "{name}: the signer ran exactly the budget (8) in 30 attempts / {:?}",
-            started.elapsed()
+            "{name}: signer ran exactly the budget"
         );
-        assert_eq!(signed, 8, "{name}");
-        assert_eq!(
-            throttled, 22,
-            "{name}: every later attempt got the typed wait without signing"
-        );
-        assert_eq!(
-            hostile.proofs_seen.load(Ordering::SeqCst),
-            8,
-            "{name}: only the 8 signed proofs ever reached the publisher"
-        );
+        assert_eq!((signed, throttled), (8, 22), "{name}");
+        // The publisher can only have SEEN proofs that were signed; it may miss the last one when
+        // the viewer's session ended first (observed once in about 20 runs), so this is `<=`; the
+        // exact bound is the signer count above.
+        assert!(hostile.proofs_seen.load(Ordering::SeqCst) <= 8, "{name}");
         assert!(
             started.elapsed() < Duration::from_secs(40),
-            "{name}: no busy waiting or stalls"
+            "{name}: took {:?}",
+            started.elapsed()
         );
     }
 }
 
+/// H1: a hostile publisher presents a NEW certificate on every connection for the same session
+/// (a new `HostilePublisher` each time, i.e. a new pin; a relay pin differs from the direct pin in
+/// the same way). The session-level window still caps the signer at 8 within the minute.
 #[tokio::test(flavor = "multi_thread")]
-async fn cancellation_wins_over_a_budget_wait_and_a_second_publisher_has_its_own_budget() {
-    holochain_moq_realtime::admission::reset_signer_budget_for_tests();
-    let (bk, bob) = keypair_strict(3);
-    let hostile = HostilePublisher::spawn(HostileEnd::Close(0, ""));
-    let session = SessionId(uuid::Uuid::new_v4());
-    let (id, calls) = counting_identity(bk.clone(), bob.clone());
-    for _ in 0..8 {
-        let mut node = MoqSubscribeNode::new_with_pinned_identity(
-            format!("https://{}", hostile.addr).parse().unwrap(),
-            "alice",
-            hostile.identity,
-        )
-        .unwrap()
-        .with_admission_proof(session, id.clone());
+async fn a_publisher_rotating_its_certificate_per_connection_gets_no_fresh_budget() {
+    let _g = LOCK.lock().await;
+    reset_signer_budget_for_tests();
+    let (bk, bob) = keypair_strict(2);
+    let session = sid();
+    let (id, calls) = counting_identity(bk, bob);
+    let started = Instant::now();
+    let mut pins = std::collections::HashSet::new();
+    let mut throttled = 0;
+    for _ in 0..30 {
+        let hostile = HostilePublisher::spawn(HostileEnd::Close(0, ""));
+        pins.insert(hostile.identity.fingerprint);
+        let mut node = viewer(hostile.addr, hostile.identity, session, id.clone());
         node.connect().await.unwrap();
         let mut sub = node.subscribe("t").await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(8), sub.recv()).await;
+        let err = tokio::time::timeout(Duration::from_secs(8), sub.recv())
+            .await
+            .unwrap()
+            .expect_err("never serves media");
+        if signer_budget_wait(&err).is_some() {
+            throttled += 1;
+        }
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 8);
-    // Exhausted: a cancel is honoured at once (the typed wait is immediate anyway, never a sleep).
-    let mut node = MoqSubscribeNode::new_with_pinned_identity(
-        format!("https://{}", hostile.addr).parse().unwrap(),
-        "alice",
-        hostile.identity,
-    )
-    .unwrap()
-    .with_admission_proof(session, id.clone());
-    node.connect().await.unwrap();
-    let t0 = Instant::now();
-    let mut sub = node
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(pins.len(), 30, "a new certificate on every connection");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        8,
+        "at most the session budget, despite 30 pins"
+    );
+    assert_eq!(throttled, 22);
+}
+
+/// L4: cancellation really wins over a WAIT. Two connections of one (pin, session): the second's
+/// signing slot is spaced 100 ms behind the first, and a cancel at 5 ms ends it BEFORE the signer
+/// is called (the signer count stays at the first's one call).
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_wins_over_the_signing_wait() {
+    let _g = LOCK.lock().await;
+    reset_signer_budget_for_tests();
+    let (bk, bob) = keypair_strict(3);
+    let hostile = HostilePublisher::spawn(HostileEnd::Close(0, ""));
+    let session = sid();
+    let (id, calls) = counting_identity(bk, bob);
+    let mut a = viewer(hostile.addr, hostile.identity, session, id.clone());
+    let mut b = viewer(hostile.addr, hostile.identity, session, id);
+    a.connect().await.unwrap();
+    b.connect().await.unwrap();
+    let mut sa = a.subscribe("t").await.unwrap();
+    let mut sb = b
         .subscribe_with_cancel("t", async {
             tokio::time::sleep(Duration::from_millis(5)).await
         })
         .await
         .unwrap();
-    let err = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+    let t0 = Instant::now();
+    let eb = tokio::time::timeout(Duration::from_secs(3), sb.recv())
         .await
         .unwrap()
         .unwrap_err();
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(
+        t0.elapsed() < Duration::from_millis(90),
+        "cancel ended the wait early: {:?}",
+        t0.elapsed()
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(3), sa.recv()).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        8,
-        "no signature while exhausted: {err:#}"
+        1,
+        "the cancelled one never signed: {eb:#}"
     );
-    // Another publisher (another certificate) for the same session is a different key.
-    let other = HostilePublisher::spawn(HostileEnd::Close(0, ""));
-    let mut node = MoqSubscribeNode::new_with_pinned_identity(
-        format!("https://{}", other.addr).parse().unwrap(),
-        "alice",
-        other.identity,
+}
+
+// ---- RenewingSubscription under exhaustion (PRODUCTION budget, history injected) ---------------
+
+struct Pub {
+    addr: std::net::SocketAddr,
+    pin: holochain_moq_protocol::TransportIdentity,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn publisher(
+    session: SessionId,
+    alice: &str,
+    bob: &holochain_moq_protocol::AgentPubKeyB64,
+    age: Duration,
+) -> Pub {
+    let dir = temp_dir("nf36c");
+    let (cert, key, pin) =
+        holochain_moq_realtime::certs::generate_localhost_cert_with_identity(&dir).unwrap();
+    let access = AccessControl::new(
+        session,
+        alice.to_string(),
+        AccessPolicy::private([bob.clone()]),
     )
-    .unwrap()
-    .with_admission_proof(session, id);
-    node.connect().await.unwrap();
-    let mut sub = node.subscribe("t").await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(8), sub.recv()).await;
+    .with_max_admission_age(age);
+    let mut publication = MoqLivePublication::bind_with_access_control(
+        "127.0.0.1:0".parse().unwrap(),
+        &cert,
+        &key,
+        "alice",
+        "t",
+        Default::default(),
+        access,
+    )
+    .unwrap();
+    let addr = publication.local_addr();
+    let task = tokio::spawn(async move {
+        let mut i = 0u64;
+        loop {
+            let _ = publication.send(Bytes::from(format!("media-{i}"))).await;
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    Pub { addr, pin, task }
+}
+
+fn policy(age: Duration, max_wait: Duration) -> RenewalPolicy {
+    RenewalPolicy {
+        renew_fraction: 0.5,
+        jitter_fraction: 0.0,
+        backoff_initial: Duration::from_millis(100),
+        backoff_max: Duration::from_millis(400),
+        max_budget_wait: max_wait,
+        ..RenewalPolicy::new(age)
+    }
+    .validated()
+}
+
+/// L1 (a): the hourly session budget is exhausted (retry_after ~ 1 h, beyond `max_budget_wait`):
+/// the old connection keeps serving until expiry, no renewal attempt signs (the signer count stays
+/// at the single initial call), nothing fails before expiry, and at expiry it fails closed with
+/// `AdmissionRenewalFailed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exhausted_budget_never_fails_before_expiry_signs_nothing_and_then_fails_closed() {
+    let _g = LOCK.lock().await;
+    reset_signer_budget_for_tests();
+    let age = Duration::from_millis(1800);
+    let session = sid();
+    let (_ak, alice) = keypair_strict(1);
+    let (bk, bob) = keypair_strict(2);
+    let p = publisher(session, &alice, &bob, age);
+    let (id, calls) = counting_identity(bk, bob);
+    let (addr, pin) = (p.addr, p.pin);
+    let t0 = Instant::now();
+    let mut sub = RenewingSubscription::start(
+        move || {
+            let id = id.clone();
+            Box::pin(async move {
+                let mut n = viewer(addr, pin, session, id);
+                n.connect().await?;
+                n.subscribe("t").await
+            })
+        },
+        policy(age, Duration::from_secs(90)),
+    )
+    .await
+    .unwrap();
+    // The first object proves the first connection was admitted (its signature is counted).
+    assert!(sub.recv().await.unwrap().is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    inject_signer_grants_for_tests(session, 120, Duration::ZERO); // short AND hourly caps full
+    let err = loop {
+        match tokio::time::timeout(Duration::from_secs(8), sub.recv()).await {
+            Ok(Ok(Some(_))) => assert!(
+                t0.elapsed() < age + Duration::from_millis(700),
+                "served past expiry"
+            ),
+            Ok(Ok(None)) => panic!("clean end"),
+            Ok(Err(e)) => break e,
+            Err(_) => panic!("never failed closed"),
+        }
+    };
+    assert!(
+        t0.elapsed() >= age - Duration::from_millis(400),
+        "failed BEFORE expiry: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        err.chain()
+            .any(|c| c.downcast_ref::<AdmissionRenewalFailed>().is_some()),
+        "{err:#}"
+    );
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        9,
-        "a different publisher has its own budget"
+        1,
+        "no signer call while exhausted"
     );
+    assert!(
+        sub.renewal_attempts() <= 3,
+        "attempts stay within max_attempts_per_window"
+    );
+    p.task.abort();
+}
+
+/// L1 (b): the budget frees up SHORTLY after expiry (8 grants taken 57 s ago): the old connection
+/// serves until expiry, no failure is counted while waiting, the attempt after the wait signs once
+/// and swaps, and the subscription keeps delivering (the budget wait is not discarded at expiry).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_budget_wait_spanning_expiry_is_waited_out_not_failed() {
+    let _g = LOCK.lock().await;
+    reset_signer_budget_for_tests();
+    let age = Duration::from_millis(1500);
+    let session = sid();
+    let (_ak, alice) = keypair_strict(1);
+    let (bk, bob) = keypair_strict(2);
+    let p = publisher(session, &alice, &bob, age);
+    let (id, calls) = counting_identity(bk, bob);
+    let (addr, pin) = (p.addr, p.pin);
+    let mut sub = RenewingSubscription::start(
+        move || {
+            let id = id.clone();
+            Box::pin(async move {
+                let mut n = viewer(addr, pin, session, id);
+                n.connect().await?;
+                n.subscribe("t").await
+            })
+        },
+        policy(age, Duration::from_secs(90)),
+    )
+    .await
+    .unwrap();
+    assert!(sub.recv().await.unwrap().is_some());
+    // 8 grants 57 s ago: the short window frees up in about 3 s (after the 1.5 s expiry).
+    inject_signer_grants_for_tests(session, 8, Duration::from_secs(57));
+    let t0 = Instant::now();
+    let mut swapped = false;
+    while t0.elapsed() < Duration::from_secs(9) && !swapped {
+        match tokio::time::timeout(Duration::from_secs(8), sub.recv()).await {
+            Ok(Ok(Some(_))) => swapped = sub.swaps() >= 1,
+            Ok(Ok(None)) => panic!("clean end"),
+            Ok(Err(e)) => {
+                // Between expiry and the budget freeing up the old connection is gone: the
+                // subscription may only be waiting, never failed.
+                panic!("failed instead of waiting out a short budget wait: {e:#}")
+            }
+            Err(_) => panic!("stalled"),
+        }
+    }
+    assert!(swapped, "the renewal happened once the budget allowed it");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "exactly one more signature, taken after the wait"
+    );
+    p.task.abort();
 }

@@ -1262,13 +1262,16 @@ async fn cancelled_setup_failed_and_clean_end_are_distinct_latched_outcomes() {
     }
 }
 
-/// M-2 (c), INTEGRATION CHECK over real QUIC (not the proof of the fix): a client makes chained
-/// renewals from ONE source and never drops a predecessor; all links are admitted (the reserve
-/// exemption works) and, WITHOUT any server-side eviction (Sprint 3.6), every link ends only by the
-/// natural 0x4145 expiry at its age. Pool 16 (reserve line 14), 12 other-agent viewers held from
-/// the same source.
+/// M-2 / M2, INTEGRATION CHECK over real QUIC: a client makes chained renewals from ONE source and
+/// never drops a predecessor. WITHOUT any server-side eviction (Sprint 3.6) every admitted link
+/// ends only by the natural 0x4145 expiry, and the renewals inside the first-session reserve are
+/// limited to `RESERVE_RENEWALS_PER_SOURCE` (2) at once per source: a further link is refused
+/// 0x4146 (counted in `refused_admitted_reserve`), so an agent cannot drain the reserve. Pool 16
+/// (reserve line 14), 12 other-agent viewers held from the same source. (The unit test
+/// `m2_reserve_renewals_are_capped_per_source_and_need_an_open_session` also proves that a
+/// newcomer from another /24 is still admitted: all loopback is one /24 here.)
 #[tokio::test(flavor = "multi_thread")]
-async fn chained_renewals_that_are_never_dropped_are_all_admitted_and_expire_naturally() {
+async fn chained_renewals_in_the_reserve_never_take_more_than_k_slots_and_expire_naturally() {
     let age = Duration::from_millis(1600);
     let session = sid();
     let (_ak, alice) = keypair(1);
@@ -1326,18 +1329,28 @@ async fn chained_renewals_that_are_never_dropped_are_all_admitted_and_expire_nat
     // The chain: each link is made when the previous one is in its renewal phase, and NOTHING is
     // ever dropped by the client.
     let mut chain = Vec::new();
+    let mut refused = 0;
     for i in 0..5 {
         if i > 0 {
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
         let mut s = try_join(addr, pin, session, Some(identity(bk.clone(), bob.clone())))
             .await
-            .unwrap_or_else(|e| panic!("link {i} refused: {e:#}"));
-        assert!(is_media(
-            &timeout(T, s.recv()).await.unwrap().unwrap().unwrap()
-        ));
-        chain.push(s);
+            .unwrap_or_else(|e| panic!("link {i} join failed: {e:#}"));
+        match timeout(T, s.recv()).await.unwrap() {
+            Ok(Some(o)) => {
+                assert!(is_media(&o));
+                chain.push(s);
+            }
+            Ok(None) => panic!("link {i}: clean end"),
+            Err(e) => {
+                assert_eq!(retryable_admission_code(&e), Some(0x4146), "link {i}: {e:#}");
+                refused += 1;
+            }
+        }
     }
+    assert!(chain.len() >= 3, "the first links are admitted: {}", chain.len());
+    assert!(refused >= 1, "K reserve renewals per source are enforced");
     // Natural expiry (no eviction) ends the links: at most the last two are still registered, so
     // the pool holds 12 + at most 2, never the whole chain.
     wait_until("links expired naturally", || {
@@ -1354,8 +1367,9 @@ async fn chained_renewals_that_are_never_dropped_are_all_admitted_and_expire_nat
         "chain peak {} (12 held + at most 3 bob links at once)",
         access.peak_admitted()
     );
-    // Every link but the last ended with the natural 0x4145 at its age, none was left open.
-    for (i, s) in chain.iter_mut().enumerate().take(4) {
+    // Every admitted link but the last ended with the natural 0x4145 at its age.
+    let n = chain.len();
+    for (i, s) in chain.iter_mut().enumerate().take(n - 1) {
         let err = loop {
             match timeout(Duration::from_secs(4), s.recv()).await {
                 Ok(Ok(Some(_))) => {}
@@ -1375,8 +1389,8 @@ async fn chained_renewals_that_are_never_dropped_are_all_admitted_and_expire_nat
             .transport_counters()
             .refused_admitted_reserve
             .load(Ordering::Relaxed),
-        0,
-        "every link was a genuine renewal"
+        refused as u64,
+        "each refused link was a reserve refusal"
     );
     drop(held);
     drop(chain);
@@ -1386,10 +1400,12 @@ async fn chained_renewals_that_are_never_dropped_are_all_admitted_and_expire_nat
 // ---- Sprint 3.6: no eviction, long-running A/V, conductor unavailability ---------------------
 
 /// OWNER DECISION: two independent tabs (two connections, same agent, same source, same
-/// publication) never close each other. Tab B arrives while tab A is past its renewal phase (the
+/// publication) never close each other. NOTE: the age here (2 s) is shorter than the old 30 s
+/// predecessor grace, so THIS test could not have failed under the old eviction; the
+/// eviction-sensitive proof is the paused-time `access::scope_tests` (default 15-minute age). Tab B arrives while tab A is past its renewal phase (the
 /// server cannot tell it from A's renewal); neither is closed before its OWN natural expiry.
 #[tokio::test(flavor = "multi_thread")]
-async fn two_tabs_of_one_agent_never_close_each_other_before_natural_expiry() {
+async fn two_tabs_in_real_quic_with_a_short_age_are_each_closed_only_at_their_own_expiry() {
     let age = Duration::from_millis(2000);
     let session = sid();
     let (_ak, alice) = keypair(1);
@@ -1436,12 +1452,15 @@ async fn two_tabs_of_one_agent_never_close_each_other_before_natural_expiry() {
     p.finish().await;
 }
 
-/// A watch (audio + video publications sharing ONE registry) renewing over many cycles: each
-/// connection signs exactly once (one signer call per swap, no failed attempts), the registry
+/// A watch (audio + video publications sharing ONE registry) renewing over many cycles. This suite
+/// runs with the signer budget RELAXED and counts CONNECTION ATTEMPTS (each runs `present_proof`
+/// once, so one attempt is one signature; the signer itself is not wrapped here): one connection
+/// per swap and no failed attempts. The production-budget signer behaviour is in
+/// `nf_36c_signer_budget.rs`. The registry
 /// never holds more than old + new per connection, there is no media gap above the stated bound,
 /// tasks do not grow, and one set_policy revocation then ends BOTH tracks.
 #[tokio::test(flavor = "multi_thread")]
-async fn long_running_audio_and_video_renewal_signs_once_per_cycle_without_gaps_or_leaks() {
+async fn long_running_audio_and_video_renewal_makes_one_connection_per_cycle_without_gaps_or_leaks() {
     let age = Duration::from_millis(900);
     let session = sid();
     let (_ak, alice) = keypair(1);

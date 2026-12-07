@@ -230,13 +230,17 @@ these figures are debug-build numbers.
 * **L-4 budget defaults.** The per-subscription budget is now 64 MiB / 20 000 objects (equal to the per-group ceilings,
   was 128 MiB / 40 000). Basis: the earlier MEASURED worst cases - about 2.4 x the payload for big objects (64 MiB ->
   about 150 MiB) and about 2.2 KiB per small object (20 000 -> about 44 MiB). Not re-measured for the concurrent reader.
-* **M-2 renewal exemption (Sprint 3.6 revision).** The server NO LONGER closes a replaced "predecessor" (owner decision:
+* **M-2 renewal exemption (Sprint 3.6 revision 2).** The server NO LONGER closes a replaced "predecessor" (owner decision:
   two independent tabs must never terminate one another). `consumed_by` remains as ACCOUNTING only: each old session grants
-  at most one overlap or reserve exemption. Bounds without eviction: never more than 2 x the per-agent cap per agent; the
-  first-session reserve exemption is per old session and still bounded by the aggregate reserve cap; every session dies at its
-  natural `0x4145` age, so a cohort cannot hold anything past its age. Worst case with two tabs in one scope: tab B consumes
-  tab A's exemption and A's renewal is refused near the cap or reserve line; that degrades to break-before-make for A, never a
-  close (tests `access::scope_tests`). Authenticated naming of the replaced connection is a PROPOSAL (`RENEWAL-PREDECESSOR-PROPOSAL.md`).
+  at most one overlap or reserve exemption; never more than 2 x the per-agent cap per agent; every session dies at its
+  natural `0x4145` age. Because nothing is evicted, renewals could drain the first-session reserve, so in the transport
+  limiter (`quic_transport.rs`) a renewal inside the reserve region is exempt ONLY while the source holds an OPEN admitted
+  session, at most `RESERVE_RENEWALS_PER_SOURCE` = 2 at once per source, and the renewals inside the reserve of one /24 (/48)
+  count against the aggregate reserve cap (4). A newcomer from another block is still admitted (test
+  `m2_reserve_renewals_are_capped_per_source_and_need_an_open_session`). Worst case with two tabs in one scope: tab B
+  consumes tab A's exemption and A's renewal is refused near the cap or reserve line; that is a refusal of the renewal,
+  not a close, and it can be SUSTAINED (A keeps its old connection until its natural expiry, then must reconnect
+  break-before-make, and can be refused again while the pool stays at the reserve line), not only a short gap.
 * **L-2.** The registry compares sources exactly like the limiter (`SourceKey`: IPv4-mapped IPv6 is IPv4, IPv6 by /64).
 * **Aggregate reserve cap trade-off (accepted).** The reserve admits a newcomer only if its /24 or /48 holds fewer than
   4 admitted sessions. Behind CGNAT, or inside one large organisation sharing a /24, a legitimate NEW user can therefore
@@ -265,10 +269,7 @@ these figures are debug-build numbers.
   delivering. Tests: burst of 300 finished subgroups, stalled front plus 200 healthy groups, and the hostile pattern.
 * **L-a/L-d (superseded by Sprint 3.6).** The server no longer closes a "predecessor" at all (owner decision: two tabs
   must never terminate one another); the close deadline machinery was removed. `consumed_by` is accounting only.
-* **L-b / signer bound (Sprint 3.6).** The enforceable bound is the sliding-window signer budget in `present_proof`:
-  8 signatures per 60 s and 60 per hour per (publisher certificate, session), process-wide, across `establish`
-  retries, reconnects and renewals. MEASURED: `nf_36c_signer_budget` (a hostile publisher ending each session right
-  after the proof with each close code or a dropped connection: the signer ran exactly 8 times in 30 attempts).
+* **L-b / signer bound (Sprint 3.6, revised).** The enforced bound is the signer budget in `present_proof`: three sliding windows that must all have room - per SESSION id (8 per 60 s, 120 per hour; the key a publisher cannot rotate), per (publisher certificate, session) (8 and 60; additional) and process-wide (64 and 600). Sized for at most 4 audio+video watches (8 connections, 2 pins) and a minimum supported age of 5 minutes. A hostile publisher that presents a NEW certificate per connection gets no fresh budget (MEASURED, nf_36c_signer_budget: 8 signatures in 30 attempts under 60 s). Limits: it is not a security boundary against a caller that signs directly; there is no per-subscriber fair share, so one reload loop in a process can use up the session budget and make other viewers of the same stream wait (bounded: each waits at most `max_budget_wait` and then fails visibly); the budget is per process. It covers `establish` retries, reconnects and renewals. MEASURED: `nf_36c_signer_budget` (each close code, a dropped connection and 30 rotated certificates: 8 signatures).
   The 100 ms spacing is a burst smoother, NOT a bound (it is not a security boundary and is keyed per pin and session).
   The older per-minute figures (about 7 in the first minute; 5-6 per minute for a 10 s hold; 14-16 mixed; 25-30 with
   `establish`) are UNMEASURED ESTIMATES of the redial gate alone, retained only for context.

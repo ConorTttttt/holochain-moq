@@ -795,7 +795,14 @@ struct LimiterState {
     admitted_by_source: HashMap<SourceKey, usize>,
     admitted_by_v6_48: HashMap<Prefix48, usize>,
     admitted_by_v4_24: HashMap<[u8; 3], usize>,
+    /// Renewals admitted INSIDE the first-session reserve, per source (M2): each is exempt from the
+    /// reserve only while it replaces an open same-source session, at most
+    /// [`RESERVE_RENEWALS_PER_SOURCE`] at once, and they count against the aggregate cap per block.
+    reserve_renewals_by_source: HashMap<SourceKey, usize>,
 }
+
+/// Most renewal admissions one source may hold inside the first-session reserve at once.
+pub const RESERVE_RENEWALS_PER_SOURCE: usize = 2;
 
 /// A cloneable owned view of an endpoint's [`TransportCounters`].
 #[derive(Clone)]
@@ -1031,20 +1038,49 @@ impl PreAdmissionPermit {
         let reserve = limiter.limits.max_admitted_sessions
             * limiter.limits.admitted_first_session_reserve_permille
             / 1000;
-        if !renewal && s.admitted >= limiter.limits.max_admitted_sessions.saturating_sub(reserve) {
-            let aggregate = match (key.prefix24(), p48) {
-                (Some(p), _) => s.admitted_by_v4_24.get(&p).copied().unwrap_or(0),
-                (None, Some(p)) => s.admitted_by_v6_48.get(&p).copied().unwrap_or(0),
-                (None, None) => 0,
-            };
-            if s.admitted_by_source.contains_key(&key)
-                || aggregate >= limiter.limits.admitted_reserve_aggregate_cap
-            {
-                limiter
-                    .counters
-                    .refused_admitted_reserve
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(Overload);
+        let mut reserve_renewal = false;
+        if s.admitted >= limiter.limits.max_admitted_sessions.saturating_sub(reserve) {
+            if renewal {
+                // A renewal is exempt from the reserve only while it replaces an OPEN session of
+                // the same source, at most K per source, and within the aggregate cap per block.
+                let block_renewals: usize = s
+                    .reserve_renewals_by_source
+                    .iter()
+                    .filter(|(k, _)| {
+                        (key.prefix24().is_some() && k.prefix24() == key.prefix24())
+                            || (key.prefix24().is_none()
+                                && p48.is_some()
+                                && k.prefix48() == p48)
+                    })
+                    .map(|(_, n)| *n)
+                    .sum();
+                if !s.admitted_by_source.contains_key(&key)
+                    || s.reserve_renewals_by_source.get(&key).copied().unwrap_or(0)
+                        >= RESERVE_RENEWALS_PER_SOURCE
+                    || block_renewals >= limiter.limits.admitted_reserve_aggregate_cap
+                {
+                    limiter
+                        .counters
+                        .refused_admitted_reserve
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(Overload);
+                }
+                reserve_renewal = true;
+            } else {
+                let aggregate = match (key.prefix24(), p48) {
+                    (Some(p), _) => s.admitted_by_v4_24.get(&p).copied().unwrap_or(0),
+                    (None, Some(p)) => s.admitted_by_v6_48.get(&p).copied().unwrap_or(0),
+                    (None, None) => 0,
+                };
+                if s.admitted_by_source.contains_key(&key)
+                    || aggregate >= limiter.limits.admitted_reserve_aggregate_cap
+                {
+                    limiter
+                        .counters
+                        .refused_admitted_reserve
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(Overload);
+                }
             }
         }
         if let Some(p) = key.prefix24() {
@@ -1085,8 +1121,15 @@ impl PreAdmissionPermit {
         }
         s.admitted += 1;
         *s.admitted_by_source.entry(key).or_insert(0) += 1;
+        if reserve_renewal {
+            *s.reserve_renewals_by_source.entry(key).or_insert(0) += 1;
+        }
         drop(s);
-        Ok(AdmittedPermit { limiter, key })
+        Ok(AdmittedPermit {
+            limiter,
+            key,
+            reserve_renewal,
+        })
     }
 }
 
@@ -1116,11 +1159,20 @@ impl Drop for PreAdmissionPermit {
 pub struct AdmittedPermit {
     limiter: Arc<Limiter>,
     key: SourceKey,
+    reserve_renewal: bool,
 }
 impl Drop for AdmittedPermit {
     fn drop(&mut self) {
         let mut s = self.limiter.state.lock().unwrap();
         s.admitted = s.admitted.saturating_sub(1);
+        if self.reserve_renewal {
+            if let Some(n) = s.reserve_renewals_by_source.get_mut(&self.key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    s.reserve_renewals_by_source.remove(&self.key);
+                }
+            }
+        }
         if let Some(n) = s.admitted_by_source.get_mut(&self.key) {
             *n = n.saturating_sub(1);
             if *n == 0 {
@@ -3473,6 +3525,40 @@ mod tests {
             held.push(admit(&format!("2001:db8:{block:x}::1")).ok().unwrap());
         }
         assert!(admit("2001:db8:30::1").is_err(), "pool genuinely full");
+    }
+
+    /// M2: inside the reserve, one source's renewals are limited to K at once, need an open
+    /// same-source session, and a newcomer from another /24 is still admitted.
+    #[test]
+    fn m2_reserve_renewals_are_capped_per_source_and_need_an_open_session() {
+        let l = Limiter::new(PreAdmissionLimits {
+            max_admitted_sessions: 32,
+            max_admitted_per_source: 100,
+            max_admitted_per_v4_24: 100,
+            admitted_reserve_aggregate_cap: 4,
+            max_per_source: 100,
+            max_preadmission_sessions: 200,
+            ..Default::default()
+        });
+        let ip: IpAddr = "10.9.9.9".parse().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..28 {
+            held.push(l.try_pre(ip).ok().unwrap().admit().ok().unwrap());
+        }
+        let mut renewed = 0;
+        for _ in 0..10 {
+            if let Ok(Ok(p)) = l.try_pre(ip).map(|p| p.admit_renewal()) {
+                held.push(p);
+                renewed += 1;
+            }
+        }
+        assert_eq!(renewed, RESERVE_RENEWALS_PER_SOURCE, "K reserve renewals per source");
+        // A renewal from a source with NO open session is no exemption at all.
+        let stranger: IpAddr = "10.6.6.6".parse().unwrap();
+        assert!(l.try_pre(stranger).ok().unwrap().admit_renewal().is_err());
+        // A newcomer from another /24 is still admitted.
+        let newcomer: IpAddr = "10.7.7.7".parse().unwrap();
+        assert!(l.try_pre(newcomer).ok().unwrap().admit().is_ok());
     }
 
     #[test]

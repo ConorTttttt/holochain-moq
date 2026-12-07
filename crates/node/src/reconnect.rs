@@ -39,8 +39,9 @@ use crate::{directory::PeerDirectory, error::NodeError, node::AdmissionProof, no
 use bytes::Bytes;
 use holochain_moq_protocol::{AgentPubKeyB64, Stream};
 use holochain_moq_realtime::{
-    is_transport_lost, retryable_admission_code, signer_budget_wait, transport::Subscription, MoqSubscribeNode,
-    MoqSubscription, SubscriptionStats, TransportPath, ADMISSION_EXPIRED_CODE,
+    is_transport_lost, retryable_admission_code, signer_budget_peek, signer_budget_wait,
+    transport::Subscription, MoqSubscribeNode, MoqSubscription, SubscriptionStats, TransportPath,
+    ADMISSION_EXPIRED_CODE,
 };
 use std::{sync::Arc, time::Duration};
 use thiserror::Error;
@@ -149,24 +150,26 @@ pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
 /// application-side zome call).
 ///
 /// THE BOUND on signer calls is NOT this gate: it is the signer budget inside
-/// `holochain_moq_realtime::admission::present_proof` (at most 8 signatures per 60 s and 60 per
-/// hour per (publisher certificate, session), process-wide, covering `establish` retries,
-/// reconnects and renewals). When it is exhausted `present_proof` returns a typed retryable
-/// `SignerBudgetExhausted { retry_after }` WITHOUT calling the signer, and `on_session_lost`
-/// answers `SessionLoss::Wait`: sleep, then redial, with the gate untouched and no failed
-/// admission counted.
+/// `holochain_moq_realtime::admission::present_proof` (three sliding windows that must all have
+/// room: per session id 8 per 60 s and 120 per hour, per (publisher certificate, session) 8 and 60,
+/// process-wide 64 and 600), covering `establish` retries, reconnects and renewals. A publisher
+/// that rotates its certificate gets no fresh budget (the session window does not depend on it).
+/// When exhausted `present_proof` returns a typed retryable `SignerBudgetExhausted { retry_after }`
+/// WITHOUT calling the signer; `on_session_lost` answers `SessionLoss::Wait`: wait (visible through
+/// `budget_throttle()`), redial, gate untouched, no failed admission counted. A wait longer than
+/// `max_budget_wait` (default 90 s) ends in `ReconnectError::Subscription(SignerBudgetExhausted)`
+/// and the `Failed` state. The session-level budget is also checked BEFORE dialling; the per-pin
+/// window is only known after the dial (open limitation).
 ///
 /// This gate only spaces redials after admission-coded closes. Per-minute figures below are
-/// UNMEASURED ESTIMATES of the gate alone (no test asserts them; the budget makes them moot):
-/// * kill every session at once: about 7 in the first minute, then about one per minute
-///   (ESTIMATE; the backoff schedule 1,2,4,.. s);
-/// * hold each session 10 s then close plainly: about 5-6 per minute (ESTIMATE);
-/// * mixed strategies and `establish` retries could exceed that (ESTIMATE, no figure claimed).
+/// UNMEASURED ESTIMATES of the gate alone (no test asserts them; the budget makes them moot).
+/// * kill every session at once: about 7 in the first minute, then about one per minute (ESTIMATE);
+/// * hold each session 10 s then close plainly: about 5-6 per minute (ESTIMATE).
 ///
 /// MEASURED (`crates/realtime/tests/nf_36c_signer_budget.rs`): against a hostile publisher that
-/// ends every session right after the proof (each close code and a dropped connection) the signer
-/// ran exactly 8 times in 30 attempts. The 100 ms spacing in `present_proof` is a burst smoother,
-/// not a bound.
+/// ends every session right after the proof (each close code, a dropped connection, and a NEW
+/// certificate per connection) the signer ran exactly 8 times in 30 attempts. The 100 ms spacing
+/// in `present_proof` is a burst smoother, not a bound.
 #[derive(Debug, Default)]
 pub struct AdmissionCloseGate {
     consecutive: u32,
@@ -222,6 +225,15 @@ pub enum ConnectionState {
     ShutDown,
     /// Terminal failure.
     Failed,
+}
+
+/// Why and for how long a reconnect is waiting for the signer budget (visible via
+/// [`ReconnectingSubscriber::budget_throttle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetThrottle {
+    /// How long the current wait lasts, from when it started.
+    pub wait: Duration,
+    pub reason: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +309,14 @@ pub struct ReconnectingSubscriber<D: PeerDirectory> {
     reconnects: u32,
     /// Bounds how fast admission-coded closes (0x4145/0x4146/0x4147) can cause new signatures.
     close_gate: AdmissionCloseGate,
+    /// Longest this subscriber waits for the signer budget (total, per loss) before it fails with
+    /// a typed `SignerBudgetExhausted` (default 90 s, clamped 65 s..=300 s: at least the 60 s signer window plus 5 s).
+    max_budget_wait: Duration,
+    /// A wait that must complete before the next dial; stored here so that dropping a `next()`
+    /// future cannot skip it.
+    resume_at: Option<tokio::time::Instant>,
+    /// `Some` while waiting for the signer budget: additive, the main state stays `Reconnecting`.
+    throttle: watch::Sender<Option<BudgetThrottle>>,
 }
 
 impl<D: PeerDirectory> ReconnectingSubscriber<D> {
@@ -396,6 +416,9 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             state,
             reconnects: 0,
             close_gate: AdmissionCloseGate::default(),
+            max_budget_wait: Duration::from_secs(90),
+            resume_at: None,
+            throttle: watch::channel(None).0,
         };
         match this.establish().await {
             Ok((session, _)) => {
@@ -441,6 +464,18 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
         self.reconnects
     }
 
+    /// Waiting for the signer budget right now (None otherwise). Additive to [`state`].
+    pub fn budget_throttle(&self) -> Option<BudgetThrottle> {
+        *self.throttle.borrow()
+    }
+
+    /// Bound the total wait for the signer budget (clamped 65 s..=300 s; default 90 s). Longer
+    /// waits end in a terminal `Subscription(SignerBudgetExhausted)` error and `Failed` state.
+    pub fn with_max_budget_wait(mut self, d: Duration) -> Self {
+        self.max_budget_wait = d.clamp(Duration::from_secs(65), Duration::from_secs(300));
+        self
+    }
+
     /// Stop for good. Drops the current session; nothing is reconnected.
     ///
     /// Idempotent, and a terminal state is final: if the subscriber already ended
@@ -461,6 +496,12 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
     /// dropped mid-reconnect, the next call resumes reconnecting.
     pub async fn next(&mut self) -> Result<Event, ReconnectError> {
         loop {
+            // A wait from a previous (dropped) call still has to run its course.
+            if let Some(at) = self.resume_at {
+                tokio::time::sleep_until(at).await;
+                self.resume_at = None;
+                self.throttle.send_replace(None);
+            }
             match self.state() {
                 ConnectionState::ShutDown => return Err(ReconnectError::ShutDown),
                 ConnectionState::Completed => return Ok(Event::Completed),
@@ -480,12 +521,25 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                 Err(e) if is_transport_lost(&e) => {
                     // See `on_session_lost`: the signer-amplification gate.
                     match self.on_session_lost(&e, tokio::time::Instant::now()) {
+                        SessionLoss::Wait(delay) if delay > self.max_budget_wait => {
+                            // Visible, typed, terminal: never an invisible long sleep.
+                            tracing::warn!(?delay, "signer budget wait exceeds the limit; failing");
+                            self.session = None;
+                            self.state.send_replace(ConnectionState::Failed);
+                            return Err(ReconnectError::Subscription(e));
+                        }
                         SessionLoss::Wait(delay) | SessionLoss::Gated(delay) => {
                             self.session = None;
                             self.state
                                 .send_replace(ConnectionState::Reconnecting { attempt: 1 });
-                            tokio::time::sleep(delay).await;
-                            return self.reconnect().await;
+                            if signer_budget_wait(&e).is_some() {
+                                self.throttle.send_replace(Some(BudgetThrottle {
+                                    wait: delay,
+                                    reason: "signer budget exhausted",
+                                }));
+                            }
+                            self.resume_at = Some(tokio::time::Instant::now() + delay);
+                            continue; // the top of the loop waits, then reconnects
                         }
                         SessionLoss::GiveUp => {
                             tracing::warn!("admission closes recur too fast; giving up");
@@ -536,7 +590,38 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
         }
     }
 
+    /// L3: do not dial while the session-level signer budget is exhausted (it would dial, take a
+    /// pre-admission slot and then be refused at `present_proof`). Bounded by `max_budget_wait` in
+    /// total; on overrun this fails with a typed `SignerBudgetExhausted`.
+    async fn wait_for_signer_budget(&mut self) -> Result<(), ReconnectError> {
+        let Some((sid, _)) = &self.admission_proof else {
+            return Ok(());
+        };
+        let sid = *sid;
+        let started = tokio::time::Instant::now();
+        while let Some(w) = signer_budget_peek(sid) {
+            if started.elapsed() + w > self.max_budget_wait {
+                self.throttle.send_replace(None);
+                self.state.send_replace(ConnectionState::Failed);
+                return Err(ReconnectError::Subscription(anyhow::Error::new(
+                    holochain_moq_realtime::SignerBudgetExhausted::new(w),
+                )));
+            }
+            self.throttle.send_replace(Some(BudgetThrottle {
+                wait: w,
+                reason: "signer budget exhausted",
+            }));
+            let at = tokio::time::Instant::now() + w;
+            self.resume_at = Some(at);
+            tokio::time::sleep_until(at).await;
+            self.resume_at = None;
+        }
+        self.throttle.send_replace(None);
+        Ok(())
+    }
+
     async fn reconnect(&mut self) -> Result<Event, ReconnectError> {
+        self.wait_for_signer_budget().await?;
         match self.establish().await {
             Ok((session, attempts)) => {
                 self.close_gate.session_started(tokio::time::Instant::now());
@@ -728,6 +813,9 @@ mod tests {
             state,
             reconnects: 0,
             close_gate: AdmissionCloseGate::default(),
+            max_budget_wait: Duration::from_secs(90),
+            resume_at: None,
+            throttle: watch::channel(None).0,
         };
         (sub, calls)
     }
@@ -831,7 +919,11 @@ mod tests {
             );
             advance(Duration::from_millis(10)).await;
         }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no signer call");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no signer call"
+        );
         // The gate is untouched: the next real short close is the FIRST gated one (about 1 s).
         sub.close_gate.session_started(Instant::now());
         advance(Duration::from_millis(50)).await;
@@ -840,6 +932,57 @@ mod tests {
             SessionLoss::Gated(d) => assert!(d <= ADMISSION_CLOSE_MIN_DELAY, "{d:?}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// L2: a wait stored in `resume_at` survives a dropped `next()` future: the next call still
+    /// waits out the REST of it before dialling (nothing is dialled early), and the throttle
+    /// information is cleared once the wait is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_next_cannot_skip_a_pending_wait() {
+        use tokio::time::{timeout, Instant};
+        let (mut sub, _calls) = subscriber_with_counting_signer();
+        sub.session = None;
+        let t0 = Instant::now();
+        sub.resume_at = Some(t0 + Duration::from_secs(10));
+        sub.throttle.send_replace(Some(BudgetThrottle {
+            wait: Duration::from_secs(10),
+            reason: "signer budget exhausted",
+        }));
+        assert!(
+            timeout(Duration::from_secs(4), sub.next()).await.is_err(),
+            "still waiting"
+        );
+        assert!(
+            sub.resume_at.is_some(),
+            "the deadline survived the dropped future"
+        );
+        assert!(sub.budget_throttle().is_some());
+        assert!(
+            timeout(Duration::from_secs(5), sub.next()).await.is_err(),
+            "9 s: still waiting"
+        );
+        // The rest of the wait runs out; only then is a dial attempted (it fails: no peers).
+        let r = timeout(Duration::from_secs(5), sub.next())
+            .await
+            .expect("dials after the wait");
+        assert!(r.is_err());
+        assert!(Instant::now() - t0 >= Duration::from_secs(10));
+        assert!(sub.budget_throttle().is_none());
+    }
+
+    #[test]
+    fn the_budget_wait_limit_is_bounded() {
+        let (sub, _c) = subscriber_with_counting_signer();
+        assert_eq!(
+            sub.with_max_budget_wait(Duration::from_secs(100_000))
+                .max_budget_wait,
+            Duration::from_secs(300)
+        );
+        let (sub, _c) = subscriber_with_counting_signer();
+        assert_eq!(
+            sub.with_max_budget_wait(Duration::ZERO).max_budget_wait,
+            Duration::from_secs(65)
+        );
     }
 
     #[tokio::test(start_paused = true)]
