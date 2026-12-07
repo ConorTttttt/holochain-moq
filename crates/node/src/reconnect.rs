@@ -39,7 +39,7 @@ use crate::{directory::PeerDirectory, error::NodeError, node::AdmissionProof, no
 use bytes::Bytes;
 use holochain_moq_protocol::{AgentPubKeyB64, Stream};
 use holochain_moq_realtime::{
-    is_transport_lost, retryable_admission_code, transport::Subscription, MoqSubscribeNode,
+    is_transport_lost, retryable_admission_code, signer_budget_wait, transport::Subscription, MoqSubscribeNode,
     MoqSubscription, SubscriptionStats, TransportPath, ADMISSION_EXPIRED_CODE,
 };
 use std::{sync::Arc, time::Duration};
@@ -121,6 +121,9 @@ fn random_unit() -> f64 {
 /// What [`ReconnectingSubscriber::on_session_lost`] decided.
 #[derive(Debug, PartialEq, Eq)]
 enum SessionLoss {
+    /// The signer budget was exhausted (the signer was not called): wait this long, then redial.
+    /// NOT a failed admission: the backoff gate is untouched and nothing is counted.
+    Wait(Duration),
     /// Redial after this delay (counts a signature).
     Gated(Duration),
     /// Do not redial (an age expiry that recurs within seconds).
@@ -145,20 +148,25 @@ pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
 /// Backoff and recurrence gate for admission-coded closes. Every retry costs a signature (an
 /// application-side zome call).
 ///
-/// HONEST BOUNDS against a hostile publisher (the gate alone does NOT give one number):
-/// * kill every session at once: about 7 signatures in the first minute, then about one per minute;
-/// * hold each session exactly the 10 s healthy threshold and close with a plain code 0, which
-///   resets the backoff each time and takes the ORDINARY (ungated) reconnect path: about 5-6 per
-///   minute IN THAT ONE STRATEGY ONLY (the "1 s pause" in the test models the retry policy's
-///   delay, which can be zero: `RetryPolicy::initial_delay`);
-/// * a MIXED strategy (a 10 s hold followed by several immediate kills, so the backoff keeps
-///   resetting) reaches roughly 14-16 signatures per minute, and the `establish` retries
-///   (`RetryPolicy::max_attempts`, each attempt signs) add up to roughly 25-30 per minute.
+/// THE BOUND on signer calls is NOT this gate: it is the signer budget inside
+/// `holochain_moq_realtime::admission::present_proof` (at most 8 signatures per 60 s and 60 per
+/// hour per (publisher certificate, session), process-wide, covering `establish` retries,
+/// reconnects and renewals). When it is exhausted `present_proof` returns a typed retryable
+/// `SignerBudgetExhausted { retry_after }` WITHOUT calling the signer, and `on_session_lost`
+/// answers `SessionLoss::Wait`: sleep, then redial, with the gate untouched and no failed
+/// admission counted.
 ///
-/// The only HARD ceiling is the per-(publisher, session) signing limiter in
-/// `holochain_moq_realtime::admission::present_proof` (100 ms spacing, i.e. at most 10 per second,
-/// which is a delay not a budget). RECOMMENDED FOLLOW-UP: a sliding-window token bucket in
-/// `ReconnectingSubscriber` counting signatures per minute across all paths.
+/// This gate only spaces redials after admission-coded closes. Per-minute figures below are
+/// UNMEASURED ESTIMATES of the gate alone (no test asserts them; the budget makes them moot):
+/// * kill every session at once: about 7 in the first minute, then about one per minute
+///   (ESTIMATE; the backoff schedule 1,2,4,.. s);
+/// * hold each session 10 s then close plainly: about 5-6 per minute (ESTIMATE);
+/// * mixed strategies and `establish` retries could exceed that (ESTIMATE, no figure claimed).
+///
+/// MEASURED (`crates/realtime/tests/nf_36c_signer_budget.rs`): against a hostile publisher that
+/// ends every session right after the proof (each close code and a dropped connection) the signer
+/// ran exactly 8 times in 30 attempts. The 100 ms spacing in `present_proof` is a burst smoother,
+/// not a bound.
 #[derive(Debug, Default)]
 pub struct AdmissionCloseGate {
     consecutive: u32,
@@ -472,7 +480,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                 Err(e) if is_transport_lost(&e) => {
                     // See `on_session_lost`: the signer-amplification gate.
                     match self.on_session_lost(&e, tokio::time::Instant::now()) {
-                        SessionLoss::Gated(delay) => {
+                        SessionLoss::Wait(delay) | SessionLoss::Gated(delay) => {
                             self.session = None;
                             self.state
                                 .send_replace(ConnectionState::Reconnecting { attempt: 1 });
@@ -510,6 +518,9 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
     /// the exponential-backoff gate. A proof session that lived at least [`HEALTHY_SESSION`]
     /// resets the backoff on EVERY path, including a plain close.
     fn on_session_lost(&mut self, e: &anyhow::Error, now: tokio::time::Instant) -> SessionLoss {
+        if let Some(wait) = signer_budget_wait(e) {
+            return SessionLoss::Wait(wait);
+        }
         let proof_session = self.admission_proof.is_some();
         if proof_session && self.close_gate.lived(now) >= HEALTHY_SESSION {
             self.close_gate.reset();
@@ -797,6 +808,34 @@ mod tests {
         );
         sub.close_gate.session_started(Instant::now());
         advance(Duration::from_millis(50)).await;
+        match sub.on_session_lost(&lost, Instant::now()) {
+            SessionLoss::Gated(d) => assert!(d <= ADMISSION_CLOSE_MIN_DELAY, "{d:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Signer budget exhausted: the reconnect layer WAITS the typed delay, the signer is not
+    /// called, and nothing is counted against the admission-close gate, however often it happens.
+    #[tokio::test(start_paused = true)]
+    async fn an_exhausted_signer_budget_waits_and_is_not_a_failed_admission() {
+        use tokio::time::{advance, Instant};
+        let (mut sub, calls) = subscriber_with_counting_signer();
+        let exhausted = anyhow::Error::new(holochain_moq_realtime::SignerBudgetExhausted::new(
+            Duration::from_secs(7),
+        ));
+        for _ in 0..50 {
+            sub.close_gate.session_started(Instant::now());
+            assert_eq!(
+                sub.on_session_lost(&exhausted, Instant::now()),
+                SessionLoss::Wait(Duration::from_secs(7))
+            );
+            advance(Duration::from_millis(10)).await;
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no signer call");
+        // The gate is untouched: the next real short close is the FIRST gated one (about 1 s).
+        sub.close_gate.session_started(Instant::now());
+        advance(Duration::from_millis(50)).await;
+        let lost = anyhow::Error::new(holochain_moq_realtime::TransportLost("closed".into()));
         match sub.on_session_lost(&lost, Instant::now()) {
             SessionLoss::Gated(d) => assert!(d <= ADMISSION_CLOSE_MIN_DELAY, "{d:?}"),
             other => panic!("{other:?}"),

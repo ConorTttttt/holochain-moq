@@ -25,7 +25,7 @@ pub use access::{
     MAX_ADMISSION_AGE, MIN_ADMISSION_AGE,
 };
 pub use admission::{
-    admission_setup_error, admit_v2, binding_v2, decode_proof_v2, encode_proof_v2,
+    admission_setup_error, admit_v2, signer_budget_wait, SignerBudgetExhausted, binding_v2, decode_proof_v2, encode_proof_v2,
     is_admission_refused, present_proof, refusal_reason, retryable_admission_code,
     AdmissionIdentity, AdmissionRefused, AdmissionSetupError, Binding, DecodeError, ProofBytes,
     ProofSignature, ProofV2, Refusal, RefusalReason, RetryableAdmission,

@@ -230,14 +230,13 @@ these figures are debug-build numbers.
 * **L-4 budget defaults.** The per-subscription budget is now 64 MiB / 20 000 objects (equal to the per-group ceilings,
   was 128 MiB / 40 000). Basis: the earlier MEASURED worst cases - about 2.4 x the payload for big objects (64 MiB ->
   about 150 MiB) and about 2.2 KiB per small object (20 000 -> about 44 MiB). Not re-measured for the concurrent reader.
-* **M-2 renewal exemption is bounded in time.** CORRECTION of the earlier statement that the overlap is "not
-  indefinite because predecessors expire": nothing tied the exemption to a predecessor that actually went away. Now,
-  when a replacement is CONFIRMED (admitted by the pool), the server closes the predecessor it replaced `0x4145` after
-  `min(30 s, the predecessor's remaining age)` whether or not the client drops it; the close is cancelled if the
-  replacement goes away first (the predecessor is still needed). A predecessor already scheduled to close, or already
-  consumed, can no longer be taken. So chained renewals cannot accumulate pool slots (test
-  `chained_renewals_cannot_fill_the_reserve_because_the_server_closes_predecessors`), and a client that never drops
-  anything cannot hold more than the per-agent cap for longer than the grace.
+* **M-2 renewal exemption (Sprint 3.6 revision).** The server NO LONGER closes a replaced "predecessor" (owner decision:
+  two independent tabs must never terminate one another). `consumed_by` remains as ACCOUNTING only: each old session grants
+  at most one overlap or reserve exemption. Bounds without eviction: never more than 2 x the per-agent cap per agent; the
+  first-session reserve exemption is per old session and still bounded by the aggregate reserve cap; every session dies at its
+  natural `0x4145` age, so a cohort cannot hold anything past its age. Worst case with two tabs in one scope: tab B consumes
+  tab A's exemption and A's renewal is refused near the cap or reserve line; that degrades to break-before-make for A, never a
+  close (tests `access::scope_tests`). Authenticated naming of the replaced connection is a PROPOSAL (`RENEWAL-PREDECESSOR-PROPOSAL.md`).
 * **L-2.** The registry compares sources exactly like the limiter (`SourceKey`: IPv4-mapped IPv6 is IPv4, IPv6 by /64).
 * **Aggregate reserve cap trade-off (accepted).** The reserve admits a newcomer only if its /24 or /48 holds fewer than
   4 admitted sessions. Behind CGNAT, or inside one large organisation sharing a /24, a legitimate NEW user can therefore
@@ -255,26 +254,24 @@ these figures are debug-build numbers.
   that the pool refused an instant later), not an exact admitted count.
 
 ### 3.6A fix pass 4
-* **N-1 scope.** A renewal may only replace a session of the SAME publication: every registration carries a scope id
-  (one per `MoqLivePublication`), and a predecessor must have the same scope. Audio and video of one watch share one
-  `AccessControl` but never replace or arm each other; only a second connection in the SAME scope (another tab) arms a
-  close on the first. The replacement does not NAME its predecessor: that would need a proof/wire change, which is out of
-  scope. Paused-time tests (`access::scope_tests`, default 15-minute age) renew audio 60 s before video and assert video is
-  neither taken nor closed before its own renewal, and that the server closes each predecessor at ITS 30 s grace.
+* **N-1 scope.** A renewal exemption may only be taken from a session of the SAME publication: every registration carries a
+  scope id (one per `MoqLivePublication`). Audio and video of one watch share one `AccessControl`, never consume each other's
+  exemption, and are revoked together by one `set_policy`. Nothing is ever closed because of a replacement. Paused-time tests:
+  `access::scope_tests`.
 * **N-2 stalled front.** When the subgroup cap (64) is full and a NEW subgroup arrives: if nothing has reached the
   application for `subgroup_stall_timeout` (10 s) the subscription fails (`subscription subgroups`, a hostile no-progress
   pattern); otherwise the OLDEST (stalled) feed is dropped and counted as a loss and the new one is admitted. Memory stays
   bounded (at most the cap of feeds ever exist). A lossy live stream (audio: one group per packet) therefore keeps
   delivering. Tests: burst of 300 finished subgroups, stalled front plus 200 healthy groups, and the hostile pattern.
-* **L-a/L-d.** The predecessor's close deadline is fixed at the FIRST arming (`min(30 s, its age deadline fixed at
-  registration)`) and survives a replacement that goes away; a later change of `max_admission_age` cannot shorten it.
-* **L-b.** A proof session that lived >= 10 s resets the reconnect backoff on every path. Honest hostile-publisher bound:
-  killing each session at once gives about 7 signatures in the first minute then about one per minute; holding each for
-  exactly 10 s then closing plainly gives about 5-6 per minute FOR THAT ONE STRATEGY ONLY. A mixed strategy (a 10 s hold
-  followed by several immediate kills) reaches roughly 14-16 per minute, and the `establish` retries add up to roughly
-  25-30 per minute. The only hard ceiling is the per-(publisher, session) 100 ms signing limiter; a sliding-window token
-  bucket in `ReconnectingSubscriber` is the recommended follow-up. (There is no built-in 1 s redial pause in the code; the
-  test models the retry-policy delay.)
+* **L-a/L-d (superseded by Sprint 3.6).** The server no longer closes a "predecessor" at all (owner decision: two tabs
+  must never terminate one another); the close deadline machinery was removed. `consumed_by` is accounting only.
+* **L-b / signer bound (Sprint 3.6).** The enforceable bound is the sliding-window signer budget in `present_proof`:
+  8 signatures per 60 s and 60 per hour per (publisher certificate, session), process-wide, across `establish`
+  retries, reconnects and renewals. MEASURED: `nf_36c_signer_budget` (a hostile publisher ending each session right
+  after the proof with each close code or a dropped connection: the signer ran exactly 8 times in 30 attempts).
+  The 100 ms spacing is a burst smoother, NOT a bound (it is not a security boundary and is keyed per pin and session).
+  The older per-minute figures (about 7 in the first minute; 5-6 per minute for a 10 s hold; 14-16 mixed; 25-30 with
+  `establish`) are UNMEASURED ESTIMATES of the redial gate alone, retained only for context.
 * **Test honesty.** The reconnect wiring is tested through `ReconnectingSubscriber::on_session_lost` (the method `next()`
   calls) with a counting signer and paused time; a real-QUIC run through `next()` needs an ed25519 key, i.e. an
   `ed25519-dalek` dev-dependency in `crates/node` (already in the workspace lock; Cargo.toml was off limits).

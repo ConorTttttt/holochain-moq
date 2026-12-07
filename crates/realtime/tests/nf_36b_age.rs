@@ -1264,13 +1264,11 @@ async fn cancelled_setup_failed_and_clean_end_are_distinct_latched_outcomes() {
 
 /// M-2 (c), INTEGRATION CHECK over real QUIC (not the proof of the fix): a client makes chained
 /// renewals from ONE source and never drops a predecessor; all links are admitted (the reserve
-/// exemption works) and the pool never holds the whole chain. NOTE the age here (1.6 s) is shorter
-/// than the server's 30 s predecessor grace, so natural expiry would also end the links; what proves
-/// that the SERVER closes a replaced predecessor at its grace (not at natural expiry) are the
-/// paused-time tests `access::scope_tests` (default 15-minute age). Pool 16 (reserve line 14),
-/// 12 other-agent viewers held from the same source.
+/// exemption works) and, WITHOUT any server-side eviction (Sprint 3.6), every link ends only by the
+/// natural 0x4145 expiry at its age. Pool 16 (reserve line 14), 12 other-agent viewers held from
+/// the same source.
 #[tokio::test(flavor = "multi_thread")]
-async fn chained_renewals_cannot_fill_the_reserve_because_the_server_closes_predecessors() {
+async fn chained_renewals_that_are_never_dropped_are_all_admitted_and_expire_naturally() {
     let age = Duration::from_millis(1600);
     let session = sid();
     let (_ak, alice) = keypair(1);
@@ -1340,9 +1338,9 @@ async fn chained_renewals_cannot_fill_the_reserve_because_the_server_closes_pred
         ));
         chain.push(s);
     }
-    // The server broke every consumed link: at most the last two are still registered, so the
-    // pool holds 12 + at most 2, never the whole chain.
-    wait_until("predecessors closed by the server", || {
+    // Natural expiry (no eviction) ends the links: at most the last two are still registered, so
+    // the pool holds 12 + at most 2, never the whole chain.
+    wait_until("links expired naturally", || {
         access
             .admitted_agents()
             .iter()
@@ -1356,7 +1354,7 @@ async fn chained_renewals_cannot_fill_the_reserve_because_the_server_closes_pred
         "chain peak {} (12 held + at most 3 bob links at once)",
         access.peak_admitted()
     );
-    // Every link but the last ended with the server's 0x4145 (grace or age), none was left open.
+    // Every link but the last ended with the natural 0x4145 at its age, none was left open.
     for (i, s) in chain.iter_mut().enumerate().take(4) {
         let err = loop {
             match timeout(Duration::from_secs(4), s.recv()).await {
@@ -1383,4 +1381,292 @@ async fn chained_renewals_cannot_fill_the_reserve_because_the_server_closes_pred
     drop(held);
     drop(chain);
     task.abort();
+}
+
+// ---- Sprint 3.6: no eviction, long-running A/V, conductor unavailability ---------------------
+
+/// OWNER DECISION: two independent tabs (two connections, same agent, same source, same
+/// publication) never close each other. Tab B arrives while tab A is past its renewal phase (the
+/// server cannot tell it from A's renewal); neither is closed before its OWN natural expiry.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_tabs_of_one_agent_never_close_each_other_before_natural_expiry() {
+    let age = Duration::from_millis(2000);
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let p = publisher(
+        "two-tabs",
+        session,
+        &alice,
+        AccessPolicy::private([bob.clone()]),
+        age,
+    );
+    let t0 = Instant::now();
+    let mut a = try_join(
+        p.addr,
+        p.pin,
+        session,
+        Some(identity(bk.clone(), bob.clone())),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(age.mul_f64(0.6)).await; // tab A is in its renewal phase
+    let mut b = try_join(p.addr, p.pin, session, Some(identity(bk, bob)))
+        .await
+        .unwrap();
+    let b_start = t0.elapsed();
+    let (mut a_end, mut b_end) = (None, None);
+    while a_end.is_none() || b_end.is_none() {
+        tokio::select! {
+            r = a.recv(), if a_end.is_none() => if r.is_err() { a_end = Some(t0.elapsed()); },
+            r = b.recv(), if b_end.is_none() => if r.is_err() { b_end = Some(t0.elapsed()); },
+            _ = tokio::time::sleep(Duration::from_secs(6)) => panic!("tabs never expired"),
+        }
+    }
+    let (a_end, b_end) = (a_end.unwrap(), b_end.unwrap());
+    assert!(
+        a_end >= age - Duration::from_millis(300),
+        "A closed early at {a_end:?}"
+    );
+    assert!(
+        b_end >= b_start + age - Duration::from_millis(300),
+        "B closed early at {b_end:?} (admitted at {b_start:?}): A must not have evicted it"
+    );
+    drop((a, b));
+    p.finish().await;
+}
+
+/// A watch (audio + video publications sharing ONE registry) renewing over many cycles: each
+/// connection signs exactly once (one signer call per swap, no failed attempts), the registry
+/// never holds more than old + new per connection, there is no media gap above the stated bound,
+/// tasks do not grow, and one set_policy revocation then ends BOTH tracks.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_running_audio_and_video_renewal_signs_once_per_cycle_without_gaps_or_leaks() {
+    let age = Duration::from_millis(900);
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let access = AccessControl::new(session, alice, AccessPolicy::private([bob.clone()]))
+        .with_max_admission_age(age);
+    let mut pubs = Vec::new();
+    for label in ["video", "audio"] {
+        let dir = temp_dir(label);
+        let (cert, key, pin) =
+            holochain_moq_realtime::certs::generate_localhost_cert_with_identity(&dir).unwrap();
+        let mut publication = MoqLivePublication::bind_with_access_control(
+            "127.0.0.1:0".parse().unwrap(),
+            &cert,
+            &key,
+            "alice",
+            "t",
+            Default::default(),
+            access.clone(),
+        )
+        .unwrap();
+        let addr = publication.local_addr();
+        let task = tokio::spawn(async move {
+            let mut i = 0u64;
+            loop {
+                let _ = publication.send(Bytes::from(format!("media-{i}"))).await;
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        pubs.push((addr, pin, task));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let baseline = alive_tasks();
+    let peak = Arc::new(AtomicUsize::new(0));
+    let sampler = {
+        let (a, p) = (access.clone(), peak.clone());
+        tokio::spawn(async move {
+            loop {
+                p.fetch_max(a.admitted_agents().len(), Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let mut subs = Vec::new();
+    let mut counters = Vec::new();
+    for (addr, pin, _) in &pubs {
+        let c = Arc::new(AtomicUsize::new(0));
+        subs.push(
+            RenewingSubscription::start(
+                connector_to(
+                    *addr,
+                    *pin,
+                    session,
+                    identity(bk.clone(), bob.clone()),
+                    c.clone(),
+                ),
+                fast_policy(age),
+            )
+            .await
+            .unwrap(),
+        );
+        counters.push(c);
+    }
+    let run = Instant::now();
+    let mut last = [Instant::now(); 2];
+    let mut max_gap = Duration::ZERO;
+    let mut peak_tasks = 0;
+    while run.elapsed() < Duration::from_secs(9) {
+        for (i, s) in subs.iter_mut().enumerate() {
+            let o = timeout(Duration::from_secs(3), s.recv())
+                .await
+                .expect("gap")
+                .unwrap()
+                .unwrap();
+            assert!(is_media(&o));
+            max_gap = max_gap.max(last[i].elapsed());
+            last[i] = Instant::now();
+        }
+        peak_tasks = peak_tasks.max(alive_tasks());
+    }
+    sampler.abort();
+    for (i, s) in subs.iter().enumerate() {
+        let connections = counters[i].load(Ordering::SeqCst);
+        // Every connection ever made signed exactly once (the counter counts connector calls, and
+        // each call is one `present_proof`): no failed attempts, so connections == swaps + 1
+        // (+1 at most for a replacement in flight at the moment we stopped).
+        let swaps = s.swaps() as usize;
+        assert!(
+            connections == swaps + 1 || connections == swaps + 2,
+            "track {i}: {connections} signer calls for {swaps} swaps"
+        );
+        assert!(swaps >= 5, "track {i}: only {swaps} renewal cycles");
+    }
+    assert!(
+        max_gap < Duration::from_millis(1500),
+        "media gap {max_gap:?} (bound 1.5 s)"
+    );
+    // Two tracks, old + new each: never more than 4 registrations.
+    assert!(
+        peak.load(Ordering::SeqCst) <= 4,
+        "peak {}",
+        peak.load(Ordering::SeqCst)
+    );
+    assert!(
+        access.peak_admitted() <= 4,
+        "peak_admitted {}",
+        access.peak_admitted()
+    );
+    assert!(
+        peak_tasks <= baseline + 120,
+        "tasks {peak_tasks} vs baseline {baseline}"
+    );
+    // ONE revocation ends audio and video together, and nothing is readmitted.
+    access.set_policy(AccessPolicy::private([]));
+    for (i, s) in subs.iter_mut().enumerate() {
+        let err = loop {
+            match timeout(Duration::from_secs(5), s.recv()).await {
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => panic!("track {i}: clean end"),
+                Ok(Err(e)) => break e,
+                Err(_) => panic!("track {i} never ended"),
+            }
+        };
+        assert!(!is_transport_lost(&err), "track {i}: terminal: {err:#}");
+    }
+    drop(subs);
+    wait_until("everything released", || access.registered_count() == 0).await;
+    let t0 = Instant::now();
+    while alive_tasks() > baseline + 8 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "leak: {} vs {baseline}",
+            alive_tasks()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for (_, _, t) in pubs {
+        t.abort();
+    }
+}
+
+/// Conductor unavailable for the WHOLE renewal window: the old connection serves until expiry,
+/// then the subscription fails closed with a bounded number of signer attempts (max_attempts +
+/// the initial one), and the NEXT reconnect (a fresh start) succeeds once the signer returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn conductor_unavailable_for_the_whole_window_fails_closed_then_recovers_on_the_next_start() {
+    let age = Duration::from_millis(1500);
+    let session = sid();
+    let (_ak, alice) = keypair(1);
+    let (bk, bob) = keypair(2);
+    let p = publisher(
+        "conductor-down",
+        session,
+        &alice,
+        AccessPolicy::private([bob.clone()]),
+        age,
+    );
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let inner = identity(bk, bob);
+    let (signer, calls) = (inner.signer.clone(), Arc::new(AtomicUsize::new(0)));
+    let (u, c) = (up.clone(), calls.clone());
+    let s: holochain_moq_realtime::AdmissionSigner = Arc::new(move |sid, ch| {
+        c.fetch_add(1, Ordering::SeqCst);
+        let fut = signer(sid, ch);
+        let live = u.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if live {
+                fut.await
+            } else {
+                Err(anyhow::anyhow!("conductor unavailable"))
+            }
+        })
+    });
+    let flaky = AdmissionIdentity::new(inner.agent.clone(), s);
+    let mut policy = fast_policy(age);
+    policy.max_attempts_per_window = 4;
+    let t0 = Instant::now();
+    let mut sub = RenewingSubscription::start(
+        connector(&p, session, flaky.clone(), Arc::new(AtomicUsize::new(0))),
+        policy.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(is_media(
+        &timeout(T, sub.recv()).await.unwrap().unwrap().unwrap()
+    )); // admitted
+    up.store(false, Ordering::SeqCst); // the conductor goes away after the first admission
+    let err = loop {
+        match timeout(Duration::from_secs(8), sub.recv()).await {
+            Ok(Ok(Some(_))) => assert!(
+                t0.elapsed() < age + Duration::from_millis(700),
+                "served long after expiry"
+            ),
+            Ok(Ok(None)) => panic!("clean end"),
+            Ok(Err(e)) => break e,
+            Err(_) => panic!("never failed closed"),
+        }
+    };
+    assert!(
+        t0.elapsed() >= age - Duration::from_millis(500),
+        "closed BEFORE expiry at {:?}: {err:#}",
+        t0.elapsed()
+    );
+    assert!(
+        err.chain()
+            .any(|c| c.downcast_ref::<AdmissionRenewalFailed>().is_some()),
+        "{err:#}"
+    );
+    let n = calls.load(Ordering::SeqCst);
+    assert!(
+        n <= 1 + 4,
+        "signer attempts {n} exceed 1 + max_attempts_per_window"
+    );
+    // The signer returns: the next start (what a reconnect does) works.
+    up.store(true, Ordering::SeqCst);
+    let mut again = RenewingSubscription::start(
+        connector(&p, session, flaky, Arc::new(AtomicUsize::new(0))),
+        policy,
+    )
+    .await
+    .unwrap();
+    assert!(is_media(
+        &timeout(T, again.recv()).await.unwrap().unwrap().unwrap()
+    ));
+    drop((sub, again));
+    p.finish().await;
 }

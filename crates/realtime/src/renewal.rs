@@ -41,8 +41,8 @@
 use crate::access::{MAX_ADMISSION_AGE, MIN_ADMISSION_AGE};
 use crate::admission::{
     admission_setup_error, is_admission_refused, refusal_reason, retryable_admission,
-    retryable_admission_code, AdmissionRefused, AdmissionSetupError, RefusalReason,
-    RetryableAdmission, ADMISSION_EXPIRED_CODE,
+    retryable_admission_code, signer_budget_wait, AdmissionRefused, AdmissionSetupError,
+    RefusalReason, RetryableAdmission, ADMISSION_EXPIRED_CODE,
 };
 use crate::quic_transport::SetupError;
 use crate::recovery::{KeyframeRequester, RecoveryError};
@@ -85,6 +85,10 @@ pub struct RenewalPolicy {
     pub backoff_max: Duration,
     /// Bound on ONE replacement attempt: connect, sign, admission and first object (default 10 s).
     pub attempt_timeout: Duration,
+    /// Longest this subscription waits, AFTER its connection expired, for the signer budget to free
+    /// up before failing closed (default 60 s). Before expiry the connection keeps serving, so a
+    /// budget wait just postpones the next attempt.
+    pub max_budget_wait: Duration,
 }
 
 impl RenewalPolicy {
@@ -98,6 +102,7 @@ impl RenewalPolicy {
             backoff_initial: Duration::from_millis(500),
             backoff_max: Duration::from_secs(30),
             attempt_timeout: Duration::from_secs(10),
+            max_budget_wait: Duration::from_secs(60),
         }
     }
 
@@ -119,6 +124,9 @@ impl RenewalPolicy {
         self.attempt_timeout = self
             .attempt_timeout
             .clamp(Duration::from_millis(100), Duration::from_secs(60));
+        self.max_budget_wait = self
+            .max_budget_wait
+            .clamp(Duration::from_secs(1), Duration::from_secs(3600));
         self
     }
 
@@ -447,6 +455,15 @@ impl Subscription for RenewingSubscription {
             if self.expired && self.pending.is_none() && trigger.is_none() {
                 return Err(self.renewal_failed());
             }
+            // Expired and the next attempt is further away than the budget wait we accept: fail
+            // closed (clearly) instead of leaving the viewer dark for up to an hour.
+            if self.expired && self.pending.is_none() {
+                if let Some(t) = trigger {
+                    if t.saturating_duration_since(now) > self.policy.max_budget_wait {
+                        return Err(self.renewal_failed());
+                    }
+                }
+            }
             let ev = {
                 let this = &mut *self;
                 let sleep = async {
@@ -473,6 +490,17 @@ impl Subscription for RenewingSubscription {
                         }
                         // A REAL refusal (e.g. revoked) ends everything; never retried.
                         Err(e) if is_admission_refused(&e) => return Err(self.fail(e)),
+                        // The signer budget was exhausted (the signer was NOT called): not a failed
+                        // admission. Refund the attempt and wait for the budget, no failure count.
+                        Err(e) if signer_budget_wait(&e).is_some() => {
+                            let wait = signer_budget_wait(&e).unwrap_or_default();
+                            self.attempts.pop_back();
+                            self.total_attempts = self.total_attempts.saturating_sub(1);
+                            self.cycle_attempts = self.cycle_attempts.saturating_sub(1);
+                            self.next_try = after(Instant::now(), wait);
+                            self.last_error =
+                                Some(format!("signer budget exhausted (retry after {wait:?})"));
+                        }
                         // Anything else is a failed attempt and never harms a healthy current.
                         Err(e) => self.note_failure(&e, Instant::now()),
                     }

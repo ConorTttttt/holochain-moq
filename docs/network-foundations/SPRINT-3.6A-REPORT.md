@@ -41,7 +41,7 @@ Reviews are code reading and are not test evidence.
 | P1 pre-admission pool, 168 distinct sources, defaults | 128 held, 40 refused, fill about 1.0 s, legitimate viewer admitted about 4 s after | MEASURED |
 | R2 viewer RSS, hostile 48 MiB declared object, default ceiling / unlimited | 15.8 to 16.2 MiB / 15.6 to 68.2 MiB (peak 117.4) | MEASURED |
 | Heap per retained 128-byte object | about 2.2 KiB | derived |
-| Admitted-pool attacker cost to drain | about 4 /24 blocks and about 142 addresses (v4); IPv6 gains little | ESTIMATED |
+| Admitted-pool attacker cost to drain | about 4 /24 blocks and about 142 addresses (v4); IPv6 gains little | UNMEASURED ESTIMATE of the redial gate; superseded by the signer budget (8 per 60 s, 60 per hour; MEASURED in nf_36c_signer_budget) |
 | Hostile publisher signer calls per minute | 7 first minute then about 1/min; 5-6/min for a 10 s hold; mixed up to about 14-16; with `establish` retries about 25-30 | ESTIMATED |
 | Release-profile RSS | not measured | skipped |
 
