@@ -43,7 +43,7 @@ Reviews are code reading and are not test evidence.
 | Heap per retained 128-byte object | about 2.2 KiB | derived |
 | Admitted-pool attacker cost to drain | about 4 /24 blocks and about 142 addresses (v4); IPv6 gains little | ESTIMATED |
 | Hostile publisher signer calls (redial gate alone) | 7 first minute then about 1/min; 5-6/min for a 10 s hold; mixed 14-16; with `establish` retries 25-30 | UNMEASURED ESTIMATE of the redial gate only, superseded |
-| Hostile publisher signer calls with the signer budget (per session 8 per 60 s, 120 per hour; per pin 8 and 60; process 64 and 600), including a NEW certificate per connection | exactly 8 in 30 attempts under 60 s, for each close code, a dropped connection and 30 rotated certificates | MEASURED (nf_36c_signer_budget) |
+| Hostile publisher signer calls with the signer budget (per session 8 per 60 s, 240 per hour; per pin 8 and 120; process 64 and 960), including a NEW certificate per connection | exactly 8 in 30 attempts under 60 s, for each close code, a dropped connection and 30 rotated certificates | MEASURED (nf_36c_signer_budget) |
 | Release-profile RSS | not measured | skipped |
 
 ## Findings

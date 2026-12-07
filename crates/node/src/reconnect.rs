@@ -151,8 +151,8 @@ pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
 ///
 /// THE BOUND on signer calls is NOT this gate: it is the signer budget inside
 /// `holochain_moq_realtime::admission::present_proof` (three sliding windows that must all have
-/// room: per session id 8 per 60 s and 120 per hour, per (publisher certificate, session) 8 and 60,
-/// process-wide 64 and 600), covering `establish` retries, reconnects and renewals. A publisher
+/// room: per session id 8 per 60 s and 240 per hour, per (publisher certificate, session) 8 and 120,
+/// process-wide 64 and 960), covering `establish` retries, reconnects and renewals. A publisher
 /// that rotates its certificate gets no fresh budget (the session window does not depend on it).
 /// When exhausted `present_proof` returns a typed retryable `SignerBudgetExhausted { retry_after }`
 /// WITHOUT calling the signer; `on_session_lost` answers `SessionLoss::Wait`: wait (visible through
@@ -309,12 +309,18 @@ pub struct ReconnectingSubscriber<D: PeerDirectory> {
     reconnects: u32,
     /// Bounds how fast admission-coded closes (0x4145/0x4146/0x4147) can cause new signatures.
     close_gate: AdmissionCloseGate,
-    /// Longest this subscriber waits for the signer budget (total, per loss) before it fails with
-    /// a typed `SignerBudgetExhausted` (default 90 s, clamped 65 s..=300 s: at least the 60 s signer window plus 5 s).
+    /// Longest ONE loss waits for the signer budget in total, counted from its first budget wait
+    /// (`loss_deadline`), however many `next()` calls it spans, before it fails with a typed
+    /// `SignerBudgetExhausted` (default 90 s, clamped 65 s..=300 s: at least the 60 s signer window
+    /// plus 5 s). Non-budget (gated) delays are not counted.
     max_budget_wait: Duration,
     /// A wait that must complete before the next dial; stored here so that dropping a `next()`
     /// future cannot skip it.
     resume_at: Option<tokio::time::Instant>,
+    /// When the signer-budget waits of the CURRENT loss must be over: set by the first budget wait
+    /// of a loss, never moved by later `next()` calls, cleared when a session is established or
+    /// the subscriber fails. This makes `max_budget_wait` a real per-loss bound.
+    loss_deadline: Option<tokio::time::Instant>,
     /// `Some` while waiting for the signer budget: additive, the main state stays `Reconnecting`.
     throttle: watch::Sender<Option<BudgetThrottle>>,
 }
@@ -418,6 +424,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             close_gate: AdmissionCloseGate::default(),
             max_budget_wait: Duration::from_secs(90),
             resume_at: None,
+            loss_deadline: None,
             throttle: watch::channel(None).0,
         };
         match this.establish().await {
@@ -483,6 +490,9 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
     /// was, so a later shutdown cannot rewrite how the session actually ended.
     pub fn shutdown(&mut self) {
         self.session = None;
+        self.resume_at = None;
+        self.loss_deadline = None;
+        self.throttle.send_replace(None);
         if !matches!(
             self.state(),
             ConnectionState::Completed | ConnectionState::Failed | ConnectionState::ShutDown
@@ -496,17 +506,18 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
     /// dropped mid-reconnect, the next call resumes reconnecting.
     pub async fn next(&mut self) -> Result<Event, ReconnectError> {
         loop {
-            // A wait from a previous (dropped) call still has to run its course.
-            if let Some(at) = self.resume_at {
-                tokio::time::sleep_until(at).await;
-                self.resume_at = None;
-                self.throttle.send_replace(None);
-            }
+            // Terminal states first: a pending wait must never delay them.
             match self.state() {
                 ConnectionState::ShutDown => return Err(ReconnectError::ShutDown),
                 ConnectionState::Completed => return Ok(Event::Completed),
                 ConnectionState::Failed => return Err(ReconnectError::AlreadyFailed),
                 ConnectionState::Connected | ConnectionState::Reconnecting { .. } => {}
+            }
+            // A wait from a previous (dropped) call still has to run its course.
+            if let Some(at) = self.resume_at {
+                tokio::time::sleep_until(at).await;
+                self.resume_at = None;
+                self.throttle.send_replace(None);
             }
             let Some(session) = self.session.as_mut() else {
                 return self.reconnect().await;
@@ -521,7 +532,15 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                 Err(e) if is_transport_lost(&e) => {
                     // See `on_session_lost`: the signer-amplification gate.
                     match self.on_session_lost(&e, tokio::time::Instant::now()) {
-                        SessionLoss::Wait(delay) if delay > self.max_budget_wait => {
+                        SessionLoss::Wait(delay)
+                            if {
+                                let now = tokio::time::Instant::now();
+                                let deadline =
+                                    *self.loss_deadline.get_or_insert(now + self.max_budget_wait);
+                                now + delay > deadline
+                            } =>
+                        {
+                            self.loss_deadline = None;
                             // Visible, typed, terminal: never an invisible long sleep.
                             tracing::warn!(?delay, "signer budget wait exceeds the limit; failing");
                             self.session = None;
@@ -598,9 +617,11 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             return Ok(());
         };
         let sid = *sid;
-        let started = tokio::time::Instant::now();
         while let Some(w) = signer_budget_peek(sid) {
-            if started.elapsed() + w > self.max_budget_wait {
+            let now = tokio::time::Instant::now();
+            let deadline = *self.loss_deadline.get_or_insert(now + self.max_budget_wait);
+            if now + w > deadline {
+                self.loss_deadline = None;
                 self.throttle.send_replace(None);
                 self.state.send_replace(ConnectionState::Failed);
                 return Err(ReconnectError::Subscription(anyhow::Error::new(
@@ -626,11 +647,13 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             Ok((session, attempts)) => {
                 self.close_gate.session_started(tokio::time::Instant::now());
                 self.session = Some(session);
+                self.loss_deadline = None;
                 self.reconnects += 1;
                 self.state.send_replace(ConnectionState::Connected);
                 Ok(Event::Reconnected { attempts })
             }
             Err(e) => {
+                self.loss_deadline = None;
                 self.state.send_replace(ConnectionState::Failed);
                 Err(e)
             }
@@ -815,6 +838,7 @@ mod tests {
             close_gate: AdmissionCloseGate::default(),
             max_budget_wait: Duration::from_secs(90),
             resume_at: None,
+            loss_deadline: None,
             throttle: watch::channel(None).0,
         };
         (sub, calls)
@@ -968,6 +992,29 @@ mod tests {
         assert!(r.is_err());
         assert!(Instant::now() - t0 >= Duration::from_secs(10));
         assert!(sub.budget_throttle().is_none());
+    }
+
+    /// L1: terminal states win over a pending wait, and `shutdown()` clears it.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_clears_a_pending_wait_and_next_returns_at_once() {
+        use tokio::time::{timeout, Instant};
+        let (mut sub, _c) = subscriber_with_counting_signer();
+        sub.session = None;
+        sub.resume_at = Some(Instant::now() + Duration::from_secs(60));
+        sub.loss_deadline = Some(Instant::now() + Duration::from_secs(60));
+        sub.shutdown();
+        assert!(sub.resume_at.is_none() && sub.loss_deadline.is_none());
+        assert!(sub.budget_throttle().is_none());
+        let r = timeout(Duration::from_millis(1), sub.next())
+            .await
+            .expect("returns at once");
+        assert!(matches!(r, Err(ReconnectError::ShutDown)));
+        // Even a wait set AFTER the shutdown cannot delay the terminal answer.
+        sub.resume_at = Some(Instant::now() + Duration::from_secs(60));
+        let r = timeout(Duration::from_millis(1), sub.next())
+            .await
+            .expect("terminal first");
+        assert!(matches!(r, Err(ReconnectError::ShutDown)));
     }
 
     #[test]

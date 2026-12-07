@@ -1271,7 +1271,7 @@ async fn cancelled_setup_failed_and_clean_end_are_distinct_latched_outcomes() {
 /// `m2_reserve_renewals_are_capped_per_source_and_need_an_open_session` also proves that a
 /// newcomer from another /24 is still admitted: all loopback is one /24 here.)
 #[tokio::test(flavor = "multi_thread")]
-async fn chained_renewals_in_the_reserve_never_take_more_than_k_slots_and_expire_naturally() {
+async fn chained_renewals_in_the_reserve_stay_bounded_and_expire_naturally() {
     let age = Duration::from_millis(1600);
     let session = sid();
     let (_ak, alice) = keypair(1);
@@ -1350,7 +1350,11 @@ async fn chained_renewals_in_the_reserve_never_take_more_than_k_slots_and_expire
         }
     }
     assert!(chain.len() >= 3, "the first links are admitted: {}", chain.len());
-    assert!(refused >= 1, "K reserve renewals per source are enforced");
+    // Since M4 a mark is released as soon as a same-source connection drops (here: the natural
+    // expiry of the oldest link), so this slow chain may or may not see a refusal; the K cap and the
+    // block cap are proven by the limiter unit tests (`m2_...`, `m4_...`). What is asserted here:
+    // every link is either admitted or refused, nothing else.
+    assert_eq!(chain.len() + refused, 5);
     // Natural expiry (no eviction) ends the links: at most the last two are still registered, so
     // the pool holds 12 + at most 2, never the whole chain.
     wait_until("links expired naturally", || {

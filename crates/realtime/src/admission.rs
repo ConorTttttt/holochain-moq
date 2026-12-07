@@ -625,30 +625,34 @@ pub async fn present_proof(
 /// 1. per SESSION id (`SIGNER_SESSION_*`): the key a hostile publisher CANNOT rotate (it does not
 ///    control the session id the viewer asks for; rotating its certificate or advertising a relay
 ///    pin gives it nothing);
-/// 2. per (publisher certificate fingerprint, session id) (`SIGNER_PIN_*`): an ADDITIONAL, tighter
-///    limit per publication;
+/// 2. per (publisher certificate fingerprint, session id) (`SIGNER_PIN_*`): an ADDITIONAL limit per
+///    publication. It has the same per-minute cap as the session window and a LOWER hourly cap
+///    (a pin carries about half of a session's connections);
 /// 3. one process-wide ceiling (`SIGNER_GLOBAL_*`) across every session.
 ///
-/// SIZING. Supported maximum: 4 audio+video watches of one stream = 8 connections per session
-/// (2 publications = 2 pins, 4 connections per pin). Supported minimum admission age: 5 minutes
-/// (the registry clamps down to 200 ms for tests only). Renewal starts at about 70% of the age,
-/// so at 5 minutes that is about 9 cycles per hour per connection; at the 15-minute default it
-/// is 4. Per hour per session: 8 connections x 9 cycles + 3 network blips x 8 connections = 96, so
-/// the session hourly cap is 120; per pin 4 x (9 + 3) = 48, cap 60. A blip reconnects all 8
-/// connections at once, so the per-minute session cap is 8. A throttled legitimate caller waits
-/// at most `retry_after` (<= 60 s for the per-minute windows) and keeps serving on its old
-/// connection meanwhile. Not a security boundary against a caller that signs directly, and only
-/// as strong as the process: a hostile publisher cannot enlarge the budget, but the worst case it
-/// can cause is that a victim stream's viewers wait (a denial of renewal bounded by the age), which
-/// is documented rather than prevented. No per-subscriber fair share exists (see the handoff).
+/// SIZING (production minimum admission age: 5 minutes; `MIN_ADMISSION_AGE`, 200 ms, is a TEST
+/// floor only). Supported maximum: 4 audio+video watches of one stream = 8 connections per session
+/// (2 pins, 4 connections per pin). A renewal cycle is 0.75 x age minus up to 0.10 x age of
+/// jitter, i.e. 0.65 to 0.75 x age. At 300 s that is 195 to 225 s, so 16.0 to 18.5 cycles per hour
+/// per connection. Per hour per session: 8 x 18.5 = 148 renewals + 3 network blips x 8 = 24 =
+/// 172, cap 240 (about 1.4x margin for retries). Per pin: 4 x 18.5 = 74 + 12 = 86, cap 120. At the
+/// 15-minute default it is 5.3 cycles per hour, far below. A blip reconnects all 8 connections at
+/// once, so the per-minute caps are 8. Global hourly cap 960 = 4 sessions at the session cap.
+///
+/// WORST CASE (stated, not prevented): the process-wide window is shared by every session in the
+/// process. Hostile PRIVATE sessions that the viewer is made to watch can consume it, after which
+/// EVERY legitimate private renewal and reconnect in the process is refused; after
+/// `max_budget_wait` those streams fail terminally (`AdmissionRenewalFailed` or `Failed`). The
+/// budget bounds Holochain signer calls from the viewer process; it does NOT protect availability
+/// and can reduce it under attack. See the handoff "Known limitations (release blockers)".
 pub const SIGNER_SHORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 pub const SIGNER_LONG_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 pub const SIGNER_SESSION_SHORT_CAP: usize = 8;
-pub const SIGNER_SESSION_LONG_CAP: usize = 120;
+pub const SIGNER_SESSION_LONG_CAP: usize = 240;
 pub const SIGNER_PIN_SHORT_CAP: usize = 8;
-pub const SIGNER_PIN_LONG_CAP: usize = 60;
+pub const SIGNER_PIN_LONG_CAP: usize = 120;
 pub const SIGNER_GLOBAL_SHORT_CAP: usize = 64;
-pub const SIGNER_GLOBAL_LONG_CAP: usize = 600;
+pub const SIGNER_GLOBAL_LONG_CAP: usize = 960;
 
 /// DEF: minimum spacing between signer calls for one key (a DELAY, never a refusal). A cheap
 /// burst-smoother in front of the budget; it is NOT the bound (the budget is) and not a security
@@ -833,8 +837,8 @@ fn take_budget(
 /// so a `None` here does not guarantee the signer budget at `present_proof`; a `Some` is a sure
 /// refusal, so callers use it to avoid dialling a throttled attempt.
 pub fn signer_budget_peek(session_id: SessionId) -> Option<std::time::Duration> {
-    let now = tokio::time::Instant::now();
     let mut s = slots().lock().unwrap();
+    let now = tokio::time::Instant::now();
     let l = s.limits;
     let a = wait_for(
         s.session.entry(*session_id.0.as_bytes()).or_default(),
@@ -851,10 +855,11 @@ async fn signing_slot(
     pin: &TransportIdentity,
     session_id: SessionId,
 ) -> Result<(), SignerBudgetExhausted> {
-    let now = tokio::time::Instant::now();
     let key = (pin.fingerprint, *session_id.0.as_bytes());
-    let at = {
+    let (now, at) = {
         let mut s = slots().lock().unwrap();
+        // `now` is taken INSIDE the lock so the window logs stay sorted across threads.
+        let now = tokio::time::Instant::now();
         take_budget(&mut s, key, now).map_err(SignerBudgetExhausted::new)?;
         if s.next.len() > 1024 {
             s.next
@@ -862,7 +867,7 @@ async fn signing_slot(
         }
         let at = s.next.get(&key).map_or(now, |next| (*next).max(now));
         s.next.insert(key, at + MIN_SIGNING_INTERVAL);
-        at
+        (now, at)
     };
     if at > now {
         tokio::time::sleep_until(at).await;
@@ -1373,6 +1378,72 @@ mod tests {
             take_budget(&mut s, key(pin, 1), now)
                 .unwrap_or_else(|w| panic!("legitimate use throttled at t={t}s (wait {w:?})"));
         }
+    }
+
+    /// M3: the production minimum age (300 s) with the jitter extremes (renewal cycle 0.65 and
+    /// 0.75 x age = 195 s and 225 s): 8 connections on 2 pins and 3 blips per hour, over 4 hours,
+    /// never hit the budget.
+    #[tokio::test(start_paused = true)]
+    async fn four_av_watches_at_the_five_minute_minimum_age_fit_at_both_jitter_extremes() {
+        for cycle in [195u64, 225] {
+            let mut s = fresh();
+            let t0 = tokio::time::Instant::now();
+            let mut events: Vec<(u64, u8)> = Vec::new();
+            for conn in 0..8u64 {
+                let mut t = conn * 8; // the 8 connections renew within 56 s of each other
+                while t < 4 * 3600 {
+                    events.push((t, (conn % 2) as u8));
+                    t += cycle;
+                }
+            }
+            let renewals: Vec<u64> = events.iter().map(|(t, _)| *t).collect();
+            for h in 0..4u64 {
+                for b in 0..3u64 {
+                    let mut t = h * 3600 + 500 + b * 1100;
+                    // A blip (8 signatures within 7 s) must not share a 60 s window with a renewal
+                    // (the per-minute cap is 8): a coincidence would only WAIT, which is designed.
+                    while renewals.iter().any(|r| *r + 60 > t && *r < t + 7 + 60) {
+                        t += 10;
+                    }
+                    for conn in 0..8u64 {
+                        events.push((t + conn, (conn % 2) as u8));
+                    }
+                }
+            }
+            events.sort();
+            let mut per_hour = [0usize; 5];
+            for (t, pin) in events {
+                per_hour[(t / 3600) as usize] += 1;
+                let now = t0 + secs(t);
+                tokio::time::advance(now.saturating_duration_since(tokio::time::Instant::now()))
+                    .await;
+                take_budget(&mut s, key(pin, 1), now)
+                    .unwrap_or_else(|w| panic!("cycle {cycle}: throttled at t={t}s (wait {w:?})"));
+            }
+            // The worst hour stays well inside the caps (session 240, pin 120).
+            assert!(
+                per_hour
+                    .iter()
+                    .all(|n| *n <= SIGNER_SESSION_LONG_CAP * 3 / 4),
+                "{per_hour:?}"
+            );
+        }
+    }
+
+    /// L3: the process-wide hourly cap (960) with injected history: 960 grants half an hour ago
+    /// fill it; one fewer leaves room. (The per-minute global window is empty.)
+    #[tokio::test(start_paused = true)]
+    async fn the_global_hourly_cap_holds_with_injected_history() {
+        let t0 = tokio::time::Instant::now();
+        tokio::time::advance(secs(1800)).await;
+        let now = tokio::time::Instant::now();
+        let mut s = fresh();
+        for _ in 0..SIGNER_GLOBAL_LONG_CAP - 1 {
+            s.global.push_back(t0);
+        }
+        take_budget(&mut s, key(1, 1), now).expect("one below the cap still fits");
+        let wait = take_budget(&mut s, key(2, 2), now).unwrap_err();
+        assert!(wait > secs(1790) && wait <= secs(1801), "{wait:?}");
     }
 
     #[test]

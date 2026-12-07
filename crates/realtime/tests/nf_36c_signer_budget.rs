@@ -106,9 +106,12 @@ async fn a_hostile_publisher_cannot_make_the_signer_run_more_than_the_budget_wha
             "{name}: signer ran exactly the budget"
         );
         assert_eq!((signed, throttled), (8, 22), "{name}");
-        // The publisher can only have SEEN proofs that were signed; it may miss the last one when
-        // the viewer's session ended first (observed once in about 20 runs), so this is `<=`; the
-        // exact bound is the signer count above.
+        // `<= 8`, not `== 8`, because the publisher-side count is genuinely racy: restoring `== 8`
+        // with a 20 s wait failed in 2 of 5 runs (the publisher's per-session task did not read a
+        // proof for a viewer that had already torn its session down; the cause is not isolated).
+        // The EXACT bound is the signer count asserted above (`== 8`); this only checks that the
+        // publisher never saw MORE proofs than were signed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(hostile.proofs_seen.load(Ordering::SeqCst) <= 8, "{name}");
         assert!(
             started.elapsed() < Duration::from_secs(40),
@@ -175,9 +178,15 @@ async fn cancellation_wins_over_the_signing_wait() {
     a.connect().await.unwrap();
     b.connect().await.unwrap();
     let mut sa = a.subscribe("t").await.unwrap();
+    let a_calls = calls.clone();
     let mut sb = b
-        .subscribe_with_cancel("t", async {
-            tokio::time::sleep(Duration::from_millis(5)).await
+        // The cancel fires only once A's signer has actually run (A holds the signing slot), so
+        // B is queued behind A's 100 ms spacing and has not signed: the cancel interrupts a real
+        // wait instead of firing before the slot is reached.
+        .subscribe_with_cancel("t", async move {
+            while a_calls.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         })
         .await
         .unwrap();
@@ -288,7 +297,7 @@ async fn an_exhausted_budget_never_fails_before_expiry_signs_nothing_and_then_fa
     // The first object proves the first connection was admitted (its signature is counted).
     assert!(sub.recv().await.unwrap().is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    inject_signer_grants_for_tests(session, 120, Duration::ZERO); // short AND hourly caps full
+    inject_signer_grants_for_tests(session, 240, Duration::ZERO); // short AND hourly caps full
     let err = loop {
         match tokio::time::timeout(Duration::from_secs(8), sub.recv()).await {
             Ok(Ok(Some(_))) => assert!(

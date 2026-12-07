@@ -24,7 +24,7 @@ Proof object: version 2 stays valid, unchanged (153 bytes). A version 3 object (
 - Replay: `E1` and `E2` are per-connection TLS exporters; a captured proof is useless on another connection. `replaces` is inside the signed binding, so it cannot be altered or added by a relay.
 - Forged replace: to name S1 the client must know `E1`, which only S1's two endpoints know. Another tab (a different connection of the same agent) does not know `E1`. An attacker without the agent key cannot produce a proof at all. A compromised same-agent tab could still name its own sibling only if it learned `E1`; it cannot.
 - DoS on another tab: eliminated by construction, since eviction requires knowledge of the victim connection's secret exporter. This is the property the owner wants.
-- Signing-oracle impact: unchanged. The signer signs the same 32-byte challenge shape; no new zome call per renewal; the new input only enlarges what is hashed. The signer budget (8 per 60 s, 60 per hour per publisher+session) still bounds calls.
+- Signing-oracle impact: unchanged. The signer signs the same 32-byte challenge shape; no new zome call per renewal; the new input only enlarges what is hashed. The signer budget (per session 8 per 60 s and 240 per hour, per publisher+session 8 and 120, process-wide 64 and 960) still bounds calls.
 
 ## Safety claim and its limits
 
@@ -34,7 +34,7 @@ Proof object: version 2 stays valid, unchanged (153 bytes). A version 3 object (
 
 ## v2 compatibility
 
-Fail closed. A version 3 proof presented to a v2-only publisher is refused with the TERMINAL `0x4144` (unknown version), so the client must know BEFORE signing whether the publisher supports v3: publisher support detection (an ALPN token or a setup parameter) is itself a wire change and is part of this proposal; a v2 proof to a v3 publisher simply has no `replaces` and behaves exactly as today (accounting only, no eviction). The client chooses v3 only after the publisher advertises it (ALPN or a draft-14 setup parameter); an old publisher never sees v3. No downgrade can cause a close of a third party.
+Fail closed. A version 3 proof (185 bytes) presented to a v2-only publisher is read with `first_proof(PROOF_V2_LEN)`, so the 185-byte object raises `ControlObjectTooLarge` at live.rs ~939-945; the close code and reason token that reach the wire in that case are UNVERIFIED (not claimed to be a terminal `0x4144` "unknown version"). The client therefore must know BEFORE signing whether the publisher supports v3: publisher support detection (an ALPN token or a setup parameter) is itself a wire change and is part of this proposal; a v2 proof to a v3 publisher simply has no `replaces` and behaves exactly as today (accounting only, no eviction). The client chooses v3 only after the publisher advertises it (ALPN or a draft-14 setup parameter); an old publisher never sees v3. No downgrade can cause a close of a third party.
 
 ## Crates that would change
 
