@@ -159,6 +159,20 @@ fn ws_request(
     req
 }
 
+fn ws_video_request(
+    addr: SocketAddr,
+    protocols: &str,
+) -> tokio_tungstenite::tungstenite::http::Request<()> {
+    let mut req = format!("ws://{addr}/api/watch/video")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        header::SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_str(protocols).unwrap(),
+    );
+    req
+}
+
 fn expect_http_status(
     res: Result<
         (
@@ -212,10 +226,7 @@ async fn pre_upgrade_guard_and_auth_reject_unauthenticated_and_cross_origin_requ
         403,
     );
     // 4. Missing Sec-WebSocket-Protocol -> 401.
-    expect_http_status(
-        connect_async(ws_request(addr, None, None, None)).await,
-        401,
-    );
+    expect_http_status(connect_async(ws_request(addr, None, None, None)).await, 401);
     // 5. Missing moq-watch.v1 (only token) -> 401.
     expect_http_status(
         connect_async(ws_request(
@@ -325,7 +336,10 @@ async fn streams_config_then_unchanged_native_opus_packets_and_supports_superses
         }),
     };
     let audio_queue = Arc::new(EncodedAudioQueue::new(config).unwrap());
-    handle.bind_audio_bridge(watch_id.clone(), AudioBridgeState::Ready(audio_queue.clone()));
+    handle.bind_audio_bridge(
+        watch_id.clone(),
+        AudioBridgeState::Ready(audio_queue.clone()),
+    );
 
     // Connect audio consumer generation 1.
     let (mut ws1, _) = connect_async(ws_request(addr, Some(&valid_proto), None, None))
@@ -507,6 +521,70 @@ async fn open_audio_socket_does_not_prevent_abandoned_watch_cleanup() {
 }
 
 #[tokio::test]
+async fn explicit_watch_stop_cancels_video_and_audio_browser_sockets() {
+    let (addr, handle, publisher, watch_id, token) = start_live_watch_server("joint-stop").await;
+    let valid_proto = format!("moq-watch.v1, moq-watch-token.{token}");
+    let config = AudioStreamConfig {
+        sample_rate: 48_000,
+        channels: 1,
+        frame_duration_us: 20_000,
+        alignment: None,
+    };
+    let audio_queue = Arc::new(EncodedAudioQueue::new(config).unwrap());
+    handle.bind_audio_bridge(watch_id.clone(), AudioBridgeState::Ready(audio_queue));
+
+    let (mut audio, _) = connect_async(ws_request(addr, Some(&valid_proto), None, None))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), audio.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::Binary(_)
+    ));
+    let (mut video, _) = connect_async(ws_video_request(addr, &valid_proto))
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), video.next())
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(handle.liveness.video_sockets_open(), 1);
+    assert_eq!(handle.liveness.audio_sockets_open(), 1);
+
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/watch/{watch_id}/stop"))
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(router(handle.clone()), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    for (label, ws) in [("audio", &mut audio), ("video", &mut video)] {
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match frame {
+            Message::Close(Some(frame)) => assert_eq!(
+                u16::from(frame.code),
+                CLOSE_WATCH_ENDED,
+                "{label} connection must close with the owning watch"
+            ),
+            other => panic!("expected {label} watch-ended close, got {other:?}"),
+        }
+    }
+
+    stop_publisher(publisher).await;
+}
+
+#[tokio::test]
 async fn audio_telemetry_sanitizes_unaligned_skew_and_invalid_labels() {
     let mut store = crate::telemetry::BrowserTelemetryStore::default();
     let mut report = crate::telemetry::BrowserTelemetryReport {
@@ -573,7 +651,10 @@ async fn audio_telemetry_sanitizes_unaligned_skew_and_invalid_labels() {
     let snap = handle.telemetry().snapshot_for(&watch_id).unwrap();
     let audio = snap.audio.unwrap();
     assert_eq!(audio.sync_mode, "unaligned");
-    assert_eq!(audio.av_skew_ms, None, "unaligned mode must never report fabricated skew");
+    assert_eq!(
+        audio.av_skew_ms, None,
+        "unaligned mode must never report fabricated skew"
+    );
 
     // In audio_master mode, finite av_skew_ms is preserved.
     report.seq = 2;
@@ -581,7 +662,12 @@ async fn audio_telemetry_sanitizes_unaligned_skew_and_invalid_labels() {
     report.audio.as_mut().unwrap().av_skew_ms = Some(-4.2);
     let _ = store.ingest(&watch_id, 0, report, std::time::Instant::now());
     assert_eq!(
-        store.snapshot_for(&watch_id).unwrap().audio.unwrap().av_skew_ms,
+        store
+            .snapshot_for(&watch_id)
+            .unwrap()
+            .audio
+            .unwrap()
+            .av_skew_ms,
         Some(-4.2)
     );
 

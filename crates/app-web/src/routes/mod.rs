@@ -165,7 +165,10 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn audio_bridge_state(&self, watch_id: &str) -> crate::audio_queue::AudioBridgeState {
+    pub(crate) fn audio_bridge_state(
+        &self,
+        watch_id: &str,
+    ) -> crate::audio_queue::AudioBridgeState {
         self.audio_bridge
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -297,6 +300,30 @@ impl Liveness {
     pub(crate) fn current_audio_socket_generation(&self) -> u64 {
         self.audio_ws_generation
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop both browser media sockets when their owning application watch ends.
+    /// Advancing each generation fences queued media before waking the socket task.
+    pub(crate) fn cancel_watch_sockets(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.ws_generation.fetch_add(1, SeqCst);
+        self.audio_ws_generation.fetch_add(1, SeqCst);
+        if let Some(cancel) = self
+            .ws_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = cancel.send(());
+        }
+        if let Some(cancel) = self
+            .audio_ws_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = cancel.send(());
+        }
     }
 
     /// Replace the audio consumer under the caller's active-watch registry lock.

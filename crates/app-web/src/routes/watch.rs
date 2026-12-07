@@ -159,9 +159,14 @@ pub(crate) fn end_current_watch<D: SessionDirectory + Send + Sync + 'static>(
     };
     handle.telemetry().clear();
     handle.clear_audio_bridge();
-    handle
-        .registry()
-        .end_current(serde_json::to_value(&view).unwrap_or(serde_json::Value::Null));
+    {
+        // Retire the browser-visible watch before signalling its sockets. Socket admission
+        // checks the same registry while holding this lock, so a late upgrade cannot slip
+        // between retirement and cancellation.
+        let mut registry = handle.registry();
+        registry.end_current(serde_json::to_value(&view).unwrap_or(serde_json::Value::Null));
+        handle.liveness.cancel_watch_sockets();
+    }
     view
 }
 

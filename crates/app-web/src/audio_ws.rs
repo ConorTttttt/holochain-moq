@@ -121,7 +121,12 @@ async fn forward_audio<D: SessionDirectory + Send + Sync + 'static>(
         (app.encoded_video_queue(), app.watch_op())
     };
     let (Some(video_queue), Some(op)) = (video_queue, op) else {
-        close_with(&mut socket, CLOSE_NO_ACTIVE_WATCH, "no active browser watch").await;
+        close_with(
+            &mut socket,
+            CLOSE_NO_ACTIVE_WATCH,
+            "no active browser watch",
+        )
+        .await;
         return;
     };
 
@@ -137,9 +142,10 @@ async fn forward_audio<D: SessionDirectory + Send + Sync + 'static>(
                 AudioBridgeState::MissingMetadata => {
                     Err((CLOSE_MISSING_METADATA, "missing_audio_metadata"))
                 }
-                AudioBridgeState::Ready(audio_queue) => {
-                    Ok((audio_queue.clone(), handle.liveness.register_audio_socket(audio_queue)))
-                }
+                AudioBridgeState::Ready(audio_queue) => Ok((
+                    audio_queue.clone(),
+                    handle.liveness.register_audio_socket(audio_queue),
+                )),
             }
         }
     };
@@ -188,21 +194,32 @@ async fn forward_audio<D: SessionDirectory + Send + Sync + 'static>(
         Ok(frame) => frame,
         Err(_) => {
             drop(guard);
-            close_with(&mut socket, CLOSE_MISSING_METADATA, "missing_audio_metadata").await;
+            close_with(
+                &mut socket,
+                CLOSE_MISSING_METADATA,
+                "missing_audio_metadata",
+            )
+            .await;
             return;
         }
     };
-    if let Err(why) = send_audio_frame(&mut cancelled, socket.send(Message::Binary(initial_frame))).await {
+    if let Err(why) =
+        send_audio_frame(&mut cancelled, socket.send(Message::Binary(initial_frame))).await
+    {
         drop(cancelled);
         drop(guard);
         match why {
             "superseded" => {
-                close_with(
-                    &mut socket,
-                    CLOSE_SUPERSEDED,
-                    "superseded by a newer audio connection",
-                )
-                .await;
+                if handle.registry().is_current(&watch_id) {
+                    close_with(
+                        &mut socket,
+                        CLOSE_SUPERSEDED,
+                        "superseded by a newer audio connection",
+                    )
+                    .await;
+                } else {
+                    close_with(&mut socket, CLOSE_WATCH_ENDED, "watch ended").await;
+                }
             }
             "send_stalled" => {
                 close_with(
@@ -219,9 +236,17 @@ async fn forward_audio<D: SessionDirectory + Send + Sync + 'static>(
     }
 
     let mut interval = tokio::time::interval(AUDIO_DRAIN_INTERVAL);
-    let reason: &'static str = 'serve: loop {
+    let mut reason: &'static str = 'serve: loop {
         tokio::select! {
-            _ = &mut cancelled => break 'serve "superseded",
+            biased;
+            _ = &mut cancelled => {
+                let reason = if handle.registry().is_current(&watch_id) {
+                    "superseded"
+                } else {
+                    "watch_ended"
+                };
+                break 'serve reason;
+            },
             incoming = socket.recv() => {
                 match incoming {
                     None | Some(Err(_)) => break 'serve "client_disconnected",
@@ -300,6 +325,10 @@ async fn forward_audio<D: SessionDirectory + Send + Sync + 'static>(
         }
     };
 
+    if reason == "superseded" && !handle.registry().is_current(&watch_id) {
+        reason = "watch_ended";
+    }
+
     // Teardown: release ONLY this generation via `guard` drop.
     // Deliberately NEVER calls `registry.socket_disconnected` (audio does not extend watches).
     drop(cancelled);
@@ -312,6 +341,8 @@ async fn forward_audio<D: SessionDirectory + Send + Sync + 'static>(
             "superseded by a newer audio connection",
         )
         .await;
+    } else if reason == "watch_ended" {
+        close_with(&mut socket, CLOSE_WATCH_ENDED, "watch ended").await;
     } else if reason == "send_stalled" {
         close_with(
             &mut socket,
