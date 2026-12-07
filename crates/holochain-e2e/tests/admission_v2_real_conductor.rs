@@ -28,7 +28,8 @@ use holochain_moq_realtime::{
     MoqLivePublication, MoqSubscribeNode, MoqSubscription, RenewalPolicy, RenewingSubscription,
     SubscribeTransport,
 };
-use holochain_types::prelude::GrantedFunctions;
+use holochain::sweettest::{SweetCell, SweetConductorBatch, SweetDnaFile};
+use holochain_types::prelude::{DnaFile, GrantedFunctions};
 use std::{
     collections::HashSet,
     net::{Ipv4Addr, SocketAddr},
@@ -48,6 +49,43 @@ const TRACK: &str = "t";
 /// Directory hash of the committed `moq_directory` DNA (plan RC-1; also checked by
 /// `scripts/ci/verify-dna-artifacts.sh`).
 const DIRECTORY_DNA_HASH: &str = "uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY";
+
+
+// ---------------------------------------------------------------------------------------------
+// the COMMITTED DNA bundle (no rebuild)
+// ---------------------------------------------------------------------------------------------
+
+/// The committed `dna/workdir/moq_directory.dna`, loaded as is. `common::network()` rebuilds the
+/// zomes to wasm and re-packs them on the runner, which yields a different DnaHash than the shipped
+/// artifact (hosted runs 47793505655 and 47843277698 showed `uhC0kHzTbIBsr...`), so every RC test
+/// uses THIS loader instead.
+async fn committed_dna() -> &'static DnaFile {
+    static COMMITTED: tokio::sync::OnceCell<DnaFile> = tokio::sync::OnceCell::const_new();
+    COMMITTED
+        .get_or_init(|| async {
+            let bundle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../dna/workdir/moq_directory.dna");
+            SweetDnaFile::from_bundle(&bundle)
+                .await
+                .expect("load the committed moq_directory.dna bundle")
+        })
+        .await
+}
+
+/// Shadows `common::network` (a local item wins over a glob import): `n` disposable conductors
+/// installed from the committed bundle.
+async fn network(n: usize) -> Network {
+    let dna = committed_dna().await.clone();
+    let mut conductors = SweetConductorBatch::standard(n).await;
+    let apps = conductors.setup_app(APP_ID, &[dna]).await.unwrap();
+    let cells: Vec<SweetCell> = apps
+        .into_inner()
+        .into_iter()
+        .map(|app| app.into_cells().into_iter().next().unwrap())
+        .collect();
+    conductors.exchange_peer_info().await;
+    Network { conductors, cells }
+}
 
 // ---------------------------------------------------------------------------------------------
 // result lines
@@ -270,6 +308,14 @@ fn admin_addr(net: &Network, i: usize) -> SocketAddr {
 /// `DIRECTORY_DNA_HASH` (the sweettest-built bundle is not the committed artifact) or changes.
 #[tokio::test(flavor = "multi_thread")]
 async fn rc_01_dna_hashes_before_and_after() {
+    // The committed bundle's own in-process hash, before any conductor starts.
+    let bundle_hash = committed_dna().await.dna_hash().to_string();
+    if bundle_hash != DIRECTORY_DNA_HASH {
+        rc_fail(
+            1,
+            format!("the committed bundle loads with DnaHash {bundle_hash}, expected {DIRECTORY_DNA_HASH}"),
+        );
+    }
     let net = network(3).await;
     let hashes = |net: &Network| -> Vec<String> {
         net.cells
