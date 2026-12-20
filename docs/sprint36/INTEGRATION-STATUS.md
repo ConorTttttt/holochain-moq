@@ -1,5 +1,7 @@
 # Sprint 3.6 integration status
 
+For the subsequent merge of #16 and #20, see the [consolidated baseline](CONSOLIDATED.md).
+
 Status: **PROVISIONAL**. This branch is an isolated integration candidate, not a release or
 physical-QA candidate. It does not attach live audio to production publication or watch paths.
 

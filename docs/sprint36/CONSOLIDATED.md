@@ -1,0 +1,36 @@
+# Sprint 3.6 consolidated integration
+
+This draft is the baseline for media performance work. Keep release and physical QA gated on owner review. The earlier [candidate report](INTEGRATION-STATUS.md) describes #20 before consolidation.
+
+## Ancestry and hosted evidence
+
+Both upstream drafts target #7, `integration/sprint25-alpha2-convergence` at `e169df221b27079c4ff5f46eff2bb683bab0021c`. The consolidated branch targets the same base so the full CI matrix applies.
+
+| Source | Verified head | GitHub Actions at that head |
+| --- | --- | --- |
+| [#20](https://github.com/ConorTttttt/holochain-moq/pull/20) | `6bd4edbc2c391ac9c448672658c19eaa3994cf28` | [Windows](https://github.com/ConorTttttt/holochain-moq/actions/runs/47812491024) and [Holochain E2E](https://github.com/ConorTttttt/holochain-moq/actions/runs/47812490875) passed. [Fast checks](https://github.com/ConorTttttt/holochain-moq/actions/runs/47812490835) and [browser QA](https://github.com/ConorTttttt/holochain-moq/actions/runs/47812490854) failed. |
+| [#16](https://github.com/ConorTttttt/holochain-moq/pull/16) | `1fea06ce507f09d4e581a9cadc589d316eda5652` | No pull-request or push runs or commit statuses returned. The [separate real-conductor run](https://github.com/ConorTttttt/holochain-moq/actions/runs/47848521228) passed on `b237c49` with #16 code at `0e60714`. The last #16 commit only changed documentation. |
+
+The sole merge base is `5139eb4bcbbf2565e156408d82f3bccb961d1d4f`. Merge `1fee94fd1e449acf640e15f4eaa67f4ffc6f7b2e` has #20 then #16 as parents. #20 contributed 31 unique commits, including #8 browser audio, #10 CI, #13 controls and fixtures, #17 Windows fixture and #18 browser readiness. #16 contributed six more commits covering renewal, signer budgets, receive accounting and handoff evidence. Only the reconnect imports conflicted. The merge retains typed terminal failures and one-time pin re-resolution alongside the budget checks. The relaxed signer budget in app-web applies to tests only.
+
+## Compatibility
+
+The trees under `dna/`, `dnas/` and `crates/protocol/` match #7. The lockfile and protocol documentation match #20. Both inputs already require admission v2 for private peers on both ends. Keep the existing fail-closed behavior for v1. No migration, reinstall, new identity, data reset or repack is required. Confirm with `REQUIRE_HC=1 ./scripts/ci/verify-dna-artifacts.sh`.
+
+| DNA | Verified DnaHash |
+| --- | --- |
+| Directory | `uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY` |
+| Social | `uhC0kvGzdqQD0-sn5KkbXuUa38ZQ7FxnHEgvLzts9xM98AlW9V4YQ` |
+
+## Regression checks
+
+- The unlimited viewer-memory control received zero objects on #20. The fixture now waits for the subscription before opening the subgroup. Three consecutive local runs passed all four cases with the original limits and assertions.
+- Both browsers on #20 saw a persistent outgoing follow but no verified follower. The harness now exercises profile discovery before the reverse follow, as in the social E2E suite. Disposable QA conductors run frequent gossip rounds within the original 75-second deadline. The publisher must still verify the follower. This tests convergence on a local network with accelerated gossip.
+- The hash verifier ignores the exact Holochain 0.7 stdout startup banner and compares the remaining output to the original pinned values. All artifact checksums, both hashes, both locked WASM checks, workflow policy and supply-chain pins passed.
+- Static JavaScript tests (4), frontend tests (109), TypeScript and frontend production build passed.
+
+## Decisions before release
+
+- Review the [network report](../network-foundations/SPRINT-3.6-REPORT.md) for process-wide and shared-path budget contention, stale loss deadlines, renewal fairness and remaining test gaps. Keep the historical reconnect, directory discovery, social restart and screenshare crash findings open pending root-cause evidence.
+- Review [real-conductor findings](../network-foundations/REAL-CONDUCTOR-RESULTS.md) on allowlist visibility, local admin access to signing and diagnostic redaction before wider exposure.
+- Decide [authenticated audio association](../network-foundations/AUDIOVISUAL-PUBLICATION-ARCHITECTURE.md) and tab renewal ownership. Production Opus attachment, native cancellation and physical A/V quality and skew remain separate acceptance work.
