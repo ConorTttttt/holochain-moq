@@ -309,17 +309,24 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
     ownsWatch: () => Boolean(activeWatchId && watchCredential.current?.id === activeWatchId),
   });
 
+  const workerVideoEnabled = new URLSearchParams(window.location.search).get('videoPipeline') === 'worker';
+  const videoSurfaceVisible = !workerVideoEnabled || appView === 'watch';
+  const evaluateVideoFrame = watchAudio.evaluateVideoFrame;
   useEffect(() => {
     const credential = watchCredential.current;
     if (!activeWatchId || !credential || credential.id !== activeWatchId) {
       setVideoStatus('Idle');
       return;
     }
+    // The transferred surface belongs to this mount of the Watch view.
+    if (!videoSurfaceVisible) return;
 
     const isRefreshRecovery = isRefreshRecoveryRef.current;
     isRefreshRecoveryRef.current = false;
 
+    const canvas = canvasRef.current;
     return playWatchVideo({
+      experimentalWorker: workerVideoEnabled && canvas ? { canvas, evaluateVideoFrame } : undefined,
       url: videoUrl,
       token: credential.token,
       ownsWatch: () => watchCredential.current === credential,
@@ -338,7 +345,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
         void client.postWatchTelemetry(credential.id, credential.token, report).catch(() => {});
       },
     });
-  }, [client, videoUrl, activeWatchId]);
+  }, [client, videoUrl, activeWatchId, activeWatchToken, workerVideoEnabled, videoSurfaceVisible, evaluateVideoFrame]);
 
   const handleStartShare = async (e: React.FormEvent) => {
     e.preventDefault();
