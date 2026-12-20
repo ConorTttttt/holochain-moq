@@ -24,18 +24,22 @@
 //! self-contained (it carries the sequence header), so a subscriber can start
 //! decoding at any group's first object.
 
+pub mod dav1d_dl;
 mod decoder;
+pub mod hw;
 mod procstat;
 mod source;
 pub mod svt;
 
 pub use decoder::{
-    validate_access_unit, DecodedFrame, Decoder, RecoveringDecoder, RecoveryEvent, RecoveryStage,
-    MAX_FRAME_PIXELS, MAX_RECOVERY_EVENTS,
+    validate_access_unit, DecodedFrame, DecodedI420Frame, Decoder, RecoveringDecoder,
+    RecoveryEvent, RecoveryStage, MAX_FRAME_PIXELS, MAX_RECOVERY_EVENTS,
 };
 pub use procstat::{
-    cpu_count, cpu_percent, cpu_percent_checked, cpu_percent_total, sample as process_sample,
-    sample_pid as process_sample_pid, uptime_seconds as process_uptime_seconds, ProcSample,
+    cpu_count, cpu_percent, cpu_percent_checked, cpu_percent_total, drm_video_engine_percent,
+    rapl_watts, sample as process_sample, sample_drm_fdinfo, sample_pid as process_sample_pid,
+    sample_rapl_package, uptime_seconds as process_uptime_seconds, DrmFdinfoSample, ProcSample,
+    RaplSample,
 };
 pub use source::{
     synthetic_luma, unix_us, Av1Config, Av1Source, EncoderKind, EncoderStats, ObjectTiming,
