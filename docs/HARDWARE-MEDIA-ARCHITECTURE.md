@@ -1,0 +1,134 @@
+# Hardware Media Pipeline — Architecture & Design
+
+- **Starting commit SHA:** `6bd4edbc2c391ac9c448672658c19eaa3994cf28`
+- **Feature branch:** `feat/hardware-media-pipeline`
+- **Status:** Round 1 design & initial implementation (zero DNA, wire-format, admission, or transport changes)
+
+---
+
+## 1. Design Principles
+
+1. **Additive & reversible:** Software paths (`rav1e 0.8.1`, `rav1d 1.1.0`, optional `SVT-AV1 2.3.x`) remain intact and default until hardware backends are qualified.
+2. **Zero link-time GPU dependencies:** Every optional hardware and native codec library is loaded at runtime via `dlopen` (`libloading 0.8`). Headless Linux CI, Windows, and macOS build cleanly with zero GPU packages installed (`readelf -d` verified: zero `DT_NEEDED` entries for `libva*`, `libdav1d*`, `libSvtAv1Enc*`, or `libnvidia*`).
+3. **Truthful diagnostics:** Software decoding is never reported as hardware acceleration. Missing drivers, missing devices, unimplemented vendors, and unsupported platforms are distinct variants of `BackendAvailability`.
+4. **Control-plane isolation:** Holochain DNAs (`moq_directory.dna`, `moq_social.dna`), `crates/protocol`, `crates/realtime`, and `crates/node` are untouched in Round 1.
+
+---
+
+## 2. Multi-Vendor Hardware Capability Discovery (`crates/codec-av1/src/hw/`)
+
+The discovery interface is deliberately vendor-agnostic so Phase 4 can extract it into `crates/codec-hw` once hardware encoder requirements are proven on real hardware.
+
+```text
+probe_hardware_capabilities() -> HardwareCapabilities
+├── platform: String ("linux-x86_64", ...)
+├── backends: Vec<HwBackendReport>
+│   ├── IntelVaApi         (probed via dlopen libva.so.2 + libva-drm.so.2 on /dev/dri/renderD*)
+│   ├── AmdVaApiAmf        (classified via VA-API vendor on Linux; amfrt64.dll probe on Windows)
+│   ├── IntelQsv           (dlopen probe for libvpl.so.2 / libvpl.dll; Phase 4 candidate)
+│   ├── NvidiaNvencNvdec   (dlopen probe for libnvidia-encode / libnvcuvid; Phase 6)
+│   └── AppleVideoToolbox  (UnsupportedPlatform off macOS; NotImplemented on macOS)
+└── software: SoftwareFallbackReport
+    ├── rav1e_available: true
+    ├── rav1d_available: true
+    ├── svt_av1_available / svt_av1_version   (dlopen libSvtAv1Enc.so.2, pinned 2.3.x)
+    └── native_dav1d_available / version      (dlopen libdav1d.so.7)
+```
+
+Each `HwBackendReport` distinguishes:
+- `BackendAvailability::Available`
+- `BackendAvailability::LibraryMissing { detail }`
+- `BackendAvailability::DeviceMissing { detail }`
+- `BackendAvailability::DriverInitFailed { detail }`
+- `BackendAvailability::NotImplemented { detail }`
+- `BackendAvailability::UnsupportedPlatform { detail }`
+
+Per-profile capabilities (`CodecProfileCapability`) separate `hw_encode` from `hw_decode`, record `max_width` / `max_height` from `vaGetConfigAttributes`, and cover `AV1`, `H.264`, `HEVC`, and `VP9`.
+
+### VA-API Callback Hygiene
+Before calling `vaInitialize`, `vaapi.rs` registers capturing error and quiet info callbacks (`vaSetErrorCallback` / `vaSetInfoCallback`) so `libva` diagnostics never corrupt structured `--json` CLI output, while surfacing driver error messages inside `DriverInitFailed { detail }`.
+
+### Decoder Selection & Fallback Contract
+- `RequestedDecoder::IntelVaApi`: **strictly requires** `VAProfileAV1Profile0` + `VAEntrypointVLD` on a real DRM render node; returns `Err` instead of silently falling back to software.
+- `RequestedDecoder::Auto`: selects `IntelVaApi` → `NativeDav1d` → `Rav1d`, recording exact `active_backend`, `hw_accelerated: bool`, and `fallback_reason: Option<String>`.
+- `RequestedDecoder::NativeDav1d` / `RequestedDecoder::Rav1d`: always report `hw_accelerated: false`.
+
+---
+
+## 3. Round 1 Hardware AV1 Decode Experiment (`hw/vaapi_decode.rs`)
+
+- **Pre-flight gate:** `VaapiAv1Decoder::open()` runs `vaapi::probe_vaapi()` first and refuses to start unless `VAProfileAV1Profile0` + `VAEntrypointVLD` is genuinely advertised.
+- **Zero-link-dep streaming worker:** Spawns `ffmpeg` strictly locked to `-hwaccel vaapi -hwaccel_device <render_node> -hwaccel_output_format vaapi -flags low_delay -c:v av1 -f ivf -i pipe:0`.
+  - With `readback = true`: `-vf hwdownload,format=nv12 -pix_fmt gray -f rawvideo pipe:1` emits exact `width × height` luma bytes for pixel-diff and PSNR verification against `rav1d`.
+  - With `readback = false`: `-f null -` measures pure GPU-resident decode without CPU pixel download.
+- **Telemetry:** Exposes `child_pid()` so `av1-cpu-bench decode-bench` samples `/proc/<pid>/fdinfo/*` (`drm-engine-video` / `drm-engine-vcs`) and `/proc/<pid>/stat` (CPU% and RSS) directly on the decode worker process.
+- **Future promotion:** Once Round 1 validates Intel UHD 770 AV1 decode performance and correctness, Phase 4 evaluates promoting decode/encode to in-process `libva` (`VAPictureParameterBufferAV1`) or `libvpl` (oneVPL) inside `crates/codec-hw` to eliminate subprocess pipe/IVF overhead and enable zero-copy GPU surfaces.
+
+---
+
+## 4. Runtime-Loaded Native `libdav1d` (`crates/codec-av1/src/dav1d_dl.rs`)
+
+- Dynamically loads `libdav1d.so.7` (`1.5.3` on Ubuntu 26.04.1) via `libloading` with padded `#[repr(C)]` ABI structs verified against `rav1d 1.1.0`'s dav1d-compatible headers.
+- Enforces `validate_access_unit()` before calling `dav1d_send_data`.
+- Verified pixel-for-pixel identical (`max_abs_luma_diff == 0`) to `rav1d 1.1.0` in unit tests.
+- Clearly classified as **software decoding** (`hw_accelerated: false`).
+
+---
+
+## 5. Phase 5 Design — GPU-Resident `FrameHandle` & Three-Tier Pipeline
+
+> **Design only in Round 1.** Do not refactor `crates/video::RawVideoFrame` across the workspace until the first hardware encoder backend proves concrete surface and stride requirements.
+
+### Current Baseline (`crates/video/src/frame.rs`)
+`RawVideoFrame` is currently a tightly packed planar 8-bit I420 CPU buffer (`y`/`u`/`v: Vec<u8>`) with `sequence` and `capture_timestamp_ms`. `FrameQueue` already enforces bounded `push_drop_oldest` eviction.
+
+### Proposed Additive `FrameHandle` Model
+Keep `RawVideoFrame` unchanged and introduce an additive envelope alongside it:
+
+```rust
+pub enum FrameBacking {
+    Cpu(RawVideoFrame),
+    Gpu(Arc<dyn GpuSurface>),
+}
+
+pub struct FrameHandle {
+    pub sequence: u64,
+    pub capture_timestamp_ms: u64,
+    pub capture_monotonic_ns: Option<u64>, // t0 for stage-decomposed latency
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: PixelFormat,         // I420, Nv12, P010, Bgra8, Yuyv
+    pub colourimetry: Colourimetry,        // BT.709 / BT.601, limited / full
+    pub damage_rects: Option<Vec<DamageRect>>,
+    pub backing: FrameBacking,
+}
+
+pub trait GpuSurface: Send + Sync + std::any::Any {
+    fn backend_kind(&self) -> GpuBackendKind;     // DmaBuf, D3D11, IoSurface, Cuda, Vulkan
+    fn dimensions(&self) -> (u32, u32);
+    fn pixel_format(&self) -> PixelFormat;
+    fn adapter_id(&self) -> Option<u64>;          // DRM node or DXGI LUID
+    fn download_to_cpu(&self) -> Result<RawVideoFrame, VideoSourceError>;
+}
+```
+
+### Cross-Platform Resource Ownership Evaluation
+
+| Platform | Native Handle | RAII Cleanup on `Drop` | Key Pitfalls & Trade-offs |
+|---|---|---|---|
+| **Linux** | DMA-BUF FD(s) + explicit DRM format modifier | `F_DUPFD_CLOEXEC`-owned FD close + PipeWire buffer requeue token | Requires explicit modifier fixation (avoid modifier-less `mmap` on tiled buffers) and startup `16×16` probe (some Intel modifiers rejected by VA-API). Requires native PipeWire client replacing `gst-launch-1.0`. |
+| **Windows** | `ID3D11Texture2D` (BGRA/NV12) | COM `Release()` via `windows-rs` | Hybrid laptops return `DXGI_ERROR_UNSUPPORTED` on dGPU DDA; WGC handles cross-GPU capture. Compare adapter LUID before zero-copy interop. Avoid cross-process D3D12↔D3D11 stalls. |
+| **macOS** | `IOSurface`-backed `CVPixelBuffer` | `CFRelease` / `CVBufferRelease` | Direct zero-copy from ScreenCaptureKit to VideoToolbox (`H.264`/`HEVC`). No Apple Silicon hardware AV1 encode. Requires TCC Screen Recording and Microphone grants. |
+
+### Three-Tier Media Pipeline
+
+| Tier | Path | When Used | Trade-offs |
+|---|---|---|---|
+| **Tier 0** | GPU capture → GPU CSC/scale (VPP) → Hardware encode | Native Wayland DMA-BUF + VA-API VPP, Windows DXGI/WGC + D3D11 VideoProcessorBlt, macOS ScreenCaptureKit → VideoToolbox | Lowest CPU and RAM bus traffic (eliminates ~1.37 GB/s at 1080p60 and ~5.47 GB/s at 4K60); highest driver/modifier complexity. |
+| **Tier 1** | CPU capture → SIMD convert / GPU upload → Hardware encode | Camera/file/synthetic sources, modifier rejection fallback, cross-adapter GPU mismatch | Immediate hardware encode offload with modest upload overhead; ideal stepping stone for Phase 4. |
+| **Tier 2** | CPU capture → Software encode (`rav1e` / `SVT-AV1`) | No GPU, headless CI, driver init failure, session limit reached, explicit override | Guaranteed royalty-free portability; highest CPU load and thermal ceiling. |
+
+### Key Trade-offs Before Refactoring
+- **Queue eviction & pool starvation:** When `FrameQueue` drops an oldest `FrameHandle`, dropping its `Arc<dyn GpuSurface>` immediately returns the compositor buffer — essential for avoiding PipeWire `<3` buffer stalls.
+- **Luma-only decoder/playback boundary:** Both `DecodedFrame` (`crates/codec-av1`) and `VideoPicture` (`crates/playback`) currently carry luma-only bytes. Full-colour hardware presentation requires extending them to planar YUV or `FrameHandle` additively.
+- **Wire format & access control:** Multi-codec negotiation (`AV1` + `H.264`/`HEVC`) requires an explicit, approved additive protocol extension in `crates/realtime/src/media.rs` (currently `WIRE_VERSION = 1` rejects unknown flag bits) and session capability exchange — distinct from `crates/protocol/src/capability.rs` (which is access control).
