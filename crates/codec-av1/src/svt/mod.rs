@@ -202,8 +202,11 @@ pub struct SvtConfig {
     pub fps: u32,
     /// SVT `enc_mode`: 0 = slowest/best ..= 13 = fastest. Stage 17E measured 10.
     pub preset: i8,
-    /// CRF quality, 1 (best) ..= 63. Stage 17E measured 35.
+    /// CRF quality, 1 (best) ..= 63. Stage 17E measured 35. Ignored when `target_bitrate_kbps`
+    /// is `Some(...)` (CBR mode).
     pub crf: u32,
+    /// Optional CBR target bitrate in kbps (`None` preserves the existing CRF default).
+    pub target_bitrate_kbps: Option<u32>,
     /// Library-scheduled IDR every this many frames. `None` (the production policy): the library
     /// never starts a keyframe by itself; the caller forces every one, exactly as the rav1e worker
     /// does.
@@ -223,6 +226,7 @@ impl SvtConfig {
             fps,
             preset: 10,
             crf: 35,
+            target_bitrate_kbps: None,
             intra_period: None,
             level_of_parallelism: 0,
             max_in_flight: 1,
@@ -248,6 +252,9 @@ impl SvtConfig {
         }
         if !(1..=63).contains(&self.crf) {
             bail!("SVT-AV1 CRF {} is outside 1..=63", self.crf);
+        }
+        if self.target_bitrate_kbps == Some(0) {
+            bail!("target_bitrate_kbps must be > 0");
         }
         if self.intra_period == Some(0) {
             bail!("intra_period must be at least 1 frame");
@@ -354,10 +361,16 @@ impl SvtEncoder {
             c.frame_rate_denominator = 1;
             c.encoder_bit_depth = 8;
             c.encoder_color_format = ffi::EB_YUV420;
-            // Rate control mode 0 with adaptive quantization on (its default) is CRF; `qp` is the
-            // CRF value. This is what `SvtAv1EncApp --crf N` sets.
-            c.rate_control_mode = ffi::SVT_AV1_RC_MODE_CQP_OR_CRF;
-            c.qp = cfg.crf;
+            if let Some(kbps) = cfg.target_bitrate_kbps {
+                // CBR rate control: SVT-AV1 expects `target_bit_rate` in bits/second.
+                c.rate_control_mode = ffi::SVT_AV1_RC_MODE_CBR;
+                c.target_bit_rate = kbps.saturating_mul(1000);
+            } else {
+                // Rate control mode 0 with adaptive quantization on (its default) is CRF; `qp` is the
+                // CRF value. This is what `SvtAv1EncApp --crf N` sets.
+                c.rate_control_mode = ffi::SVT_AV1_RC_MODE_CQP_OR_CRF;
+                c.qp = cfg.crf;
+            }
             c.level_of_parallelism = cfg.level_of_parallelism;
             // SAFETY: `handle` came from `init_handle`; `c` is fully initialised.
             check(
@@ -747,6 +760,10 @@ mod tests {
         assert!(bad(&|c| c.preset = 14).contains("preset"));
         assert!(bad(&|c| c.crf = 0).contains("CRF"));
         assert!(bad(&|c| c.intra_period = Some(0)).contains("intra_period"));
+        assert!(bad(&|c| c.target_bitrate_kbps = Some(0)).contains("target_bitrate_kbps"));
         SvtConfig::new(1280, 720, 15).validate().unwrap();
+        let mut cbr = SvtConfig::new(1280, 720, 30);
+        cbr.target_bitrate_kbps = Some(2500);
+        cbr.validate().unwrap();
     }
 }
