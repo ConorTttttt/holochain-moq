@@ -58,6 +58,12 @@ The original Linux capture teardown test needed manual termination of an orphane
 
 [Hosted Firefox](https://github.com/ConorTttttt/holochain-moq/actions/runs/50671828253) on `f6192e6` missed the first profile write while Chromium passed. The updated harness polls the disposable bootstrap more often and checks mutual peer addresses on both DNAs before social writes. Profile and follow assertions keep the existing deadlines. Both Chromium and Firefox passed all 19 checks locally with this change. Check the PR for hosted results at the latest commit.
 
+## Clean run and hosted follow-up
+
+With no other local builds or browser tests running, the same workspace command on `7c4ae0e` passed 835 tests with zero failures. The six ignored cases cover physical devices and the NF-H6 measurement harness. [Hosted browser QA](https://github.com/ConorTttttt/holochain-moq/actions/runs/50673059094) and [Windows](https://github.com/ConorTttttt/holochain-moq/actions/runs/50673059111) passed on that revision.
+
+The [hosted Rust step](https://github.com/ConorTttttt/holochain-moq/actions/runs/50673059073) on the same revision timed out waiting for the viewer subscription. The memory fixture had independently spawned the namespace and session tasks, so an immediate subscription could arrive before registration. A biased select now polls namespace registration first. Three further runs of the four-case suite passed with CI concurrency. No production code or receive thresholds changed.
+
 ## Decisions before release
 
 - Review the [network report](../network-foundations/SPRINT-3.6-REPORT.md) for process-wide and shared-path budget contention, stale loss deadlines, renewal fairness and remaining test gaps. Keep the historical reconnect, directory discovery, social restart and screenshare crash findings open pending root-cause evidence.

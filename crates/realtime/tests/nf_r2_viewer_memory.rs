@@ -160,10 +160,13 @@ async fn run_case(label: &str, limits: &str, hostile: Hostile) -> (String, Strin
     }
     .produce();
     let run = tokio::spawn(async move {
-        let _ = session.run().await;
-    });
-    let ann = tokio::spawn(async move {
-        let _ = publisher.publish_namespace(tracks_reader).await;
+        // moq-transport registers the namespace on the first poll. Do that
+        // before session.run() can dispatch the child's immediate SUBSCRIBE.
+        tokio::select! {
+            biased;
+            _ = publisher.publish_namespace(tracks_reader) => {},
+            _ = session.run() => {},
+        }
     });
     // Wait for the actual subscription before opening the single live subgroup.
     // A fixed sleep can miss a slow viewer on a busy runner.
@@ -248,7 +251,6 @@ async fn run_case(label: &str, limits: &str, hostile: Hostile) -> (String, Strin
         Err(_) => "not-closed".to_string(),
     };
     run.abort();
-    ann.abort();
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let line = stdout
         .lines()
