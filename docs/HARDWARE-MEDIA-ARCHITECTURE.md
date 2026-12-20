@@ -132,3 +132,64 @@ pub trait GpuSurface: Send + Sync + std::any::Any {
 - **Queue eviction & pool starvation:** When `FrameQueue` drops an oldest `FrameHandle`, dropping its `Arc<dyn GpuSurface>` immediately returns the compositor buffer — essential for avoiding PipeWire `<3` buffer stalls.
 - **Luma-only decoder/playback boundary:** Both `DecodedFrame` (`crates/codec-av1`) and `VideoPicture` (`crates/playback`) currently carry luma-only bytes. Full-colour hardware presentation requires extending them to planar YUV or `FrameHandle` additively.
 - **Wire format & access control:** Multi-codec negotiation (`AV1` + `H.264`/`HEVC`) requires an explicit, approved additive protocol extension in `crates/realtime/src/media.rs` (currently `WIRE_VERSION = 1` rejects unknown flag bits) and session capability exchange — distinct from `crates/protocol/src/capability.rs` (which is access control).
+
+---
+
+## 6. GPU Surface Requirements for Zero-Copy Capture-to-Encode (Round 2)
+
+Empirical Round 1 & Round 2 measurements on Intel UHD Graphics 770 quantify why Tier 0
+zero-copy matters:
+- **Decode side (Round 1, `1080p60`):** pure GPU-resident `vaapi --no-readback` needed **`2.4%` CPU** vs **`30.7–32.9%` CPU** with CPU readback (~90% of CPU overhead is surface download + pipe copy).
+- **Encode side (Round 2, `1080p60`):** Tier 1 `h264_vaapi_lp` (`cpu-upload` via pipe + `format=nv12,hwupload`) needed **`17.6–21.8%` CPU** vs `96.6–260.0%` CPU for software AV1 — and most of that remaining `17.6–21.8%` is CPU-side I420→NV12 packing, `hwupload`, and pipe copy (`~3.1 MB/frame × 60 fps ≈ 187 MB/s` raw I420 + `~187 MB/s` NV12 staging).
+- At `4K60`, raw CPU staging quadruples to **`~1.5 GB/s`** per plane format conversion, making zero-copy mandatory for low-power 4K60.
+
+### 6.1 Linux DMA-BUF & VA-API Surface Contract
+| Requirement | Specification / API | Pitfall to Avoid |
+|---|---|---|
+| **Import handle** | `VADRMPRIMESurfaceDescriptor` via `vaCreateSurfaces` with `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2` | Legacy `DRM_PRIME` drops per-plane format modifiers and fails on tiled Intel buffers. |
+| **Format modifiers (Intel Alder Lake)** | Negotiate explicit modifiers (`I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS`, `Y_TILED`, fallback `DRM_FORMAT_MOD_LINEAR`) via PipeWire `SPA_PROP_videoModifier` fixation | Modifier-less `mmap` reads scrambled tiles. Run a **startup `16×16` VA-API import probe** because some compositor-advertised CCS modifiers are rejected by `iHD` encode. |
+| **Pixel format & CSC** | Wayland compositors commonly emit `BGRx`/`ARGB8888` (`XRGB8888`); hardware H.264/HEVC/AV1 encoders require `NV12` (8-bit) or `P010` (10-bit). Perform CSC + scaling on GPU via **VA-API VPP** (`VAProcPipelineParameterBuffer`) rather than CPU `swscale`. | Never convert `BGRx → I420 → NV12` on CPU; keep `BGRx` GPU-resident into VPP. |
+| **Buffer pool & lifetime** | PipeWire `SPA_DATA_DmaBuf` pools are small (typically 3–6 buffers). Wrap each FD with `F_DUPFD_CLOEXEC` and hold the PipeWire buffer-return token inside `Arc<dyn GpuSurface>`. | Holding queued frames past pool depth stalls the compositor. Bounded `FrameQueue::push_drop_oldest` must drop the oldest `FrameHandle` immediately to requeue its buffer. |
+| **Synchronisation** | Honour implicit kernel `dma_buf` reservation fences or explicit `sync_file` / `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` before submitting `vaBeginPicture` / `vaEndPicture`. | Reading a compositor-written surface without waiting produces tearing/half-frame artefacts. |
+| **Low-power engine** | Prefer `VAEntrypointEncSliceLP` (`low_power = true`) on Intel UHD 770. | Round 2 verified `EncSliceLP` uses **`0.0%` GPU render engine** and avoids the `iHD 26.1.2` `EncSlice` tight-CBR `scrolling-text` IDR/chroma collapse (`8.81 dB` vs `23.80 dB`). |
+
+### 6.2 Mapping `FrameHandle` Across Platforms
+| Platform | `GpuSurface` Handle | Zero-Copy Capture → CSC → Encode Path | Adapter Check |
+|---|---|---|---|
+| **Linux** | `VADRMPRIMESurfaceDescriptor` (DMA-BUF FDs + modifier) | Native `libpipewire` (`SPA_DATA_DmaBuf`) → VA-API VPP (`BGRx→NV12`) → `h264_vaapi` / `hevc_vaapi` `EncSliceLP` | Match `/dev/dri/renderD*` device node; fallback to Tier 1 `MemFd` upload on mismatch or probe failure. |
+| **Windows** | `ID3D11Texture2D` (shared handle / keyed mutex) | DXGI DDA (or WGC on hybrid laptops) → `ID3D11VideoContext::VideoProcessorBlt` → Intel oneVPL / NVENC / AMF | Compare `DXGI_ADAPTER_DESC::AdapterLuid`; fallback to CPU staging on cross-GPU mismatch. |
+| **macOS** | `IOSurface`-backed `CVPixelBuffer` | ScreenCaptureKit → VideoToolbox (`VTCompressionSession`) | Unified memory on Apple Silicon; zero adapter mismatch, requires TCC grants. |
+
+---
+
+## 7. Native `libdav1d` Optional Application Decoder Adoption Assessment (Round 2)
+
+### 7.1 Evidence Summary (Round 1 Measured Data, Intel i5-12500T)
+| Metric (`1080p60` `moving-content`, 30 s paced) | `rav1d 1.1.0` (1t) | `libdav1d 1.5.3` (1t) | `libdav1d 1.5.3` (4t) |
+|---|---:|---:|---:|
+| Sustained / target FPS | **18.95 / 60** (cannot keep up) | **60.00 / 60** | **60.00 / 60** |
+| CPU% (1 core = 100%) | **99.9%** (saturated) | **45.8%** | **54.7%** |
+| p50 / p95 / p99 latency (ms) | 49.64 / 87.39 / 103.31 | **6.94 / 12.00 / 24.14** | **4.51 / 6.04 / 19.23** |
+| RSS (MB) | 38.8 | 38.0 | 39.3 |
+| Pixel correctness vs `rav1d` | Baseline | **Bit-exact Y/U/V (`diff=0`)** | **Bit-exact luma (`diff=0`)** |
+
+### 7.2 Integration Points & Minimal Adoption Design
+1. **Where decoding actually lives:**
+   - `crates/codec-av1/src/decoder.rs`: `Decoder` and `RecoveringDecoder`.
+   - `crates/av-subscribe/src/lib.rs`: `VideoReceiver` wraps `RecoveringDecoder` directly (zero Holochain dependency).
+   - `crates/screenshare`: consumes `VideoReceiver` / `Decoder`.
+   - **Browser viewers** (`frontend/`, `watchVideo.ts`) use WebCodecs `VideoDecoder` and are **unaffected** by native `libdav1d`.
+2. **Loading strategy — runtime `dlopen` (recommended) vs. compile-time linking:**
+   - **Recommend keeping `dav1d_dl.rs` runtime `dlopen`** (`libdav1d.so.7` on Linux; future `dav1d.dll` / `libdav1d.7.dylib`): preserves zero mandatory native build dependencies on headless CI, Windows, and macOS, avoids `cargo` supply-chain churn, and lets the app run identically whether or not `libdav1d` is installed.
+   - Add an explicit opt-in selector (e.g. `DecoderBackendChoice` / `HOLOCHAIN_MOQ_AV1_DECODER=rav1d|dav1d|auto`, keeping **`rav1d` as the default** until cross-platform qualification completes).
+   - Report the active backend (`"rav1d"` vs `"dav1d"`) and `hw_accelerated: false` truthfully in diagnostics.
+3. **Hostile-bitstream safety & mitigating the `rav1d 1.1.0` abort:**
+   - Both backends **must** continue passing `validate_access_unit()` and enforcing `MAX_FRAME_PIXELS` (`35_651_584`) before decoding.
+   - `rav1d 1.1.0` has a known upstream abort (`unwrap()` inside `extern "C"` `on_error` in single-threaded mode) on corrupted tile data. C `libdav1d 1.5.3` returns a negative error code instead of aborting — making optional `libdav1d` strictly **more resilient** to corrupt tiles *when* the input framing and ABI contract are guarded.
+   - Fuzz-test `NativeDav1dDecoder` with malformed/truncated OBUs and corrupt tile payloads before making `auto` prefer `dav1d` over `rav1d` in production.
+4. **ABI / layout hardening & cross-platform packaging:**
+   - `dav1d_dl.rs` already asserts `offset_of!` / `size_of!` at compile time against `rav1d`'s C-compatible structs, adds 512-byte trailing padding, handles negative strides, and validates `bpc == 8`, `layout == I420 (1)`, non-null planes, and positive dimensions.
+   - Add an explicit **major-version check** (`dav1d_version()` major == `1`) before calling `dav1d_open`, matching `svt/mod.rs`'s version-pin discipline.
+   - **Threading & latency:** `n_threads = 1, max_frame_delay = 1` already hits `60/60 fps` at `45.8%` CPU (`1080p60`) with minimal RSS and 1-in/1-out zero-delay semantics; reserve `n_threads = 2–4` for higher-resolution or heavy-grain streams where `p50` latency matters more than CPU%.
+   - **Colour boundary:** `DecodedFrame` is currently luma-only; `decode_i420()` is already implemented additively on both `Decoder` and `NativeDav1dDecoder` for full-colour native playback when `crates/playback::VideoPicture` is extended.
+   - **Packaging:** Ubuntu 26.04 ships `libdav1d7 1.5.3-1` in `main`; Windows/macOS installers can ship an optional signed `dav1d.dll`/`libdav1d.7.dylib` alongside the binary, falling back seamlessly to `rav1d 1.1.0` if absent.

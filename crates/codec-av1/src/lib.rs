@@ -36,10 +36,10 @@ pub use decoder::{
     RecoveryEvent, RecoveryStage, MAX_FRAME_PIXELS, MAX_RECOVERY_EVENTS,
 };
 pub use procstat::{
-    cpu_count, cpu_percent, cpu_percent_checked, cpu_percent_total, drm_video_engine_percent,
-    rapl_watts, sample as process_sample, sample_drm_fdinfo, sample_pid as process_sample_pid,
-    sample_rapl_package, uptime_seconds as process_uptime_seconds, DrmFdinfoSample, ProcSample,
-    RaplSample,
+    cpu_count, cpu_percent, cpu_percent_checked, cpu_percent_total, drm_render_engine_percent,
+    drm_video_engine_percent, rapl_watts, sample as process_sample, sample_drm_fdinfo,
+    sample_pid as process_sample_pid, sample_rapl_package,
+    uptime_seconds as process_uptime_seconds, DrmFdinfoSample, ProcSample, RaplSample,
 };
 pub use source::{
     synthetic_luma, unix_us, Av1Config, Av1Source, EncoderKind, EncoderStats, ObjectTiming,

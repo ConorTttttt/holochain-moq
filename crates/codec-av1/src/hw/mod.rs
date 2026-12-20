@@ -15,6 +15,7 @@
 
 pub mod vaapi;
 pub mod vaapi_decode;
+pub mod vaapi_h264_encode;
 
 use crate::dav1d_dl::{NativeDav1dDecoder, NativeDav1dLibrary};
 use crate::decoder::{DecodedFrame, Decoder};

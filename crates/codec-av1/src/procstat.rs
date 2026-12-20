@@ -441,6 +441,17 @@ pub fn drm_video_engine_percent(prev: &DrmFdinfoSample, now: &DrmFdinfoSample) -
     Some(busy_ns * 100.0 / dt_ns)
 }
 
+/// GPU render/3D engine busy percentage between two [`DrmFdinfoSample`] readings.
+pub fn drm_render_engine_percent(prev: &DrmFdinfoSample, now: &DrmFdinfoSample) -> Option<f64> {
+    let dt_us = now.at_monotonic_us.saturating_sub(prev.at_monotonic_us);
+    if dt_us == 0 {
+        return None;
+    }
+    let dt_ns = dt_us.saturating_mul(1000) as f64;
+    let busy_ns = now.render_engine_ns.saturating_sub(prev.render_engine_ns) as f64;
+    Some(busy_ns * 100.0 / dt_ns)
+}
+
 /// Point-in-time Linux RAPL package energy sample from `/sys/class/powercap/intel-rapl:0/energy_uj`.
 ///
 /// Returns `None` cleanly on `EACCES` (CVE-2020-8694 default permissions), missing sysfs,
@@ -574,6 +585,24 @@ drm-resident-system0:\t4096 KiB
         };
         let pct = drm_video_engine_percent(&prev, &now).unwrap();
         assert!((pct - 50.0).abs() < 0.01, "expected 50%, got {pct}");
+
+        let rprev = DrmFdinfoSample {
+            driver: Some("i915".into()),
+            video_engine_ns: 0,
+            render_engine_ns: 200_000_000,
+            resident_mem_bytes: None,
+            at_monotonic_us: 1_000_000,
+        };
+        let rnow = DrmFdinfoSample {
+            driver: Some("i915".into()),
+            video_engine_ns: 0,
+            render_engine_ns: 450_000_000,
+            resident_mem_bytes: None,
+            at_monotonic_us: 2_000_000,
+        };
+        let rpct = drm_render_engine_percent(&rprev, &rnow).unwrap();
+        assert!((rpct - 25.0).abs() < 0.01, "expected 25%, got {rpct}");
+        assert_eq!(drm_render_engine_percent(&rnow, &rnow), None);
     }
 
     #[test]

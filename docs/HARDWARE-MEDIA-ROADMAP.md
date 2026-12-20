@@ -18,19 +18,31 @@
 
 ---
 
-## Next Sprint — Phase 2/4: First Hardware Encoder & SVT-AV1 Modernisation
+## Round 2 (Completed — `feat/hardware-media-pipeline-r2`)
+- Base: `origin/feat/hardware-media-pipeline` (`e0f74779ed2d37e3c94827a7681c668fac8d1188`, PR #22 remains in draft).
+- **SVT-AV1 `v4.3.0` evaluation (scratch build, full AVX2/AVX512 SIMD via scratch-local `nasm 3.01-1`):**
+  - Audited breaking C-ABI changes vs `2.3.0`, confirmed undocumented dual-thread `eos_received`/`eos_sent` split persists, and **reproduced in-process multi-instance `SIGSEGV` (1/5 runs)** — keeping the `LIVE` gate mandatory.
+  - Measured matched-bitrate `1080p30` & `1080p60` vs `rav1e 0.8.1` and `SVT-AV1 2.3.0`: `--rtc 0` cut sustained `1080p60 @ 4000k` CPU by **42% at p10** (`260% → 150%`) and **37% at p12** (`154% → 97%`) with 7× lower child RSS; `--rtc 1` severely undershot CBR targets on synthetic content.
+  - Verified **`--rtc 1 --preset 8 --scm 1/3`** breakthrough on desktop/text (`static-desktop`: `986 → 34 kbps`, `PSNR 89.1 dB`, `SSIM 1.0000`; `scrolling-text`: `1208 → 154 kbps`, `PSNR 94.9 dB`, `SSIM 1.0000` at `44.4 fps`).
+- **Offline Intel VA-API H.264 encoder prototype (`crates/codec-av1/src/hw/vaapi_h264_encode.rs`):**
+  - Strictly hardware-gated (`EncSliceLP` / `EncSlice`, 0 B-frames, inline SPS/PPS on all IDRs, `AnnexBAuSplitter`, zero `MediaObject` coupling, explicit refusal without fallback).
+  - Measured **`17.6–18.0%` CPU** at sustained `1080p60` (`EncSliceLP`, `0.0%` render engine, `27–35%` VDBox, `0` drops) and isolated a reproducible `iHD 26.1.2` `EncSlice` tight-CBR `scrolling-text` IDR/chroma collapse (`8.81 dB` vs `23.80 dB`).
+- **Zero-copy GPU surface requirements & native `libdav1d` adoption assessment:** Added Sections 6 & 7 of `docs/HARDWARE-MEDIA-ARCHITECTURE.md`.
+- **Full Round 2 measurements:** `docs/HARDWARE-MEDIA-ROUND2-BENCHMARKS.md`.
+
+---
+
+## Next Sprint — Round 3: In-Process `libva`, SVT-AV1 v4.3.0 Qualification & Optional `libdav1d`
 1. **Reconcile PR #16 and PR #20** (external dependency — do not duplicate admission/reconnect work in media branches).
-2. **Prototype first hardware encoder (`crates/codec-hw`):**
-   - Start on available physical hardware: Intel UHD 770 VA-API (`H.264` / `HEVC` low-power `VAEntrypointEncSliceLP`) and/or Intel oneVPL (`libvpl.so.2` + `libmfx-gen1.2`), keeping `dlopen` loading and zero CI GPU dependencies.
-   - Enforce strict ultra-low-latency profile: **0 lookahead, 0 B-frames, 1–2 frame VBV**, inline SPS/PPS or Sequence Header OBU on every keyframe aligned to MoQ Group boundaries.
-   - Add out-of-process startup probe (`--probe-hw`, bounded timeout) so driver segfaults never take down the Holochain conductor.
-   - Keep `crates/video-adapt` wired through a clean `EncoderControl` trait supporting dynamic bitrate, FPS, and forced-IDR requests.
+2. **In-process VA-API H.264/HEVC encoder (`crates/codec-hw`):**
+   - Replace `ffmpeg` subprocess pipe with `dlopen`-loaded `libva` (`EncSliceLP`) + `VADRMPRIMESurfaceDescriptor` (`DRM_PRIME_2`) to eliminate the `~2 frame` subprocess latency (`36 ms` @ 60 fps) and most of the `17.6–21.8%` Tier 1 upload CPU.
+   - Add startup `16×16` modifier probe + out-of-process `--probe-hw` guard + `EncoderControl` trait.
    - *Gate:* Requires explicit approval before changing wire codec IDs (`crates/realtime/src/media.rs`) or production default encoders.
-3. **Qualify newer stable SVT-AV1 (3.x / 4.x `--rtc`):**
-   - Regenerate `crates/codec-av1/src/svt/ffi.rs` via `tools/gen_svt_ffi/` in an isolated branch/feature.
-   - Re-verify dual-thread FIFO safety and multi-instance process stability.
-   - Benchmark speed, CPU%, VMAF/PSNR, keyframe sizes, live bitrate adaptation, and screen-content text quality against `rav1e 0.8.1` and SVT-AV1 `2.3.0`.
-   - Keep `rav1e` and SVT-AV1 `2.3.x` until qualified.
+3. **SVT-AV1 `v4.3.0` opt-in qualification:**
+   - Regenerate `crates/codec-av1/src/svt/ffi.rs` (or separate `svt4`) via `tools/gen_svt_ffi/`, keeping `LIVE` gate and `2.3.x` / `rav1e 0.8.1` fallbacks.
+   - Tune `--rtc 1` CBR QP ceiling/rate-control parameters to eliminate undershoot; validate `--rtc 1 --preset 8 --scm 1` on real desktop captures.
+4. **Opt-in `libdav1d` in `RecoveringDecoder` / `VideoReceiver`:**
+   - Add explicit `HOLOCHAIN_MOQ_AV1_DECODER=rav1d|dav1d|auto` (default `rav1d`), major-version pin (`dav1d_version()` major == `1`), and malformed-tile fuzz verification before considering `auto` default.
 
 ---
 
