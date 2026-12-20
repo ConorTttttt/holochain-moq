@@ -44,6 +44,14 @@ pub const T: Duration = Duration::from_secs(20);
 /// A real Ed25519 keypair and the `AgentPubKeyB64` Holochain would print for it, built by hand
 /// from the documented wire format (there is no conductor here to mint one).
 pub fn keypair(seed: u8) -> (SigningKey, AgentPubKeyB64) {
+    // The regression suites make hundreds of connections per publisher: lift the production
+    // signer budget (tests of the budget itself use `keypair_strict` and never call this).
+    holochain_moq_realtime::admission::relax_signer_budget_for_tests();
+    keypair_strict(seed)
+}
+
+/// Like [`keypair`] but leaves the production signer budget in force.
+pub fn keypair_strict(seed: u8) -> (SigningKey, AgentPubKeyB64) {
     let signing = SigningKey::from_bytes(&[seed; 32]);
     let mut raw = Vec::with_capacity(39);
     raw.extend_from_slice(&AGENT_PREFIX);
@@ -523,4 +531,94 @@ pub async fn read_first_control_object(subscriber: &mut Subscriber) -> Result<By
         return group.read_next().await?.context("no object");
     }
     bail!("could not subscribe")
+}
+
+// ------------------------------------------------------------------------------------------
+// A hostile publisher: accepts MANY connections and ends each one right after the proof
+// ------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub enum HostileEnd {
+    /// Close with this application code and fixed reason.
+    Close(u32, &'static str),
+    /// Drop every handle without any application close.
+    Drop,
+}
+
+pub struct HostilePublisher {
+    pub addr: SocketAddr,
+    pub identity: TransportIdentity,
+    pub proofs_seen: Arc<AtomicUsize>,
+    _dir: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HostilePublisher {
+    pub fn spawn(end: HostileEnd) -> Self {
+        let dir = temp_dir("hostile");
+        let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&dir).unwrap();
+        let mut server = ServerEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &cert,
+            &key,
+            PreAdmissionLimits {
+                max_per_source: 1000,
+                max_preadmission_sessions: 1000,
+                ..PreAdmissionLimits::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let proofs_seen = Arc::new(AtomicUsize::new(0));
+        let seen = proofs_seen.clone();
+        let task = tokio::spawn(async move {
+            while let Some(acc) = server.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let closer = acc.closer.clone();
+                    let Ok((session, _p, subscriber)) =
+                        Session::accept(acc.session.clone(), None, acc.transport.moq()).await
+                    else {
+                        return;
+                    };
+                    let run = tokio::spawn(async move {
+                        let _ = session.run().await;
+                    });
+                    let mut subscriber = subscriber.unwrap();
+                    if timeout(
+                        Duration::from_secs(3),
+                        read_first_control_object(&mut subscriber),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    match end {
+                        HostileEnd::Close(code, reason) => closer.close(code, reason),
+                        HostileEnd::Drop => {
+                            run.abort();
+                            drop((closer, subscriber, acc));
+                            return;
+                        }
+                    }
+                    let _ = timeout(Duration::from_secs(1), acc.session.closed()).await;
+                    run.abort();
+                });
+            }
+        });
+        Self {
+            addr,
+            identity,
+            proofs_seen,
+            _dir: dir,
+            task,
+        }
+    }
+}
+
+impl Drop for HostilePublisher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }

@@ -5,7 +5,7 @@
 use crate::quic_transport::{ClientEndpoint, PinnedConnection, SetupError};
 use crate::{
     admission::{
-        admission_setup_error, present_proof, refusal_reason, retryable_admission,
+        admission_setup_error, present_proof, signer_budget_wait, SignerBudgetExhausted, refusal_reason, retryable_admission,
         retryable_admission_code, AdmissionIdentity, AdmissionRefused, AdmissionSetupError,
         ProofBytes, RefusalReason, RetryableAdmission, ACCESS_POLICY_CHANGED_CODE,
         ADMISSION_EXPIRED_CODE, ADMISSION_REFUSED_CODE, PREADMISSION_OVERLOAD_CODE,
@@ -323,7 +323,9 @@ impl MoqSubscribeNode {
                     let proof = match built {
                         Ok(proof) => proof,
                         Err(err) => {
-                            if admission_setup_error(&err).is_some() {
+                            if admission_setup_error(&err).is_some()
+                                || signer_budget_wait(&err).is_some()
+                            {
                                 // Local, terminal setup failure: do not hold the publisher's
                                 // pre-admission slot until its deadline.
                                 pinned.closer.close(0, "hm-admission/viewer-abort");
@@ -610,8 +612,9 @@ pub struct ReceiveLimits {
     /// stays bounded because at most `max_subscription_subgroups` feeds ever exist. The
     /// subscription fails with `ReceiveLimitExceeded` ("subscription subgroups") only when the
     /// cap has been full AND no object has reached the application for this long, counted from
-    /// the LATER of the moment the cap first became full and the last delivery (an idle period
-    /// before a burst is not a stall): a hostile pattern of endless new unfinished subgroups with
+    /// the LATER of the moment the cap was first found full since the last delivery (cleared only
+    /// by an actual delivery, never by the feed count dipping) and the last delivery (an idle
+    /// period before a burst is not a stall): a hostile pattern of endless new unfinished subgroups with
     /// no progress.
     pub subgroup_stall_timeout: Duration,
 }
@@ -759,8 +762,9 @@ impl Budget {
     }
 
     fn release(&self, bytes: usize, objects: usize) {
-        sat_sub(&self.bytes, bytes);
-        sat_sub(&self.objects, objects);
+        let (b, o) = (sat_sub(&self.bytes, bytes), sat_sub(&self.objects, objects));
+        // A clamp means somebody released more than was added: visible in tests.
+        debug_assert!(b == bytes && o == objects, "budget over-release");
     }
 }
 
@@ -791,14 +795,15 @@ impl FeedAcct {
         limits: &ReceiveLimits,
     ) -> Result<(), ReceiveLimitExceeded> {
         let r = self.budget.add(bytes, objects, limits);
-        self.bytes.fetch_add(bytes, Ordering::SeqCst);
-        self.objects.fetch_add(objects, Ordering::SeqCst);
+        sat_add(&self.bytes, bytes);
+        sat_add(&self.objects, objects);
         r
     }
 
     fn release(&self, bytes: usize, objects: usize) {
         let b = sat_sub(&self.bytes, bytes);
         let o = sat_sub(&self.objects, objects);
+        debug_assert!(b == bytes && o == objects, "feed over-release");
         self.budget.release(b, o);
     }
 }
@@ -908,8 +913,10 @@ async fn forward_subgroups_with(
     let mut feeds: std::collections::VecDeque<SubgroupFeed> = std::collections::VecDeque::new();
     let mut reader_done = false;
     let mut last_delivery = tokio::time::Instant::now();
-    // When the cap first became full (reset while it is not): the stall clock never counts time
-    // before that, so an idle stream followed by a burst is not a breach.
+    // When the cap was FIRST found full since the last delivery. It is cleared ONLY when an object
+    // is actually delivered to the application: dipping below the cap (a finished subgroup
+    // draining) does not reset it, so a publisher cannot restart the stall clock for free. The
+    // stall clock never counts time before it, so an idle stream followed by a burst is no breach.
     let mut full_since: Option<tokio::time::Instant> = None;
     loop {
         if reader_done && feeds.is_empty() {
@@ -937,6 +944,7 @@ async fn forward_subgroups_with(
                 let n = b.len();
                 queue.push(b);
                 last_delivery = tokio::time::Instant::now();
+                full_since = None;
                 if let Some(f) = feeds.front() {
                     f.acct.release(n, 1);
                 }
@@ -952,9 +960,7 @@ async fn forward_subgroups_with(
                     // cap is full (see `ReceiveLimits::subgroup_stall_timeout`): no progress for
                     // the stall timeout -> breach; otherwise drop the OLDEST (stalled) feed as a
                     // loss and admit the new subgroup.
-                    if feeds.len() < limits.max_subscription_subgroups {
-                        full_since = None;
-                    } else {
+                    if feeds.len() >= limits.max_subscription_subgroups {
                         let since = *full_since.get_or_insert_with(tokio::time::Instant::now);
                         if since.max(last_delivery).elapsed() > limits.subgroup_stall_timeout {
                             return Err(ReceiveLimitExceeded {
@@ -1130,6 +1136,8 @@ enum End {
     Cancelled,
     /// The publisher exceeded the viewer's [`ReceiveLimits`]: distinct, not a transport loss.
     ReceiveLimit(&'static str),
+    /// The signer budget was exhausted: the signer was NOT called; retry after this long.
+    SignerBudget(Duration),
 }
 
 impl End {
@@ -1143,13 +1151,16 @@ impl End {
             End::Setup(err) => Err(anyhow::Error::new(*err)),
             End::Cancelled => Err(anyhow::Error::new(SetupError::Cancelled)),
             End::ReceiveLimit(what) => Err(anyhow::Error::new(ReceiveLimitExceeded { what })),
+            End::SignerBudget(wait) => Err(anyhow::Error::new(SignerBudgetExhausted::new(*wait))),
             End::Failed(msg) => Err(anyhow::Error::new(TransportLost(msg.clone()))),
         }
     }
 
     /// Classify how the session task failed.
     fn from_error(err: &anyhow::Error) -> End {
-        if let Some(reason) = refusal_reason(err) {
+        if let Some(wait) = signer_budget_wait(err) {
+            End::SignerBudget(wait)
+        } else if let Some(reason) = refusal_reason(err) {
             End::Refused(reason)
         } else if let Some(r) = retryable_admission(err) {
             End::Retryable(r.code, r.reason)
@@ -1750,12 +1761,13 @@ mod budget_tests {
         );
     }
 
-    /// N-2: more than 64 FINISHED subgroups with no stall at all must not breach, and EVERY object
-    /// is received. (moq-transport hands a reader only the NEWEST subgroup, so a literal burst would
-    /// be skipped by the reader itself; the writer therefore waits for each object to be received
-    /// before the next subgroup - 300 subgroups in total, 4.6 x the cap.)
+    /// N-2: 300 SEQUENTIAL finished subgroups (more than the cap in total, but never more than a
+    /// couple in flight) must not breach and EVERY object is received. This does NOT exercise the
+    /// cap itself (moq-transport hands a reader only the NEWEST subgroup, so a literal burst would
+    /// be skipped by the reader; the writer waits for each object before the next subgroup): the
+    /// cap is exercised by the stalled-front tests.
     #[tokio::test]
-    async fn more_than_the_cap_of_finished_subgroups_without_a_stall_never_breaches() {
+    async fn sequential_finished_subgroups_beyond_the_cap_count_never_breach() {
         let (mut writer, reader) = produce();
         let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
         let budget = Arc::new(Budget::default());
@@ -1885,6 +1897,144 @@ mod budget_tests {
         forward.abort();
     }
 
+    /// L-1: the stall clock is cleared ONLY by an actual delivery. A publisher that makes the feed
+    /// count dip below the cap (an empty, FINISHED subgroup draining at the front) between runs of
+    /// unfinished subgroups must still hit the stall breach about one timeout after the cap first
+    /// filled.
+    #[tokio::test(start_paused = true)]
+    async fn dipping_below_the_cap_does_not_restart_the_stall_clock() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let limits = ReceiveLimits {
+            subgroup_stall_timeout: Duration::from_millis(400),
+            ..Default::default()
+        };
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue,
+            limits,
+            budget.clone(),
+        ));
+        let mut kept = Vec::new();
+        let started = tokio::time::Instant::now();
+        let mut gid = 0u64;
+        'attack: while started.elapsed() < Duration::from_secs(5) {
+            // An EMPTY, FINISHED subgroup (it drains when it reaches the front) ...
+            match writer.create(sg(gid)) {
+                Ok(g) => drop(g),
+                Err(_) => break 'attack,
+            }
+            gid += 1;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            // ... then about 62 UNFINISHED ones, so the count keeps returning to the cap.
+            for _ in 0..62 {
+                match writer.create(sg(gid)) {
+                    Ok(g) => kept.push(g),
+                    Err(_) => break 'attack,
+                }
+                gid += 1;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        let res = tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .expect("the forwarder must give up")
+            .unwrap();
+        let err = res.expect_err("the interleaved attack must still breach");
+        assert_eq!(
+            err.downcast_ref::<ReceiveLimitExceeded>().unwrap().what,
+            "subscription subgroups"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "breached within a few timeouts, not after the whole attack: {:?}",
+            started.elapsed()
+        );
+        drop(kept);
+    }
+
+    /// L-1: 60 s idle, THEN endless unfinished subgroups: the breach comes about one timeout after
+    /// the cap fills (not immediately, not never); the idle-then-burst test shows the healthy case.
+    #[tokio::test(start_paused = true)]
+    async fn idle_then_endless_unfinished_subgroups_breach_one_timeout_after_the_cap_fills() {
+        let (mut writer, reader) = produce();
+        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+        let budget = Arc::new(Budget::default());
+        let limits = ReceiveLimits {
+            subgroup_stall_timeout: Duration::from_millis(400),
+            ..Default::default()
+        };
+        let forward = tokio::spawn(forward_subgroups_with(
+            reader,
+            queue,
+            limits,
+            budget.clone(),
+        ));
+        let mut g0 = writer.create(sg(0)).unwrap();
+        g0.write(Bytes::from_static(b"first")).unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await; // idle
+        let burst_start = tokio::time::Instant::now();
+        let mut kept = Vec::new();
+        let mut gid = 1u64;
+        while burst_start.elapsed() < Duration::from_secs(5) {
+            match writer.create(sg(gid)) {
+                Ok(g) => kept.push(g),
+                Err(_) => break,
+            }
+            gid += 1;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let res = tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .expect("the forwarder must give up")
+            .unwrap();
+        let err = res.expect_err("endless unfinished subgroups must breach");
+        assert_eq!(
+            err.downcast_ref::<ReceiveLimitExceeded>().unwrap().what,
+            "subscription subgroups"
+        );
+        let took = burst_start.elapsed();
+        assert!(
+            took >= Duration::from_millis(400) && took < Duration::from_secs(3),
+            "breach {took:?} after the burst began (cap fills in ~130 ms, timeout 400 ms)"
+        );
+        drop((g0, kept));
+    }
+
+    /// L-2: deterministic interleaving of `FeedAcct` add / release / drop across two feeds: the
+    /// budget is exact at every step and back at zero after the last drop.
+    #[test]
+    fn feed_accounting_is_exact_across_interleaved_add_release_and_drop() {
+        let unlimited = ReceiveLimits::unlimited();
+        let budget = Arc::new(Budget::default());
+        let held = |b: &Budget| {
+            (
+                b.bytes.load(Ordering::SeqCst),
+                b.objects.load(Ordering::SeqCst),
+            )
+        };
+        let f1 = Arc::new(FeedAcct::new(budget.clone()));
+        let f2 = Arc::new(FeedAcct::new(budget.clone()));
+        f1.add(0, 1, &unlimited).unwrap();
+        f1.add(100, 0, &unlimited).unwrap();
+        f2.add(0, 1, &unlimited).unwrap();
+        f2.add(50, 0, &unlimited).unwrap();
+        assert_eq!(held(&budget), (150, 2));
+        f1.release(100, 1); // forwarded
+        assert_eq!(held(&budget), (50, 1));
+        let f1_task_ref = f1.clone(); // the reader task still holds the feed's accounting
+        drop(f1);
+        assert_eq!(held(&budget), (50, 1), "the task reference keeps it alive");
+        f1_task_ref.add(7, 0, &unlimited).unwrap(); // a chunk arriving after the feed was dropped
+        assert_eq!(held(&budget), (57, 1));
+        drop(f1_task_ref); // last reference: whatever it still held is released
+        assert_eq!(held(&budget), (50, 1));
+        f2.release(50, 1);
+        drop(f2);
+        assert_eq!(held(&budget), (0, 0), "exact zero");
+    }
+
     /// M-2: many feeds are dropped (cap 4) while chunks of their unfinished objects are still
     /// arriving, on a multi-thread runtime. After everything is drained the budget is back at
     /// exactly zero (no leak, no wrap-around underflow).
@@ -1934,11 +2084,20 @@ mod budget_tests {
             budget.dropped_feeds.load(Ordering::SeqCst) >= 1,
             "feeds really were dropped mid-stream"
         );
+        assert!(
+            !forward.is_finished(),
+            "the forwarder must still be running (a breach would hide the interleaving)"
+        );
         drop(open);
         drop(g0);
         drop(writer);
         forward.abort();
-        let _ = forward.await;
+        let joined = forward.await;
+        assert!(
+            matches!(&joined, Err(e) if e.is_cancelled()),
+            "ended by our abort, not by a breach: {:?}",
+            joined.as_ref().map(|r| r.is_ok())
+        );
         let t0 = std::time::Instant::now();
         while budget.bytes.load(Ordering::SeqCst) != 0 || budget.objects.load(Ordering::SeqCst) != 0
         {

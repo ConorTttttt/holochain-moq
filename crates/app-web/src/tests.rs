@@ -1328,6 +1328,9 @@ mod private_sessions {
     /// 3-byte prefix, 32 key bytes and a 4-byte location; the location is not checked
     /// by the admission code, see `agent_verifying_key`).
     pub(super) fn keypair(seed: u8) -> (SigningKey, String) {
+        // These suites sign far more than 8 proofs per minute for one session: lift the signer
+        // budget (test-only hook; production limits are constants).
+        holochain_moq_realtime::admission::relax_signer_budget_for_tests();
         let key = SigningKey::from_bytes(&[seed; 32]);
         let mut raw = vec![0x84, 0x20, 0x24];
         raw.extend_from_slice(key.verifying_key().as_bytes());

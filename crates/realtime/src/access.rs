@@ -116,22 +116,14 @@ struct Entry {
     /// Normalised exactly like the transport's limiter (v4-mapped addresses are v4, IPv6 is
     /// compared by /64), so a renewal from the same limiter source counts as a renewal.
     source: Option<crate::quic_transport::SourceKey>,
-    /// `Some((token, cancel))` once the server has scheduled this session to be closed `0x4145`
-    /// because its replacement was admitted (see `arm_predecessor`). Such a session is no longer a
-    /// valid predecessor.
-    close_armed: Option<(u64, Arc<tokio::sync::Notify>)>,
-    /// Set once a replacement has taken this session as its predecessor (each predecessor is
-    /// consumed by exactly one replacement).
+    /// Set once a replacement has taken this session as its predecessor: ACCOUNTING ONLY. Each old
+    /// session grants at most ONE overlap or reserve exemption, so a hostile or buggy client cannot
+    /// multiply exemptions. The server NEVER closes a session because of it: teardown of the
+    /// replaced connection is the application's (`RenewingSubscription` drops it after the swap);
+    /// the hard backstop is the natural `0x4145` expiry at the maximum admission age.
     consumed_by: Option<u64>,
     epoch: u64,
     admitted_at: Instant,
-    /// When this session reaches its maximum admission age, fixed at registration (a later change
-    /// of `max_admission_age` cannot shorten or lengthen a grace computed from it).
-    age_deadline: Instant,
-    /// When the server will close this session because its replacement was admitted. Set at the
-    /// FIRST arming and never moved afterwards, even if that replacement goes away and another
-    /// takes over.
-    close_deadline: Option<Instant>,
     /// The publication (track) this session belongs to. A predecessor must be in the SAME scope:
     /// the audio and video connections of one watch share one registry but never replace each
     /// other.
@@ -156,7 +148,6 @@ struct Inner {
     refusals: AtomicU64,
     overlap_admissions: AtomicU64,
     peak_admitted: AtomicU64,
-    next_token: AtomicU64,
     state: Mutex<RegistryState>,
 }
 
@@ -201,7 +192,6 @@ impl AccessControl {
             refusals: AtomicU64::new(0),
             overlap_admissions: AtomicU64::new(0),
             peak_admitted: AtomicU64::new(0),
-            next_token: AtomicU64::new(0),
             self_agent,
             state: Mutex::new(RegistryState {
                 epoch: 0,
@@ -378,12 +368,9 @@ impl AccessControl {
                 kind: SessionKind::PublicViewer,
                 key: Key::Opaque(String::new()),
                 source: None,
-                close_armed: None,
                 consumed_by: None,
                 epoch,
                 admitted_at: Instant::now(),
-                age_deadline: Instant::now(),
-                close_deadline: None,
                 scope: 0,
                 closer,
             },
@@ -411,12 +398,9 @@ impl AccessControl {
             key: canon(&agent),
             kind: SessionKind::Admitted(agent),
             source: source.map(crate::quic_transport::SourceKey::of),
-            close_armed: None,
             consumed_by: None,
             epoch: st.epoch,
             admitted_at: Instant::now(),
-            age_deadline: Instant::now() + self.max_admission_age(),
-            close_deadline: None,
             scope,
             closer,
         };
@@ -429,10 +413,11 @@ impl AccessControl {
         // of the same agent that is in its RENEWAL PHASE (older than `RENEWAL_PHASE` of the
         // admission age) and has not been taken by another replacement yet. Each predecessor is
         // consumed by exactly one replacement, so the agent holds at most `cap` normal sessions
-        // plus one replacement per old-enough session: never more than 2 x cap. The overlap is
-        // bounded IN TIME by the server: when a replacement is confirmed, its predecessor is closed
-        // `0x4145` after `min(30 s, its remaining age)` (`arm_predecessor`), whether or not the
-        // client ever drops it. A predecessor already scheduled to close cannot be taken again.
+        // plus one replacement per old-enough session: never more than 2 x cap. The server does
+        // NOT evict a "predecessor" (two independent tabs of one agent must never terminate one
+        // another): the overlap ends when the application drops the old connection, and in any
+        // case every session dies at its maximum admission age (`0x4145`). A cohort that keeps
+        // renewing can therefore hold up to 2 x cap sessions continuously; that is the bound.
         let renewal_after = self.max_admission_age().mul_f64(RENEWAL_PHASE);
         let mut same_agent = 0usize;
         let mut same_source_pred: Option<u64> = None;
@@ -443,7 +428,6 @@ impl AccessControl {
             }
             same_agent += 1;
             if e.consumed_by.is_none()
-                && e.close_armed.is_none()
                 && e.scope == scope
                 && e.admitted_at.elapsed() >= renewal_after
             {
@@ -549,9 +533,7 @@ impl RegisteredSession {
     }
 
     /// The transport admitted the session: count an overlap admission only now (a registration
-    /// whose pool admission failed never counts, and gives its predecessor back), and make the
-    /// "break" of make-before-break real on the server: the predecessor this session replaces is
-    /// scheduled to close `0x4145` after a short grace.
+    /// whose pool admission failed never counts, and gives its predecessor back on drop).
     pub(crate) fn confirm(&self) {
         if !self.confirmed.swap(true, Ordering::SeqCst) && self.overlap {
             self.access
@@ -559,89 +541,19 @@ impl RegisteredSession {
                 .overlap_admissions
                 .fetch_add(1, Ordering::SeqCst);
         }
-        if let Some(p) = self.predecessor {
-            self.access.arm_predecessor(p, self.conn_seq);
-        }
-    }
-}
-
-/// Longest the server lets a replaced predecessor live on after its replacement was admitted.
-pub const PREDECESSOR_GRACE: Duration = Duration::from_secs(30);
-
-impl AccessControl {
-    /// Schedule `pred` (consumed by `by`) to be closed `0x4145` after
-    /// `min(PREDECESSOR_GRACE, its remaining age)`, unless `by` goes away first (then the
-    /// predecessor is still needed and the close is cancelled). Needs a tokio runtime; without one
-    /// (plain unit tests of the counting logic) nothing is scheduled.
-    fn arm_predecessor(&self, pred: u64, by: u64) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let (token, cancel, grace) = {
-            let mut st = self.0.state.lock().unwrap();
-            let Some(e) = st.sessions.get_mut(&pred) else {
-                return;
-            };
-            if e.consumed_by != Some(by) || e.close_armed.is_some() {
-                return;
-            }
-            let token = self.0.next_token.fetch_add(1, Ordering::SeqCst);
-            let cancel = Arc::new(tokio::sync::Notify::new());
-            e.close_armed = Some((token, cancel.clone()));
-            // The deadline is fixed at the FIRST arming: min(grace, the session's own age
-            // deadline fixed at its registration). Re-arming after a replacement went away keeps it.
-            let now = Instant::now();
-            let deadline = *e
-                .close_deadline
-                .get_or_insert_with(|| e.age_deadline.min(now + PREDECESSOR_GRACE));
-            (token, cancel, deadline)
-        };
-        let this = self.clone();
-        handle.spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep_until(grace) => this.close_armed(pred, token),
-                _ = cancel.notified() => {}
-            }
-        });
-    }
-
-    fn close_armed(&self, pred: u64, token: u64) {
-        let closer = {
-            let mut st = self.0.state.lock().unwrap();
-            match st.sessions.get(&pred) {
-                Some(e) if e.close_armed.as_ref().map(|(t, _)| *t) == Some(token) => {
-                    st.sessions.remove(&pred).map(|e| e.closer)
-                }
-                _ => None,
-            }
-        };
-        if let Some(c) = closer {
-            c.close(
-                Refusal::Expired.close_code(),
-                Refusal::Expired.close_reason(),
-            );
-        }
     }
 }
 
 impl Drop for RegisteredSession {
     fn drop(&mut self) {
         let mut st = self.access.0.state.lock().unwrap();
-        if let Some(e) = st.sessions.remove(&self.conn_seq) {
-            // This session's own scheduled close (if it was itself replaced) is moot now.
-            if let Some((_, cancel)) = e.close_armed {
-                cancel.notify_one();
-            }
-        }
-        // Whether or not it was confirmed: a replacement that goes away gives its predecessor
-        // back (and cancels the predecessor's scheduled close: it is still needed).
+        st.sessions.remove(&self.conn_seq);
+        // Whether or not it was confirmed: a replacement that goes away gives back the exemption
+        // it consumed (accounting only; nothing is ever closed here).
         if let Some(p) = self.predecessor {
             if let Some(e) = st.sessions.get_mut(&p) {
                 if e.consumed_by == Some(self.conn_seq) {
                     e.consumed_by = None;
-                    if let Some((_, cancel)) = e.close_armed.take() {
-                        cancel.notify_one();
-                    }
                 }
             }
         }
@@ -891,79 +803,8 @@ mod overlap_tests {
         .with_max_admission_age(Duration::from_millis(2000))
     }
 
-    const EXPIRED: (u32, &str) = (0x4145, "hm-admission/expired");
-
-    /// M-2 (a): when a replacement is confirmed the SERVER closes the predecessor `0x4145` within
-    /// its grace (here the remaining age, about 1.25 s), without any help from the client.
-    #[tokio::test]
-    async fn a_replaced_predecessor_is_closed_0x4145_within_the_grace() {
-        let ac = capped(2);
-        let src: Option<IpAddr> = Some("10.0.0.1".parse().unwrap());
-        let (ra, rb) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
-        let _a = ac
-            .register_admitted(1, "bob".into(), ra.clone(), src, 0)
-            .unwrap();
-        let _b = ac
-            .register_admitted(2, "bob".into(), rb.clone(), src, 0)
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(750)).await;
-        let c = ac
-            .register_admitted(3, "bob".into(), Arc::new(Rec::default()), src, 0)
-            .unwrap();
-        c.confirm();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            ra.0.lock().unwrap().is_empty(),
-            "not closed before the grace"
-        );
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert_eq!(
-            *ra.0.lock().unwrap(),
-            vec![EXPIRED],
-            "the predecessor was closed"
-        );
-        assert!(
-            rb.0.lock().unwrap().is_empty(),
-            "only the REPLACED session is closed"
-        );
-        assert_eq!(ac.admitted_agents().len(), 2, "b and c remain");
-    }
-
-    /// M-2 (b): a client that never drops anything cannot keep more than `cap` sessions for longer
-    /// than the grace: every overlap predecessor is closed by the server.
-    #[tokio::test]
-    async fn a_non_renewing_client_cannot_hold_more_than_cap_sessions_beyond_the_grace() {
-        let ac = capped(2);
-        let src: Option<IpAddr> = Some("10.0.0.1".parse().unwrap());
-        let recs: Vec<_> = (0..4).map(|_| Arc::new(Rec::default())).collect();
-        let _a = ac
-            .register_admitted(1, "bob".into(), recs[0].clone(), src, 0)
-            .unwrap();
-        let _b = ac
-            .register_admitted(2, "bob".into(), recs[1].clone(), src, 0)
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(750)).await;
-        let c = ac
-            .register_admitted(3, "bob".into(), recs[2].clone(), src, 0)
-            .unwrap();
-        c.confirm();
-        let d = ac
-            .register_admitted(4, "bob".into(), recs[3].clone(), src, 0)
-            .unwrap();
-        d.confirm();
-        assert_eq!(ac.admitted_agents().len(), 4, "2 x cap during the overlap");
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(*recs[0].0.lock().unwrap(), vec![EXPIRED]);
-        assert_eq!(*recs[1].0.lock().unwrap(), vec![EXPIRED]);
-        assert_eq!(
-            ac.admitted_agents().len(),
-            2,
-            "back to the cap after the grace"
-        );
-    }
-
-    /// L-1: a confirmed replacement that goes away gives its predecessor back, cancels the
-    /// predecessor's scheduled close, and the next registration is a renewal again.
+    /// A confirmed replacement that goes away gives its predecessor back (accounting only): the
+    /// next registration is a renewal again. Nothing is ever closed by the registry.
     #[tokio::test]
     async fn a_confirmed_replacement_that_is_dropped_gives_its_predecessor_back() {
         let ac = capped(2);
@@ -982,18 +823,12 @@ mod overlap_tests {
         let again = ac
             .register_admitted(3, "bob".into(), Arc::new(Rec::default()), src, 0)
             .unwrap();
-        assert!(
-            again.is_renewal(),
-            "the predecessor is available to the next replacement"
-        );
+        assert!(again.is_renewal(), "the exemption was given back");
         again.confirm();
-        // The first (dropped) replacement's scheduled close must NOT fire for the predecessor
-        // while `again` still needs it: only `again`'s own schedule applies.
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(
-            *ra.0.lock().unwrap(),
-            vec![EXPIRED],
-            "closed once, by the live replacement"
+        assert!(
+            ra.0.lock().unwrap().is_empty(),
+            "the registry never closes a predecessor"
         );
     }
 
@@ -1159,8 +994,11 @@ mod overlap_tests {
 
 #[cfg(test)]
 mod scope_tests {
-    //! PAUSED-TIME unit tests (default 15-minute age, 30 s grace) of WHICH session a replacement
-    //! may take and WHEN the server closes it. Paused time lets the tests state the real numbers.
+    //! PAUSED-TIME unit tests (default 15-minute age) of the OWNER DECISION that the server never
+    //! closes a "predecessor": two independent tabs of one agent must never replace or terminate one
+    //! another, audio and video of one watch are separate scopes, and the 2 x cap bound holds
+    //! without eviction. The natural `0x4145` expiry at the maximum age is enforced by the session
+    //! task (`live.rs`), exercised over real QUIC in `tests/nf_36b_age.rs`.
     use super::*;
     use tokio::time::advance;
 
@@ -1177,11 +1015,12 @@ mod scope_tests {
         }
     }
 
-    fn ac() -> AccessControl {
-        AccessControl::new(
+    fn ac_with_cap(cap: usize) -> AccessControl {
+        AccessControl::with_max_sessions_per_agent(
             SessionId(uuid::Uuid::from_u128(1)),
             "self".into(),
             AccessPolicy::private(["bob".to_string()]),
+            cap,
         ) // default age: 15 minutes, renewal phase from 315 s
     }
 
@@ -1190,6 +1029,9 @@ mod scope_tests {
     }
 
     async fn tick(secs: u64) {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
         advance(Duration::from_secs(secs)).await;
         for _ in 0..4 {
             tokio::task::yield_now().await;
@@ -1201,164 +1043,143 @@ mod scope_tests {
             .unwrap()
     }
 
-    /// N-1: audio and video of one watch share ONE registry. Renewing audio must neither take nor
-    /// arm the video connection; video's own renewal is a renewal; the close of each predecessor
-    /// comes at ITS grace, not at the natural 15-minute expiry.
+    /// Two independent tabs (same agent, same source, same scope): the second one arriving after
+    /// the first is in its renewal phase is accounted as a renewal, yet NEITHER is ever closed by
+    /// the server, at any time up to the natural expiry.
     #[tokio::test(start_paused = true)]
-    async fn audio_renewal_never_arms_the_video_sibling_and_each_close_comes_at_its_own_grace() {
-        let ac = ac();
-        let (ra, rv) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
-        let (_a, _v) = (reg(&ac, 1, &ra, 1), reg(&ac, 2, &rv, 2));
-        tick(720).await; // both are far into their renewal phase (315 s)
-                         // Audio renews 60 s before video.
-        let ra2 = Arc::new(Rec::default());
-        let a2 = reg(&ac, 3, &ra2, 1);
-        assert!(a2.is_renewal(), "audio replaced the audio connection");
-        a2.confirm();
-        tick(31).await; // t = 751: audio's grace (30 s) is over
+    async fn two_tabs_never_close_each_other_at_any_time_up_to_natural_expiry() {
+        let ac = ac_with_cap(8);
+        let (ra, rb) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+        let _a = reg(&ac, 1, &ra, 1);
+        tick(400).await; // tab A is in its renewal phase
+        let b = reg(&ac, 2, &rb, 1); // tab B opens: indistinguishable from A's renewal
         assert!(
-            ra.closed(),
-            "the replaced audio connection was closed at its grace"
+            b.is_renewal(),
+            "B consumed A's (single) exemption: accounting only"
         );
-        assert_eq!(
-            *ra.0.lock().unwrap(),
-            vec![(0x4145, "hm-admission/expired")]
-        );
-        assert!(
-            !rv.closed(),
-            "the video connection was NOT touched by the audio renewal"
-        );
-        tick(29).await; // t = 780: video renews now
-        assert!(!rv.closed(), "still not closed before its own renewal");
-        let rv2 = Arc::new(Rec::default());
-        let v2 = reg(&ac, 4, &rv2, 2);
-        assert!(
-            v2.is_renewal(),
-            "video's renewal is a renewal of the VIDEO connection"
-        );
-        v2.confirm();
-        tick(31).await;
-        assert!(
-            rv.closed(),
-            "video's predecessor closed at ITS grace (t = 811 s, not 900 s)"
-        );
-        assert!(
-            !ra2.closed() && !rv2.closed(),
-            "the replacements are never touched"
-        );
+        b.confirm();
+        for _ in 0..16 {
+            tick(30).await; // t = 430 .. 880, all before A's natural expiry at 900 s
+            assert!(
+                !ra.closed() && !rb.closed(),
+                "no server-side close at any time"
+            );
+        }
+        assert_eq!(ac.admitted_agents().len(), 2);
     }
 
-    /// N-1, the version that FAILS without the scope filter: the VIDEO connection is registered
-    /// FIRST (lowest `conn_seq`), so an unscoped "oldest same-agent session in its renewal phase"
-    /// choice would pick it for the AUDIO renewal and close it.
+    /// WORST CASE of keeping `consumed_by`: tab B consumed tab A's exemption, so A's OWN renewal
+    /// can be refused when the agent is at the cap and nothing else is old. That degrades to
+    /// break-before-make (A keeps serving, nothing is closed; once A is dropped or expires its
+    /// slot frees and the replacement registers normally): never a close.
     #[tokio::test(start_paused = true)]
-    async fn video_registered_first_is_still_not_taken_or_closed_by_the_audio_renewal() {
-        let ac = ac();
+    async fn tab_b_consuming_tab_as_exemption_degrades_as_renewal_to_break_before_make_never_a_close(
+    ) {
+        let ac = ac_with_cap(2);
+        let (ra, rb) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+        let a = reg(&ac, 1, &ra, 1);
+        tick(400).await;
+        let b = reg(&ac, 2, &rb, 1); // consumes A's exemption (same = 1 < cap, no overlap needed)
+        assert!(b.is_renewal());
+        b.confirm();
+        // A now tries to renew at the cap (2 sessions) while B is still young: A is consumed and
+        // B is not in its renewal phase, so no overlap is available: REFUSED (retryable).
+        let a2 = ac.register_admitted(3, "bob".into(), Arc::new(Rec::default()), src(), 1);
+        assert!(
+            matches!(a2, Err(Refusal::Overload)),
+            "the overlap exemption is gone"
+        );
+        tick(60).await;
+        assert!(
+            !ra.closed() && !rb.closed(),
+            "refusal is NOT a close: A keeps serving"
+        );
+        // Break-before-make: the application drops A (or it expires), freeing its slot.
+        drop(a);
+        let a3 = reg(&ac, 4, &Arc::new(Rec::default()), 1);
+        assert!(
+            !a3.is_renewal(),
+            "A is gone: a plain registration under the cap"
+        );
+        assert!(!rb.closed());
+    }
+
+    /// Audio and video are different scopes: a renewal of one never consumes or touches the other,
+    /// whatever the registration order (video registered FIRST here), and nothing is ever closed.
+    #[tokio::test(start_paused = true)]
+    async fn audio_and_video_scopes_never_consume_each_other_and_nothing_is_closed() {
+        let ac = ac_with_cap(8);
         let (rv, ra) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
-        let (_v, _a) = (reg(&ac, 1, &rv, 2), reg(&ac, 2, &ra, 1)); // video FIRST, audio second
+        let (_v, _a) = (reg(&ac, 1, &rv, 2), reg(&ac, 2, &ra, 1));
         tick(720).await;
         let ra2 = Arc::new(Rec::default());
         let a2 = reg(&ac, 3, &ra2, 1);
         assert!(a2.is_renewal());
         a2.confirm();
-        tick(31).await;
-        assert!(ra.closed(), "the AUDIO predecessor was the one closed");
+        tick(60).await;
+        let rv2 = Arc::new(Rec::default());
+        let v2 = reg(&ac, 4, &rv2, 2);
         assert!(
-            !rv.closed(),
-            "the video connection (lowest conn_seq) was not touched"
+            v2.is_renewal(),
+            "video's renewal replaced the VIDEO connection"
         );
-        assert_eq!(
-            *ra.0.lock().unwrap(),
-            vec![(0x4145, "hm-admission/expired")]
-        );
+        v2.confirm();
+        tick(60).await;
+        assert!(!ra.closed() && !rv.closed() && !ra2.closed() && !rv2.closed());
     }
 
-    /// N-1: another connection in the SAME scope (a second tab) is the only thing that arms a
-    /// close on the first; a connection in another scope, or time alone, never does.
+    /// One `set_policy` revokes the audio AND the video connection of a watch (shared registry).
     #[tokio::test(start_paused = true)]
-    async fn only_a_second_connection_in_the_same_scope_arms_a_close() {
-        let ac = ac();
-        let r1 = Arc::new(Rec::default());
-        let _first = reg(&ac, 1, &r1, 1);
+    async fn one_set_policy_revokes_both_scopes() {
+        let ac = ac_with_cap(8);
+        let (rv, ra) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+        let (_v, _a) = (reg(&ac, 1, &rv, 2), reg(&ac, 2, &ra, 1));
+        ac.set_policy(AccessPolicy::private([]));
+        let revoked = vec![(0x4144, "hm-admission/revoked")];
+        assert_eq!(*rv.0.lock().unwrap(), revoked);
+        assert_eq!(*ra.0.lock().unwrap(), revoked);
+        assert!(ac.admitted_agents().is_empty());
+    }
+
+    /// Without eviction the 2 x cap bound still holds: a cohort of old sessions can each be
+    /// replaced once (4 = 2 x cap sessions), a fifth is refused, an old session grants at most one
+    /// exemption, and the registry closes nothing (every session dies at its age in `live.rs`).
+    #[tokio::test(start_paused = true)]
+    async fn a_cohort_cannot_exceed_twice_the_cap_and_each_old_session_grants_one_exemption() {
+        let ac = ac_with_cap(2);
+        let recs: Vec<_> = (0..5).map(|_| Arc::new(Rec::default())).collect();
+        let _a = reg(&ac, 1, &recs[0], 1);
+        let _b = reg(&ac, 2, &recs[1], 1);
         tick(400).await;
-        let other_scope = reg(&ac, 2, &Arc::new(Rec::default()), 2);
+        let c = reg(&ac, 3, &recs[2], 1);
+        let d = reg(&ac, 4, &recs[3], 1);
+        assert!(c.is_renewal() && d.is_renewal());
+        c.confirm();
+        d.confirm();
+        assert_eq!(ac.admitted_agents().len(), 4, "2 x cap");
+        // A fifth: at 2 x cap, refused however old the others are.
+        tick(600).await;
+        let e = ac.register_admitted(5, "bob".into(), recs[4].clone(), src(), 1);
+        assert!(matches!(e, Err(Refusal::Overload)));
+        // Each old session grants ONE exemption: `a` (consumed by c) cannot be taken again, but
+        // `c` itself is now old and unconsumed, so exactly one more replacement may take it ...
+        drop(d);
+        drop(_b);
+        let f = ac
+            .register_admitted(6, "bob".into(), recs[4].clone(), src(), 1)
+            .unwrap();
+        assert!(f.is_renewal(), "took c's exemption");
+        f.confirm();
+        // ... and then nothing is left to take (a and c are both consumed): refused at the cap.
+        let g = ac.register_admitted(7, "bob".into(), recs[4].clone(), src(), 1);
         assert!(
-            !other_scope.is_renewal(),
-            "another publication never replaces it"
+            matches!(g, Err(Refusal::Overload)),
+            "no second exemption from a consumed session"
         );
-        other_scope.confirm();
-        tick(120).await;
-        assert!(!r1.closed(), "nothing is armed by time or by another scope");
-        let second_tab = reg(&ac, 3, &Arc::new(Rec::default()), 1);
-        assert!(second_tab.is_renewal());
-        second_tab.confirm();
-        tick(31).await;
         assert!(
-            r1.closed(),
-            "the second tab in the same scope is what armed the close"
+            recs.iter().all(|r| !r.closed()),
+            "the registry never closes anything"
         );
-    }
-
-    /// L-a: the close deadline is fixed at the FIRST arming. A replacement that goes away and a
-    /// new one taking over do not extend it.
-    #[tokio::test(start_paused = true)]
-    async fn a_retaken_predecessor_keeps_its_original_close_deadline() {
-        let ac = ac();
-        let r1 = Arc::new(Rec::default());
-        let _first = reg(&ac, 1, &r1, 1);
-        tick(720).await;
-        let b = reg(&ac, 2, &Arc::new(Rec::default()), 1);
-        b.confirm(); // armed: closes at t = 750
-        tick(10).await;
-        drop(b); // the replacement went away: the close is cancelled
-        tick(10).await; // t = 740
-        let c = reg(&ac, 3, &Arc::new(Rec::default()), 1);
-        assert!(c.is_renewal());
-        c.confirm(); // re-armed, but with the ORIGINAL deadline (t = 750), not 740 + 30
-        tick(5).await;
-        assert!(!r1.closed(), "t = 745: not yet");
-        tick(6).await;
-        assert!(
-            r1.closed(),
-            "t = 751: closed at the original deadline, not at 770"
-        );
-    }
-
-    /// L-c2: a replacement that was confirmed and then goes away must CANCEL the close: with
-    /// nothing else registered the predecessor survives past the grace.
-    #[tokio::test(start_paused = true)]
-    async fn dropping_a_confirmed_replacement_cancels_the_predecessors_close() {
-        let ac = ac();
-        let r1 = Arc::new(Rec::default());
-        let _first = reg(&ac, 1, &r1, 1);
-        tick(720).await;
-        let b = reg(&ac, 2, &Arc::new(Rec::default()), 1);
-        b.confirm();
-        drop(b);
-        tick(120).await; // far beyond the 30 s grace
-        assert!(
-            !r1.closed(),
-            "the predecessor is still needed: the close was cancelled"
-        );
-        assert_eq!(ac.admitted_agents().len(), 1);
-    }
-
-    /// L-d: the grace is derived from the deadline fixed at registration; changing
-    /// `max_admission_age` afterwards cannot shorten it.
-    #[tokio::test(start_paused = true)]
-    async fn changing_the_max_age_cannot_shorten_the_grace() {
-        let ac = ac();
-        let r1 = Arc::new(Rec::default());
-        let _first = reg(&ac, 1, &r1, 1);
-        tick(350).await;
-        ac.set_max_admission_age(MIN_ADMISSION_AGE);
-        let b = reg(&ac, 2, &Arc::new(Rec::default()), 1);
-        assert!(b.is_renewal());
-        b.confirm();
-        tick(5).await;
-        assert!(!r1.closed(), "a shrunken max age must not close it at once");
-        tick(26).await;
-        assert!(r1.closed(), "closed at the 30 s grace");
     }
 }
 
