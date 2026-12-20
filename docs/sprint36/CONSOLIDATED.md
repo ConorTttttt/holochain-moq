@@ -29,6 +29,13 @@ The trees under `dna/`, `dnas/` and `crates/protocol/` match #7. The lockfile an
 - The hash verifier ignores the exact Holochain 0.7 stdout startup banner and compares the remaining output to the original pinned values. All artifact checksums, both hashes, both locked WASM checks, workflow policy and supply-chain pins passed.
 - Static JavaScript tests (4), frontend tests (109), TypeScript and frontend production build passed.
 
+## Follow-up on draft CI
+
+- Local Chromium and Firefox passed all 18 two-conductor checks each, including verified follow, playback, interruption recovery, refresh, tab isolation and private admission. The locked all-target workspace check passed. These runs used fresh sandboxes and synthetic media.
+- [Windows provisioning](https://github.com/ConorTttttt/holochain-moq/actions/runs/50671411809) rejected a changed stable ZIP. The archive signed on 19 December 2026 verified against the existing Minisign key. ZIP validation passed and the expected v143 static library contained 144 x86-64 objects. The workflow retains signature and digest enforcement with the reviewed SHA-256 `08b4a5cfc5e07000b36a159e072505e673b18511c7fe5cb56761d95b0d7c9270`. A future change to this upstream filename will require review again.
+- A local watch-cycle test sampled draining tasks above its first cycle but within the warm-up count. The test now waits for the stricter first-cycle ceiling and passed five repetitions. The finite AV1 test now connects before encoding to keep sequence zero observable.
+- Initial concurrent runs also saw a fast audio subscriber miss the SNR target and a reconnect fixture time out awaiting initial audio. All 59 focused audio, encoded-feed and reconnect tests passed with two harness threads and two default Tokio workers per runtime. The non-E2E CI step uses these bounds. The cause of the intermittent audio failures remains unconfirmed.
+
 ## Decisions before release
 
 - Review the [network report](../network-foundations/SPRINT-3.6-REPORT.md) for process-wide and shared-path budget contention, stale loss deadlines, renewal fairness and remaining test gaps. Keep the historical reconnect, directory discovery, social restart and screenshare crash findings open pending root-cause evidence.

@@ -4119,7 +4119,11 @@ mod resources {
                 live.runtime_tasks > baseline,
                 "cycle {i}: a live watch owns tasks"
             );
-            let after = settle(&v, baseline, &format!("cycle {i}")).await;
+            // The warm-up can still include draining QUIC tasks. If the first
+            // measured cycle settles lower, wait for that same ceiling before
+            // sampling later cycles, including the final comparison below.
+            let ceiling = settled.first().copied().unwrap_or(baseline);
+            let after = settle(&v, ceiling, &format!("cycle {i}")).await;
             settled.push(after.runtime_tasks);
             assert_eq!(
                 stats.session_count().min(1),

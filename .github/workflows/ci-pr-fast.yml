@@ -123,6 +123,11 @@ jobs:
         run: cargo check --locked --workspace --all-targets
 
       - name: Non-E2E workspace tests (--locked)
+        # Each loopback test may own a multithreaded Tokio runtime. Bound both
+        # levels of parallelism to avoid starving timed audio and reconnect fixtures.
+        env:
+          RUST_TEST_THREADS: "2"
+          TOKIO_WORKER_THREADS: "2"
         run: cargo test --locked --workspace --exclude holochain-moq-e2e --exclude holochain-moq-app-web
 
       - name: Run app-web regression tests serially (--locked)

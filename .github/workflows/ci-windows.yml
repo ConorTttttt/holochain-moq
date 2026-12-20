@@ -128,7 +128,7 @@ jobs:
           # Use the same signing key as libsodium-sys-stable v1.24.0.
           $SodiumKey = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
           & $Minisign -Vm $Archive -x $Signature -P $SodiumKey
-          $SodiumSha256 = '6260d1a3338183940aa4f9cd060b0725c8f5b3e3af07501ca4354f9dd72ab715'
+          $SodiumSha256 = '08b4a5cfc5e07000b36a159e072505e673b18511c7fe5cb56761d95b0d7c9270'
           if ((Get-FileHash $Archive -Algorithm SHA256).Hash -ne $SodiumSha256) {
             throw 'Libsodium stable archive changed. Review the new signed artifact before updating the pin.'
           }
