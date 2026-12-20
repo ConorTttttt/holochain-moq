@@ -19,7 +19,8 @@ verify_dna_hash() {
   local path="$1"
   local expected="$2"
   local actual
-  actual="$(hc dna hash "$path" | tr -d '\r\n')"
+  # hc 0.7 may emit this startup banner on stdout. Keep every other line for the exact comparison.
+  actual="$(hc dna hash "$path" | tr -d '\r' | sed '/^Initialising log output formatting with option Log$/d')"
   if [ "$actual" != "$expected" ]; then
     echo "error: DnaHash mismatch for $path" >&2
     echo "  expected: $expected" >&2

@@ -250,6 +250,23 @@ async function main() {
   await command('generate', 'hc', ['sandbox', '--piped', 'generate', path.join(work, appId + '.happ'),
     '-a', appId, '-n', '2', '--root', work, '--in-process-lair',
     'network', '--bootstrap', bootstrap, 'quic', bootstrap], { stdin: passphrase });
+  // A follow written before peer discovery may need a later gossip round.
+  // Give these two disposable sandboxes several rounds within the existing
+  // discovery deadlines. Preserve hc 0.7's irohTransport and other settings.
+  const configs = fs.readdirSync(work, { recursive: true })
+    .filter(file => path.basename(file) === 'conductor-config.yaml');
+  assert.equal(configs.length, 2, 'expected two generated conductor configs');
+  for (const file of configs) {
+    const config = path.join(work, file);
+    const yaml = fs.readFileSync(config, 'utf8');
+    assert.match(yaml, /^  advanced:$/m, 'unexpected hc network configuration');
+    assert.doesNotMatch(yaml, /^    k2Gossip:/m, 'hc already configured gossip');
+    fs.writeFileSync(config, yaml.replace(/^  advanced:$/m, `  advanced:
+    k2Gossip:
+      initiateIntervalMs: 3000
+      initiateJitterMs: 500
+      minInitiateIntervalMs: 2000`));
+  }
   const { service: conductors } = start('conductors', 'hc',
     ['sandbox', '--piped', 'run', '--all', '-p=0,0'], { stdin: passphrase });
   const admins = await until('two conductor admin ports', () => {
@@ -367,8 +384,6 @@ async function main() {
 
   // Exercise both conductors on the social DNA before starting public media QA.
   // The separate directory DNA still has its own discovery assertion and deadline.
-  await check('cross-conductor verified follow', verifyFollow);
-
   const displayName = 'Alice Live QA';
   let profileAction;
   await check('publisher local profile write', async () => {
@@ -409,6 +424,10 @@ async function main() {
       writeEvidence('profile-discovery.json', JSON.stringify(samples, null, 2));
     }
   });
+
+  // Match the social DNA E2E ordering. First establish that the viewer can
+  // read the publisher's exact profile action, then verify the reverse path.
+  await check('cross-conductor verified follow', verifyFollow);
 
   const title = 'Live QA Public AV1';
   const publicId = await share('public', title);

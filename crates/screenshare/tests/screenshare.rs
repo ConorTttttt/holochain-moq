@@ -24,7 +24,6 @@ use holochain_moq_screenshare::{
     end_session, find_joinable_session, joinable_sessions, share, system_clock, watch,
     watch_encoded, watch_with_proof, PlayEnd, ShareConfig, Sharer, WatchError,
 };
-use holochain_moq_video::SyntheticVideoFrameSource;
 use std::{
     net::SocketAddr,
     process::Command,

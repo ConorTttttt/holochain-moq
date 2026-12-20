@@ -155,19 +155,24 @@ async fn run_case(label: &str, limits: &str, hostile: Hostile) -> (String, Strin
     // pre-admission budget, and a viewer's ACKs for a large download count toward that budget.
     let _admitted = acc.permit.admit().ok().unwrap();
     let observed = acc.session.clone();
-    let (mut tracks_writer, _req, tracks_reader) = serve::Tracks {
+    let (_tracks_writer, mut requests, tracks_reader) = serve::Tracks {
         namespace: TrackNamespace::from_utf8_path("ns"),
     }
     .produce();
-    let mut subgroups = tracks_writer.create("t").unwrap().subgroups().unwrap();
     let run = tokio::spawn(async move {
         let _ = session.run().await;
     });
     let ann = tokio::spawn(async move {
         let _ = publisher.publish_namespace(tracks_reader).await;
     });
-    // Let the viewer subscribe, then misbehave.
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    // Wait for the actual subscription before opening the single live subgroup.
+    // A fixed sleep can miss a slow viewer on a busy runner.
+    let track = tokio::time::timeout(Duration::from_secs(5), requests.next())
+        .await
+        .expect("timed out waiting for the viewer subscription")
+        .expect("publisher closed before the viewer subscribed");
+    assert_eq!(track.name, moq_transport::coding::TrackName::from("t"));
+    let mut subgroups = track.subgroups().unwrap();
     let mut sg = subgroups
         .create(Subgroup {
             group_id: 0,
