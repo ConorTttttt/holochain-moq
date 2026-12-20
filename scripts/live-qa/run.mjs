@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { request } from 'node:http';
 import { createSocket } from 'node:dgram';
@@ -8,6 +8,7 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { chromium, firefox } from 'playwright-core';
 
 const repo = path.resolve(import.meta.dirname, '../..');
@@ -260,8 +261,11 @@ async function main() {
     const config = path.join(work, file);
     const yaml = fs.readFileSync(config, 'utf8');
     assert.match(yaml, /^  advanced:$/m, 'unexpected hc network configuration');
-    assert.doesNotMatch(yaml, /^    k2Gossip:/m, 'hc already configured gossip');
+    assert.doesNotMatch(yaml, /^    (?:coreBootstrap|k2Gossip):/m, 'hc already configured bootstrap or gossip');
     fs.writeFileSync(config, yaml.replace(/^  advanced:$/m, `  advanced:
+    coreBootstrap:
+      backoffMinMs: 500
+      backoffMaxMs: 2000
     k2Gossip:
       initiateIntervalMs: 3000
       initiateJitterMs: 500
@@ -381,6 +385,25 @@ async function main() {
     assert.equal(result.last_error, null);
     await discover(viewer, id, false);
   }
+
+  // A listening app does not imply that both DNA peer stores have converged.
+  // Wait for both live agents' addresses on both conductors before the first
+  // write. Only compare the records in memory, keeping peer data out of CI logs.
+  const listAgents = async port => {
+    const { stdout } = await promisify(execFile)('hc',
+      ['client', 'call', '--port', String(port), 'list-agents'],
+      { cwd: work, timeout: 5000, signal: abort.signal });
+    return JSON.parse(stdout.replace(/^Initialising log output formatting with option Log\r?\n/, ''));
+  };
+  await check('mutual peer discovery on both DNAs', () => until('both peer stores', async () => {
+    const peers = await Promise.all(admins.map(listAgents));
+    return [alice, bob].every((agent, index) => {
+      const own = peers[index].filter(record => record.agent_pub_key === agent && record.url);
+      return new Set(own.map(record => record.dna_hash)).size === 2 &&
+        own.every(local => peers[1 - index].some(remote =>
+          remote.dna_hash === local.dna_hash && remote.url === local.url));
+    });
+  }));
 
   // Exercise both conductors on the social DNA before starting public media QA.
   // The separate directory DNA still has its own discovery assertion and deadline.

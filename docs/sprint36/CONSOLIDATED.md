@@ -36,6 +36,28 @@ The trees under `dna/`, `dnas/` and `crates/protocol/` match #7. The lockfile an
 - A local watch-cycle test sampled draining tasks above its first cycle but within the warm-up count. The test now waits for the stricter first-cycle ceiling and passed five repetitions. The finite AV1 test now connects before encoding to keep sequence zero observable.
 - Initial concurrent runs also saw a fast audio subscriber miss the SNR target and a reconnect fixture time out awaiting initial audio. All 59 focused audio, encoded-feed and reconnect tests passed with two harness threads and two default Tokio workers per runtime. The non-E2E CI step uses these bounds. The cause of the intermittent audio failures remains unconfirmed.
 
+## Reproduction and open test findings
+
+The serial app-web rerun passed 168/168. On the shared Linux host, the first complete non-E2E pass had eight failures including the encoded-feed ordering issue, early audio setup, graceful transport ends and a late renewal attempt. With the new concurrency settings, 831 passed, four failed and six were ignored. Other builds and suites overlapped these runs. Keep the following observations open even though each failed case passed alone.
+
+| Test binary | Failure during the bounded run |
+| --- | --- |
+| audio_transport | Transport loss during the concealment-cap case |
+| recovery_transport | Fast viewer requested a keyframe during slow-viewer overload |
+| svt | One packet took 630 ms to reach handoff against a 60 ms bound |
+| retention | RSS grew 249052 KiB over 400000 objects. Four separate reruns stayed below the original 20 MiB limit. |
+
+Use the same test commands as the fast workflow on an otherwise idle runner.
+
+```sh
+RUST_TEST_THREADS=2 TOKIO_WORKER_THREADS=2 cargo test --locked --workspace --exclude holochain-moq-e2e --exclude holochain-moq-app-web --no-fail-fast
+cargo test --locked -p holochain-moq-app-web -- --test-threads=1
+```
+
+The original Linux capture teardown test needed manual termination of an orphaned synthetic producer. Both capture and file decoder fixtures now spawn that producer directly. Both passed five repetitions each.
+
+[Hosted Firefox](https://github.com/ConorTttttt/holochain-moq/actions/runs/50671828253) on `f6192e6` missed the first profile write while Chromium passed. The updated harness polls the disposable bootstrap more often and checks mutual peer addresses on both DNAs before social writes. Profile and follow assertions keep the existing deadlines. Both Chromium and Firefox passed all 19 checks locally with this change. Check the PR for hosted results at the latest commit.
+
 ## Decisions before release
 
 - Review the [network report](../network-foundations/SPRINT-3.6-REPORT.md) for process-wide and shared-path budget contention, stale loss deadlines, renewal fairness and remaining test gaps. Keep the historical reconnect, directory discovery, social restart and screenshare crash findings open pending root-cause evidence.
