@@ -40,8 +40,11 @@ pub struct Av1Config {
     pub keyframe_interval: u64,
     /// rav1e speed preset (0 slowest/best ..= 10 fastest; default 10). Ignored by SVT-AV1.
     pub speed_preset: u8,
-    /// rav1e base quantizer (0-255, lower = better quality).
+    /// rav1e base quantizer (0-255, lower = better quality). Ignored when `bitrate_kbps` is `Some`.
     pub quantizer: usize,
+    /// Optional target bitrate in kbps (`None` preserves the existing quantizer/CRF defaults).
+    /// Applies to `rav1e` (`EncoderConfig::bitrate`) and `svt` (`SvtConfig::target_bitrate_kbps`).
+    pub bitrate_kbps: Option<u32>,
     /// Raw frames buffered between capture and the encoder worker.
     pub raw_queue_capacity: usize,
     /// Stage 17B: threads rav1e may use for one frame's work. Only useful together with
@@ -174,6 +177,9 @@ impl Av1Config {
         if self.quantizer > 255 {
             bail!("rav1e quantizer {} is outside 0..=255", self.quantizer);
         }
+        if self.bitrate_kbps == Some(0) {
+            bail!("bitrate_kbps must be > 0");
+        }
         if self.threads == 0 {
             bail!("threads must be > 0");
         }
@@ -214,6 +220,7 @@ impl Default for Av1Config {
             speed_preset: DEFAULT_RAV1E_SPEED_PRESET,
             frames: 30,
             quantizer: 60,
+            bitrate_kbps: None,
             pace: true,
             raw_queue_capacity: 4,
             threads: default_threads(),
@@ -985,6 +992,7 @@ impl Backend {
                 let mut c = SvtConfig::new(width, height, cfg.fps);
                 c.preset = preset;
                 c.crf = crf;
+                c.target_bitrate_kbps = cfg.bitrate_kbps;
                 c.level_of_parallelism = level_of_parallelism;
                 c.max_in_flight = in_flight;
                 // The worker schedules and forces every keyframe itself, exactly as it does for rav1e.
@@ -1113,7 +1121,12 @@ fn build_encoder(cfg: &Av1Config, width: usize, height: usize) -> Result<rav1e::
     // Smallest pipeline delay rav1e allows here (4 frames; the default gave 15).
     enc.speed_settings.rdo_lookahead_frames = 1;
     enc.low_latency = true; // no reordering: one packet per frame
-    enc.quantizer = cfg.quantizer;
+    if let Some(kbps) = cfg.bitrate_kbps {
+        // rav1e expects bitrate in bits/second (0 = quantizer mode).
+        enc.bitrate = kbps.saturating_mul(1000).min(i32::MAX as u32) as i32;
+    } else {
+        enc.quantizer = cfg.quantizer;
+    }
     // Every keyframe is forced by the worker (periodic or requested), so rav1e
     // must never insert one of its own.
     enc.min_key_frame_interval = 1;

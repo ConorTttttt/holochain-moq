@@ -22,15 +22,20 @@ use clap::{Parser, Subcommand, ValueEnum};
 use holochain_moq_codec_av1::{
     cpu_count, cpu_percent,
     dav1d_dl::NativeDav1dDecoder,
-    drm_video_engine_percent,
+    drm_render_engine_percent, drm_video_engine_percent,
     hw::{
         probe_hardware_capabilities,
         vaapi_decode::{VaapiAv1Decoder, VaapiOutputMode},
+        vaapi_h264_encode::{
+            verify_h264_vaapi_device, AnnexBAuSplitter, H264Profile, H264RateControl,
+            VaapiH264Config, VaapiH264Encoder,
+        },
         DecoderBackendKind, RequestedDecoder,
     },
     process_sample, process_sample_pid, rapl_watts, sample_drm_fdinfo, sample_rapl_package,
     svt::{SvtConfig, SvtEncoder, SvtLibrary},
-    Av1Config, Av1Source, DecodedFrame, DecodedI420Frame, Decoder, EncoderKind, QueuePolicy,
+    validate_access_unit, Av1Config, Av1Source, DecodedFrame, DecodedI420Frame, Decoder,
+    EncoderKind, QueuePolicy,
 };
 use holochain_moq_realtime::{KeyframeRequests, MediaObjectSource, PublisherStage};
 use holochain_moq_video::{
@@ -80,6 +85,49 @@ struct Pipe {
     lp: u32,
     keyint: Option<u64>,
     request_keys_every: Option<u64>,
+}
+
+/// H.264 profile choices for `hw-encode-bench`.
+#[derive(Clone, Copy, ValueEnum, Debug, PartialEq, Eq)]
+enum H264ProfileChoice {
+    Baseline,
+    Main,
+    High,
+}
+
+impl From<H264ProfileChoice> for H264Profile {
+    fn from(p: H264ProfileChoice) -> Self {
+        match p {
+            H264ProfileChoice::Baseline => H264Profile::ConstrainedBaseline,
+            H264ProfileChoice::Main => H264Profile::Main,
+            H264ProfileChoice::High => H264Profile::High,
+        }
+    }
+}
+
+/// Rate control choices for `hw-encode-bench`.
+#[derive(Clone, Copy, ValueEnum, Debug, PartialEq, Eq)]
+enum H264RcChoice {
+    Cbr,
+    Vbr,
+}
+
+impl From<H264RcChoice> for H264RateControl {
+    fn from(rc: H264RcChoice) -> Self {
+        match rc {
+            H264RcChoice::Cbr => H264RateControl::Cbr,
+            H264RcChoice::Vbr => H264RateControl::Vbr,
+        }
+    }
+}
+
+/// Pipeline tier for `hw-encode-bench` (to isolate Tier 1 CPU upload overhead).
+#[derive(Clone, Copy, ValueEnum, Debug, PartialEq, Eq)]
+enum HwEncodeTier {
+    /// Tier 1: raw I420 frames piped from CPU -> format=nv12,hwupload -> h264_vaapi.
+    CpuUpload,
+    /// Synthetic GPU-upload isolation: ffmpeg lavfi testsrc2 generated in-process -> h264_vaapi.
+    GpuSynthetic,
 }
 
 /// Decoder choices for `decode-bench`.
@@ -178,6 +226,9 @@ enum Cmd {
         /// EXPERIMENT (default: the production value).
         #[arg(long)]
         quantizer: Option<usize>,
+        /// EXPERIMENT: optional target bitrate in kbps (enables CBR for rav1e/svt).
+        #[arg(long)]
+        bitrate_kbps: Option<u32>,
         /// EXPERIMENT (default: the production value).
         #[arg(long)]
         threads: Option<usize>,
@@ -222,6 +273,9 @@ enum Cmd {
         preset: i8,
         #[arg(long, default_value_t = 35)]
         crf: u32,
+        /// Optional CBR target bitrate in kbps (`None` keeps CRF mode).
+        #[arg(long)]
+        bitrate_kbps: Option<u32>,
         /// `level_of_parallelism` (0 = the library chooses).
         #[arg(long, default_value_t = 0)]
         lp: u32,
@@ -254,6 +308,72 @@ enum Cmd {
         dump_frame: Option<usize>,
         #[arg(long)]
         dump_dir: Option<PathBuf>,
+    },
+    /// Offline Intel/AMD VA-API H.264 hardware encode benchmark (independent of MediaObject wire).
+    HwEncodeBench {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value_t = 2500)]
+        bitrate_kbps: u32,
+        #[arg(long)]
+        fps: Option<u32>,
+        #[arg(long)]
+        seconds: Option<u64>,
+        #[arg(long)]
+        unpaced: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        low_power: bool,
+        #[arg(long, value_enum, default_value_t = H264ProfileChoice::Main)]
+        profile: H264ProfileChoice,
+        #[arg(long, value_enum, default_value_t = H264RcChoice::Cbr)]
+        rc_mode: H264RcChoice,
+        #[arg(long)]
+        keyint: Option<u32>,
+        #[arg(long, value_enum, default_value_t = HwEncodeTier::CpuUpload)]
+        pipeline_tier: HwEncodeTier,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Decode output H.264 offline via ffmpeg to measure Y/U/V PSNR and Y SSIM vs `--input`.
+        #[arg(long)]
+        measure_quality: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offline benchmark driver for a newer SVT-AV1 `SvtAv1EncApp` binary (e.g. v4.3.0 --rtc).
+    Svt4Bench {
+        /// Path to `SvtAv1EncApp` executable (its directory is added to `LD_LIBRARY_PATH`).
+        #[arg(long)]
+        svt_app: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value_t = 10)]
+        preset: i8,
+        #[arg(long)]
+        bitrate_kbps: Option<u32>,
+        #[arg(long)]
+        crf: Option<u32>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        rtc: bool,
+        #[arg(long)]
+        scm: Option<u8>,
+        #[arg(long, default_value_t = 0)]
+        lp: u32,
+        #[arg(long)]
+        fps: Option<u32>,
+        #[arg(long)]
+        seconds: Option<u64>,
+        #[arg(long)]
+        unpaced: bool,
+        #[arg(long)]
+        keyint: Option<u32>,
+        /// Optional output `*.frames` stream file in standard `[key u8][len u32 LE][payload]` format.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Decode output with `rav1d` `decode_i420` to verify contract + Y/U/V PSNR and Y SSIM.
+        #[arg(long)]
+        measure_quality: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -560,6 +680,7 @@ async fn rav1e(
     unpaced: bool,
     seconds: u64,
     quantizer: Option<usize>,
+    bitrate_kbps: Option<u32>,
     threads: Option<usize>,
     tiles: Option<usize>,
     pipe: Pipe,
@@ -572,6 +693,7 @@ async fn rav1e(
     let cfg = Av1Config {
         fps,
         quantizer: quantizer.unwrap_or(defaults.quantizer),
+        bitrate_kbps,
         threads: threads.unwrap_or(defaults.threads),
         tiles: tiles.unwrap_or(defaults.tiles),
         keyframe_interval: pipe.keyint.unwrap_or(defaults.keyframe_interval),
@@ -913,6 +1035,7 @@ fn svt_probe(
     seconds: u64,
     preset: i8,
     crf: u32,
+    bitrate_kbps: Option<u32>,
     lp: u32,
     keyint: u64,
     intra_period: Option<u32>,
@@ -927,6 +1050,7 @@ fn svt_probe(
     let mut cfg = SvtConfig::new(dump.w, dump.h, fps);
     cfg.preset = preset;
     cfg.crf = crf;
+    cfg.target_bitrate_kbps = bitrate_kbps;
     cfg.level_of_parallelism = lp;
     cfg.intra_period = intra_period;
     let mut enc = SvtEncoder::new(&lib, &cfg)?;
@@ -1047,6 +1171,12 @@ fn svt_probe(
         ("target_fps", fps.to_string()),
         ("preset", preset.to_string()),
         ("crf", crf.to_string()),
+        (
+            "target_bitrate_kbps",
+            bitrate_kbps
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+        ),
         (
             "level_of_parallelism",
             if lp == 0 {
@@ -2339,6 +2469,996 @@ fn decode_bench(
     Ok(())
 }
 
+/// Mean squared error between two equal-length byte slices.
+fn plane_mse(a: &[u8], b: &[u8]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            let d = x as i64 - y as i64;
+            (d * d) as u64
+        })
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+/// Sample child process CPU%, RSS, DRM video engine%, and DRM render engine% at 50 ms intervals.
+struct ChildTelemetry {
+    cpu_steady: f64,
+    cpu_total: f64,
+    rss_max: u64,
+    gpu_video_pct: Option<f64>,
+    gpu_render_pct: Option<f64>,
+}
+
+fn spawn_child_sampler(
+    pid: u32,
+) -> (
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<ChildTelemetry>,
+) {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let mut first_proc = None;
+        let mut last_proc = None;
+        let mut first_drm = None;
+        let mut last_drm = None;
+        let mut peak_rss = 0u64;
+        let mut cpu_samples = Vec::new();
+        let mut prev_sec_proc = None;
+        let mut next_sec = Instant::now() + Duration::from_secs(1);
+
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(p) = process_sample_pid(pid) {
+                if first_proc.is_none() {
+                    first_proc = Some(p);
+                    prev_sec_proc = Some(p);
+                }
+                peak_rss = peak_rss.max(p.rss_bytes);
+                last_proc = Some(p);
+                if Instant::now() >= next_sec {
+                    next_sec += Duration::from_secs(1);
+                    if let Some(prev) = prev_sec_proc {
+                        cpu_samples.push(cpu_percent(&prev, &p));
+                    }
+                    prev_sec_proc = Some(p);
+                }
+            }
+            if let Some(d) = sample_drm_fdinfo(Some(pid)) {
+                if first_drm.is_none() {
+                    first_drm = Some(d.clone());
+                }
+                last_drm = Some(d);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(p) = process_sample_pid(pid) {
+            peak_rss = peak_rss.max(p.rss_bytes);
+            last_proc = Some(p);
+        }
+        if let Some(d) = sample_drm_fdinfo(Some(pid)) {
+            if first_drm.is_none() {
+                first_drm = Some(d.clone());
+            }
+            last_drm = Some(d);
+        }
+        let cpu_total = match (first_proc, last_proc) {
+            (Some(a), Some(b)) => cpu_percent(&a, &b),
+            _ => 0.0,
+        };
+        let steady: &[f64] = if cpu_samples.len() > 2 {
+            &cpu_samples[1..]
+        } else {
+            &cpu_samples
+        };
+        let cpu_steady = if steady.is_empty() {
+            cpu_total
+        } else {
+            steady.iter().sum::<f64>() / steady.len() as f64
+        };
+        let gpu_video_pct = match (first_drm.as_ref(), last_drm.as_ref()) {
+            (Some(a), Some(b)) => drm_video_engine_percent(a, b),
+            _ => None,
+        };
+        let gpu_render_pct = match (first_drm.as_ref(), last_drm.as_ref()) {
+            (Some(a), Some(b)) => drm_render_engine_percent(a, b),
+            _ => None,
+        };
+        ChildTelemetry {
+            cpu_steady,
+            cpu_total,
+            rss_max: peak_rss,
+            gpu_video_pct,
+            gpu_render_pct,
+        }
+    });
+    (stop, handle)
+}
+
+fn measure_h264_quality(
+    h264_bytes: &[u8],
+    dump: &Dump,
+    expected_frames: usize,
+) -> Result<(f64, f64, f64, f64)> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning ffmpeg for H.264 offline quality decode")?;
+
+    let mut stdin = child.stdin.take().context("ffmpeg decode stdin")?;
+    let mut stdout = child.stdout.take().context("ffmpeg decode stdout")?;
+    let input_buf = h264_bytes.to_vec();
+    let writer = std::thread::spawn(move || -> Result<()> {
+        let _ = stdin.write_all(&input_buf);
+        drop(stdin);
+        Ok(())
+    });
+
+    let (w, h) = (dump.w, dump.h);
+    let ys = w * h;
+    let cs = (w / 2) * (h / 2);
+    let fl = ys + cs * 2;
+    let mut buf = vec![0u8; fl];
+    let (mut sy, mut su, mut sv, mut sssim, mut count) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0u64);
+    while count < expected_frames as u64 {
+        let mut filled = 0usize;
+        while filled < fl {
+            match stdout.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if filled < fl {
+            break;
+        }
+        let ref_f = dump.frame(count);
+        sy += psnr_from_mse(plane_mse(&ref_f[..ys], &buf[..ys]));
+        su += psnr_from_mse(plane_mse(&ref_f[ys..ys + cs], &buf[ys..ys + cs]));
+        sv += psnr_from_mse(plane_mse(&ref_f[ys + cs..fl], &buf[ys + cs..fl]));
+        sssim += ssim(&ref_f[..ys], &buf[..ys], w, h);
+        count += 1;
+    }
+    let _ = writer.join();
+    let status = child.wait()?;
+    ensure!(status.success(), "ffmpeg H.264 decode failed: {status}");
+    ensure!(
+        count > 0,
+        "ffmpeg decoded zero H.264 frames for quality check"
+    );
+    let n = count as f64;
+    Ok((sy / n, su / n, sv / n, sssim / n))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hw_encode_bench(
+    input: PathBuf,
+    bitrate_kbps: u32,
+    fps: Option<u32>,
+    seconds: Option<u64>,
+    unpaced: bool,
+    low_power: bool,
+    profile: H264ProfileChoice,
+    rc_mode: H264RcChoice,
+    keyint: Option<u32>,
+    pipeline_tier: HwEncodeTier,
+    out: Option<PathBuf>,
+    measure_quality: bool,
+    json: bool,
+) -> Result<()> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let dump = Arc::new(Dump::read(&input)?);
+    let target_fps = fps.unwrap_or(dump.fps).max(1);
+    let h264_profile: H264Profile = profile.into();
+    let h264_rc: H264RateControl = rc_mode.into();
+    let keyframe_interval = keyint.unwrap_or(target_fps);
+    let paced = !unpaced && seconds.is_some();
+    let run_secs = seconds.unwrap_or(0);
+    let target_frames: u64 = if paced && run_secs > 0 {
+        run_secs.saturating_mul(target_fps as u64)
+    } else {
+        dump.n
+    };
+    let mut cfg = VaapiH264Config::new(dump.w, dump.h, target_fps, bitrate_kbps);
+    cfg.profile = h264_profile;
+    cfg.low_power = low_power;
+    cfg.rc_mode = h264_rc;
+    cfg.keyframe_interval = keyframe_interval;
+    cfg.validate()?;
+
+    let rapl0 = sample_rapl_package();
+    let keep_h264 = out.is_some() || (measure_quality && pipeline_tier == HwEncodeTier::CpuUpload);
+    let started = Instant::now();
+    let frames_submitted: u64;
+    let frames_encoded: u64;
+    let mut total_bytes: usize = 0;
+    let mut keyframes: u64 = 0;
+    let mut keyframes_with_sps_pps: u64 = 0;
+    let mut key_bytes: Vec<usize> = Vec::new();
+    let mut inter_bytes: Vec<usize> = Vec::new();
+    let mut saved_h264: Vec<u8> = Vec::new();
+    let mut lats_ms: Vec<f64> = Vec::new();
+    let tel: ChildTelemetry;
+    let wall: Duration;
+
+    match pipeline_tier {
+        HwEncodeTier::CpuUpload => {
+            let mut enc = VaapiH264Encoder::open(cfg)?;
+            let pid = enc.child_pid();
+            let mut stdin = enc.take_stdin().context("missing h264_vaapi stdin")?;
+            let mut stdout = enc.take_stdout().context("missing h264_vaapi stdout")?;
+            let (ts_tx, ts_rx) = std::sync::mpsc::channel::<Instant>();
+            let reader = std::thread::spawn(move || -> Result<(Vec<holochain_moq_codec_av1::hw::vaapi_h264_encode::EncodedH264Packet>, Vec<f64>)> {
+                let mut splitter = AnnexBAuSplitter::new();
+                let mut chunk = vec![0u8; 64 * 1024];
+                let mut pkts = Vec::new();
+                let mut lat_out = Vec::new();
+                loop {
+                    match stdout.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            for p in splitter.push(&chunk[..n]) {
+                                if let Ok(sent_at) = ts_rx.try_recv() {
+                                    lat_out.push(sent_at.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                pkts.push(p);
+                            }
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                for p in splitter.finish() {
+                    if let Ok(sent_at) = ts_rx.try_recv() {
+                        lat_out.push(sent_at.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    pkts.push(p);
+                }
+                Ok((pkts, lat_out))
+            });
+
+            let (stop_sampler, sampler) = spawn_child_sampler(pid);
+            let period = Duration::from_micros(1_000_000 / target_fps as u64);
+            let mut submitted = 0u64;
+            let write_res: Result<()> = (|| {
+                for i in 0..target_frames {
+                    if paced {
+                        let due = started + period * i as u32;
+                        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
+                    let _ = ts_tx.send(Instant::now());
+                    stdin.write_all(dump.frame(i))?;
+                    submitted += 1;
+                }
+                Ok(())
+            })();
+            drop(ts_tx);
+            drop(stdin);
+            let finish_res = enc.finish();
+            stop_sampler.store(true, std::sync::atomic::Ordering::Relaxed);
+            let pkts_res = reader.join().expect("h264 reader thread panicked");
+            tel = sampler.join().expect("sampler thread panicked");
+            wall = started.elapsed();
+            write_res?;
+            finish_res?;
+            let (pkts, lat_out) = pkts_res?;
+            frames_submitted = submitted;
+            frames_encoded = pkts.len() as u64;
+            lats_ms = lat_out;
+            for p in pkts {
+                total_bytes += p.data.len();
+                if p.key {
+                    keyframes += 1;
+                    if p.has_sps && p.has_pps {
+                        keyframes_with_sps_pps += 1;
+                    }
+                    key_bytes.push(p.data.len());
+                } else {
+                    inter_bytes.push(p.data.len());
+                }
+                if keep_h264 {
+                    saved_h264.extend_from_slice(&p.data);
+                }
+            }
+        }
+        HwEncodeTier::GpuSynthetic => {
+            let device_path = verify_h264_vaapi_device(cfg.profile)?;
+            let src_spec = format!(
+                "testsrc2=size={}x{}:rate={}",
+                cfg.width, cfg.height, cfg.fps
+            );
+            let frames_str = target_frames.to_string();
+            let bitrate_str = format!("{}k", cfg.bitrate_kbps);
+            let bufsize_str = format!("{}k", cfg.vbv_bufsize_kbps());
+            let keyint_str = cfg.keyframe_interval.to_string();
+            let lp_str = if cfg.low_power { "1" } else { "0" };
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-vaapi_device",
+                &device_path,
+                "-f",
+                "lavfi",
+                "-i",
+                &src_spec,
+                "-frames:v",
+                &frames_str,
+                "-vf",
+                "format=nv12,hwupload",
+                "-c:v",
+                "h264_vaapi",
+                "-profile:v",
+                cfg.profile.as_str(),
+                "-low_power",
+                lp_str,
+                "-rc_mode",
+                cfg.rc_mode.as_str(),
+                "-b:v",
+                &bitrate_str,
+                "-maxrate",
+                &bitrate_str,
+                "-bufsize",
+                &bufsize_str,
+                "-bf",
+                "0",
+                "-g",
+                &keyint_str,
+                "-idr_interval",
+                "0",
+                "-aud",
+                "1",
+                "-bsf:v",
+                "dump_extra=freq=keyframe",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            let mut child = cmd
+                .spawn()
+                .context("spawning ffmpeg gpu-synthetic h264_vaapi benchmark")?;
+            let pid = child.id();
+            let mut stdout = child.stdout.take().context("missing stdout")?;
+            let (stop_sampler, sampler) = spawn_child_sampler(pid);
+            let mut splitter = AnnexBAuSplitter::new();
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut pkts = Vec::new();
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => pkts.extend(splitter.push(&chunk[..n])),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            pkts.extend(splitter.finish());
+            let status = child.wait()?;
+            stop_sampler.store(true, std::sync::atomic::Ordering::Relaxed);
+            tel = sampler.join().expect("sampler thread panicked");
+            wall = started.elapsed();
+            if !status.success() {
+                let mut err = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    let _ = se.read_to_string(&mut err);
+                }
+                bail!(
+                    "ffmpeg gpu-synthetic h264_vaapi failed ({status}): {}",
+                    err.trim()
+                );
+            }
+            frames_submitted = target_frames;
+            frames_encoded = pkts.len() as u64;
+            for p in pkts {
+                total_bytes += p.data.len();
+                if p.key {
+                    keyframes += 1;
+                    if p.has_sps && p.has_pps {
+                        keyframes_with_sps_pps += 1;
+                    }
+                    key_bytes.push(p.data.len());
+                } else {
+                    inter_bytes.push(p.data.len());
+                }
+                if out.is_some() {
+                    saved_h264.extend_from_slice(&p.data);
+                }
+            }
+        }
+    }
+
+    let rapl_w = match (rapl0, sample_rapl_package()) {
+        (Some(a), Some(b)) => rapl_watts(&a, &b),
+        _ => None,
+    };
+
+    if let Some(ref o) = out {
+        std::fs::write(o, &saved_h264)?;
+    }
+
+    let quality_opt = if measure_quality && pipeline_tier == HwEncodeTier::CpuUpload {
+        Some(measure_h264_quality(
+            &saved_h264,
+            &dump,
+            frames_encoded as usize,
+        )?)
+    } else {
+        None
+    };
+
+    let dropped_frames = frames_submitted.saturating_sub(frames_encoded);
+    let wall_s = wall.as_secs_f64().max(1e-9);
+    let sustained_fps = frames_encoded as f64 / wall_s;
+    let media_s = (frames_encoded.max(1) as f64) / (target_fps as f64);
+    let actual_bitrate_kbps = (total_bytes as f64 * 8.0) / media_s / 1000.0;
+
+    let (avg_opt, p50_opt, p95_opt, p99_opt, max_opt) = if lats_ms.is_empty() {
+        (None, None, None, None, None)
+    } else {
+        let mut s = lats_ms.clone();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let avg = s.iter().sum::<f64>() / s.len() as f64;
+        (
+            Some(avg),
+            Some(pct(&s, 0.50)),
+            Some(pct(&s, 0.95)),
+            Some(pct(&s, 0.99)),
+            s.last().copied(),
+        )
+    };
+    let avg_kf = if key_bytes.is_empty() {
+        0.0
+    } else {
+        key_bytes.iter().sum::<usize>() as f64 / key_bytes.len() as f64
+    };
+    let max_kf = key_bytes.iter().copied().max().unwrap_or(0);
+    let avg_inter = if inter_bytes.is_empty() {
+        0.0
+    } else {
+        inter_bytes.iter().sum::<usize>() as f64 / inter_bytes.len() as f64
+    };
+
+    let tier_str = match pipeline_tier {
+        HwEncodeTier::CpuUpload => "cpu_upload",
+        HwEncodeTier::GpuSynthetic => "gpu_synthetic",
+    };
+    let fields: Vec<(&str, String)> = vec![
+        ("benchmark_scope", "\"offline_hw_h264_encode\"".into()),
+        ("encoder", "\"h264_vaapi\"".into()),
+        ("pipeline_tier", format!("\"{tier_str}\"")),
+        ("hw_accelerated", "true".into()),
+        ("low_power", low_power.to_string()),
+        ("profile", format!("\"{}\"", h264_profile.as_str())),
+        ("rc_mode", format!("\"{}\"", h264_rc.as_str())),
+        (
+            "input",
+            format!("\"{}\"", input.file_name().unwrap().to_string_lossy()),
+        ),
+        ("width", dump.w.to_string()),
+        ("height", dump.h.to_string()),
+        ("target_fps", target_fps.to_string()),
+        ("paced", paced.to_string()),
+        ("keyframe_interval", keyframe_interval.to_string()),
+        ("target_bitrate_kbps", bitrate_kbps.to_string()),
+        ("actual_bitrate_kbps", format!("{actual_bitrate_kbps:.1}")),
+        ("frames_submitted", frames_submitted.to_string()),
+        ("frames_encoded", frames_encoded.to_string()),
+        ("dropped_frames", dropped_frames.to_string()),
+        ("wall_seconds", format!("{wall_s:.3}")),
+        ("sustained_fps", format!("{sustained_fps:.2}")),
+        (
+            "encode_avg_ms",
+            avg_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "encode_p50_ms",
+            p50_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "encode_p95_ms",
+            p95_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "encode_p99_ms",
+            p99_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "encode_max_ms",
+            max_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        ("cpu_percent_steady", format!("{:.1}", tel.cpu_steady)),
+        ("cpu_percent_total", format!("{:.1}", tel.cpu_total)),
+        ("cpu_cores", cpu_count().to_string()),
+        (
+            "gpu_video_engine_percent",
+            tel.gpu_video_pct
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "gpu_render_engine_percent",
+            tel.gpu_render_pct
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        ("rss_mb", format!("{:.1}", tel.rss_max as f64 / 1_048_576.0)),
+        (
+            "rapl_watts",
+            rapl_w
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        ("total_bytes", total_bytes.to_string()),
+        ("keyframes", keyframes.to_string()),
+        ("keyframes_with_sps_pps", keyframes_with_sps_pps.to_string()),
+        ("avg_keyframe_bytes", format!("{avg_kf:.0}")),
+        ("max_keyframe_bytes", max_kf.to_string()),
+        ("avg_interframe_bytes", format!("{avg_inter:.0}")),
+        (
+            "psnr_y",
+            quality_opt
+                .map(|q| format!("{:.2}", q.0))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "psnr_u",
+            quality_opt
+                .map(|q| format!("{:.2}", q.1))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "psnr_v",
+            quality_opt
+                .map(|q| format!("{:.2}", q.2))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "ssim_y",
+            quality_opt
+                .map(|q| format!("{:.4}", q.3))
+                .unwrap_or_else(|| "null".into()),
+        ),
+    ];
+
+    if json {
+        let body: Vec<String> = fields
+            .iter()
+            .map(|(k, v)| format!("\"{k}\": {v}"))
+            .collect();
+        println!("{{{}}}", body.join(", "));
+    } else {
+        println!(
+            "hw-encode-bench: h264_vaapi ({}x{} @ {target_fps} fps, low_power={low_power}, tier={tier_str})",
+            dump.w, dump.h
+        );
+        for (k, v) in &fields {
+            println!("  {k} = {}", v.trim_matches('"'));
+        }
+    }
+    Ok(())
+}
+
+/// Measure full-colour Y/U/V PSNR, Y SSIM, and contract validity for an AV1 `.frames` stream
+/// via `rav1d` `decode_i420`.
+fn measure_av1_frames_quality(
+    objs: &[(bool, Vec<u8>)],
+    dump: &Dump,
+) -> Result<(f64, f64, f64, f64, usize, usize)> {
+    let mut dec = Decoder::new()?;
+    let ys = dump.w * dump.h;
+    let cs = (dump.w / 2) * (dump.h / 2);
+    let (mut sy, mut su, mut sv, mut sssim, mut count, mut valid_aus) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize, 0usize);
+    for (_, payload) in objs {
+        if validate_access_unit(payload).is_ok() {
+            valid_aus += 1;
+        }
+        for frame in dec.decode_i420(payload)? {
+            let ref_f = dump.frame(count as u64);
+            sy += psnr_from_mse(plane_mse(&ref_f[..ys], &frame.y));
+            su += psnr_from_mse(plane_mse(&ref_f[ys..ys + cs], &frame.u));
+            sv += psnr_from_mse(plane_mse(&ref_f[ys + cs..ys + cs * 2], &frame.v));
+            sssim += ssim(&ref_f[..ys], &frame.y, dump.w, dump.h);
+            count += 1;
+        }
+    }
+    ensure!(count > 0, "rav1d decoded zero frames from SVT-AV1 stream");
+    let n = count as f64;
+    Ok((sy / n, su / n, sv / n, sssim / n, valid_aus, count))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn svt4_bench(
+    svt_app: PathBuf,
+    input: PathBuf,
+    preset: i8,
+    bitrate_kbps: Option<u32>,
+    crf: Option<u32>,
+    rtc: bool,
+    scm: Option<u8>,
+    lp: u32,
+    fps: Option<u32>,
+    seconds: Option<u64>,
+    unpaced: bool,
+    keyint: Option<u32>,
+    out: Option<PathBuf>,
+    measure_quality: bool,
+    json: bool,
+) -> Result<()> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let dump = Arc::new(Dump::read(&input)?);
+    let target_fps = fps.unwrap_or(dump.fps).max(1);
+    let keyframe_interval = keyint.unwrap_or(target_fps);
+    let paced = !unpaced && seconds.is_some();
+    let run_secs = seconds.unwrap_or(0);
+    let target_frames: u64 = if paced && run_secs > 0 {
+        run_secs.saturating_mul(target_fps as u64)
+    } else {
+        dump.n
+    };
+    let lib_dir = svt_app
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let ld_path = match std::env::var("LD_LIBRARY_PATH") {
+        Ok(existing) if !existing.is_empty() => format!("{}:{existing}", lib_dir.display()),
+        _ => lib_dir.display().to_string(),
+    };
+
+    let mut cmd = Command::new("stdbuf");
+    cmd.env("LD_LIBRARY_PATH", ld_path);
+    cmd.arg("-o0").arg(&svt_app);
+    cmd.args([
+        "--progress",
+        "0",
+        "-i",
+        "stdin",
+        "-b",
+        "stdout",
+        "-w",
+        &dump.w.to_string(),
+        "-h",
+        &dump.h.to_string(),
+        "--fps-num",
+        &target_fps.to_string(),
+        "--fps-denom",
+        "1",
+        "--preset",
+        &preset.to_string(),
+        "--keyint",
+        &keyframe_interval.to_string(),
+        "--irefresh-type",
+        "2",
+        "--lookahead",
+        "0",
+        "--pred-struct",
+        "1",
+        "--lp",
+        &lp.to_string(),
+    ]);
+    if rtc {
+        cmd.args(["--rtc", "1"]);
+    } else {
+        cmd.args(["--rtc", "0"]);
+    }
+    if let Some(level) = scm {
+        cmd.args(["--scm", &level.to_string()]);
+    }
+    if let Some(kbps) = bitrate_kbps {
+        ensure!(kbps > 0, "bitrate_kbps must be > 0");
+        cmd.args(["--rc", "2", "--tbr", &kbps.to_string()]);
+    } else {
+        let q = crf.unwrap_or(35);
+        cmd.args(["--rc", "0", "--crf", &q.to_string()]);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let rapl0 = sample_rapl_package();
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning stdbuf -o0 {}", svt_app.display()))?;
+    let pid = child.id();
+    let mut stdin = child.stdin.take().context("missing svt4 stdin")?;
+    let mut stdout = child.stdout.take().context("missing svt4 stdout")?;
+    let (ts_tx, ts_rx) = std::sync::mpsc::channel::<Instant>();
+
+    let reader = std::thread::spawn(move || -> Result<(Vec<(bool, Vec<u8>)>, Vec<f64>)> {
+        let mut hdr = [0u8; 32];
+        stdout
+            .read_exact(&mut hdr)
+            .context("reading IVF stream header")?;
+        ensure!(&hdr[0..4] == b"DKIF", "invalid IVF magic from SvtAv1EncApp");
+        let mut out_objs = Vec::new();
+        let mut lat_out = Vec::new();
+        let mut fhdr = [0u8; 12];
+        loop {
+            match stdout.read(&mut fhdr[..1]) {
+                Ok(0) => break,
+                Ok(1) => {}
+                Ok(_) => unreachable!(),
+                Err(e) => return Err(e.into()),
+            }
+            stdout.read_exact(&mut fhdr[1..])?;
+            let sz = u32::from_le_bytes(fhdr[0..4].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; sz];
+            stdout.read_exact(&mut payload)?;
+            if let Ok(sent_at) = ts_rx.try_recv() {
+                lat_out.push(sent_at.elapsed().as_secs_f64() * 1000.0);
+            }
+            let key = header_is_key(&payload);
+            out_objs.push((key, payload));
+        }
+        Ok((out_objs, lat_out))
+    });
+
+    let (stop_sampler, sampler) = spawn_child_sampler(pid);
+    let period = Duration::from_micros(1_000_000 / target_fps as u64);
+    let mut frames_submitted = 0u64;
+    let write_res: Result<()> = (|| {
+        for i in 0..target_frames {
+            if paced {
+                let due = started + period * i as u32;
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            let _ = ts_tx.send(Instant::now());
+            stdin.write_all(dump.frame(i))?;
+            frames_submitted += 1;
+        }
+        Ok(())
+    })();
+    drop(ts_tx);
+    drop(stdin);
+    let status = child.wait()?;
+    stop_sampler.store(true, std::sync::atomic::Ordering::Relaxed);
+    let read_res = reader.join().expect("svt4 reader thread panicked");
+    let tel = sampler.join().expect("sampler thread panicked");
+    let wall = started.elapsed();
+    write_res?;
+    if !status.success() {
+        let mut err = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = se.read_to_string(&mut err);
+        }
+        bail!("SvtAv1EncApp exited with {status}: {}", err.trim());
+    }
+    let (objs, lats_ms) = read_res?;
+    let rapl_w = match (rapl0, sample_rapl_package()) {
+        (Some(a), Some(b)) => rapl_watts(&a, &b),
+        _ => None,
+    };
+
+    if let Some(ref o) = out {
+        write_stream(o, &objs)?;
+    }
+    let quality_opt = if measure_quality {
+        Some(measure_av1_frames_quality(&objs, &dump)?)
+    } else {
+        None
+    };
+
+    let frames_encoded = objs.len() as u64;
+    let dropped_frames = frames_submitted.saturating_sub(frames_encoded);
+    let total_bytes: usize = objs.iter().map(|(_, p)| p.len()).sum();
+    let key_bytes: Vec<usize> = objs
+        .iter()
+        .filter(|(k, _)| *k)
+        .map(|(_, p)| p.len())
+        .collect();
+    let inter_bytes: Vec<usize> = objs
+        .iter()
+        .filter(|(k, _)| !*k)
+        .map(|(_, p)| p.len())
+        .collect();
+    let wall_s = wall.as_secs_f64().max(1e-9);
+    let sustained_fps = frames_encoded as f64 / wall_s;
+    let media_s = (frames_encoded.max(1) as f64) / (target_fps as f64);
+    let actual_bitrate_kbps = (total_bytes as f64 * 8.0) / media_s / 1000.0;
+
+    let (avg_opt, p50_opt, p95_opt, p99_opt, max_opt) = if lats_ms.is_empty() {
+        (None, None, None, None, None)
+    } else {
+        let mut s = lats_ms.clone();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let avg = s.iter().sum::<f64>() / s.len() as f64;
+        (
+            Some(avg),
+            Some(pct(&s, 0.50)),
+            Some(pct(&s, 0.95)),
+            Some(pct(&s, 0.99)),
+            s.last().copied(),
+        )
+    };
+    let avg_kf = if key_bytes.is_empty() {
+        0.0
+    } else {
+        key_bytes.iter().sum::<usize>() as f64 / key_bytes.len() as f64
+    };
+    let max_kf = key_bytes.iter().copied().max().unwrap_or(0);
+    let avg_inter = if inter_bytes.is_empty() {
+        0.0
+    } else {
+        inter_bytes.iter().sum::<usize>() as f64 / inter_bytes.len() as f64
+    };
+
+    let fields: Vec<(&str, String)> = vec![
+        ("benchmark_scope", "\"offline_svt4_encode\"".into()),
+        ("encoder", "\"svt-av1-4.3.0\"".into()),
+        ("hw_accelerated", "false".into()),
+        ("preset", preset.to_string()),
+        ("rtc", rtc.to_string()),
+        (
+            "scm",
+            scm.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        ),
+        ("level_of_parallelism", lp.to_string()),
+        (
+            "input",
+            format!("\"{}\"", input.file_name().unwrap().to_string_lossy()),
+        ),
+        ("width", dump.w.to_string()),
+        ("height", dump.h.to_string()),
+        ("target_fps", target_fps.to_string()),
+        ("paced", paced.to_string()),
+        ("keyframe_interval", keyframe_interval.to_string()),
+        (
+            "target_bitrate_kbps",
+            bitrate_kbps
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "crf",
+            if bitrate_kbps.is_some() {
+                "null".into()
+            } else {
+                crf.unwrap_or(35).to_string()
+            },
+        ),
+        ("actual_bitrate_kbps", format!("{actual_bitrate_kbps:.1}")),
+        ("frames_submitted", frames_submitted.to_string()),
+        ("frames_encoded", frames_encoded.to_string()),
+        ("dropped_frames", dropped_frames.to_string()),
+        ("wall_seconds", format!("{wall_s:.3}")),
+        ("sustained_fps", format!("{sustained_fps:.2}")),
+        (
+            "encode_avg_ms",
+            avg_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "encode_p50_ms",
+            p50_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "encode_p95_ms",
+            p95_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "encode_p99_ms",
+            p99_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "encode_max_ms",
+            max_opt
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        ("cpu_percent_steady", format!("{:.1}", tel.cpu_steady)),
+        ("cpu_percent_total", format!("{:.1}", tel.cpu_total)),
+        ("cpu_cores", cpu_count().to_string()),
+        ("rss_mb", format!("{:.1}", tel.rss_max as f64 / 1_048_576.0)),
+        (
+            "rapl_watts",
+            rapl_w
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        ("total_bytes", total_bytes.to_string()),
+        ("keyframes", key_bytes.len().to_string()),
+        ("avg_keyframe_bytes", format!("{avg_kf:.0}")),
+        ("max_keyframe_bytes", max_kf.to_string()),
+        ("avg_interframe_bytes", format!("{avg_inter:.0}")),
+        (
+            "valid_access_units",
+            quality_opt
+                .map(|q| q.4.to_string())
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "psnr_y",
+            quality_opt
+                .map(|q| format!("{:.2}", q.0))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "psnr_u",
+            quality_opt
+                .map(|q| format!("{:.2}", q.1))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "psnr_v",
+            quality_opt
+                .map(|q| format!("{:.2}", q.2))
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "ssim_y",
+            quality_opt
+                .map(|q| format!("{:.4}", q.3))
+                .unwrap_or_else(|| "null".into()),
+        ),
+    ];
+
+    if json {
+        let body: Vec<String> = fields
+            .iter()
+            .map(|(k, v)| format!("\"{k}\": {v}"))
+            .collect();
+        println!("{{{}}}", body.join(", "));
+    } else {
+        println!(
+            "svt4-bench: SVT-AV1 v4.3.0 ({}x{} @ {target_fps} fps, preset={preset}, rtc={rtc})",
+            dump.w, dump.h
+        );
+        for (k, v) in &fields {
+            println!("  {k} = {}", v.trim_matches('"'));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
@@ -2385,6 +3505,7 @@ async fn main() -> Result<()> {
             unpaced,
             seconds,
             quantizer,
+            bitrate_kbps,
             threads,
             tiles,
             encoder,
@@ -2403,7 +3524,17 @@ async fn main() -> Result<()> {
                 request_keys_every,
             };
             rav1e(
-                input, fps, unpaced, seconds, quantizer, threads, tiles, pipe, out, json,
+                input,
+                fps,
+                unpaced,
+                seconds,
+                quantizer,
+                bitrate_kbps,
+                threads,
+                tiles,
+                pipe,
+                out,
+                json,
             )
             .await
         }
@@ -2414,6 +3545,7 @@ async fn main() -> Result<()> {
             seconds,
             preset,
             crf,
+            bitrate_kbps,
             lp,
             keyint,
             intra_period,
@@ -2428,6 +3560,7 @@ async fn main() -> Result<()> {
             seconds,
             preset,
             crf,
+            bitrate_kbps,
             lp,
             keyint,
             intra_period,
@@ -2442,6 +3575,68 @@ async fn main() -> Result<()> {
             dump_frame,
             dump_dir,
         } => quality(input, stream, dump_frame, dump_dir),
+        Cmd::HwEncodeBench {
+            input,
+            bitrate_kbps,
+            fps,
+            seconds,
+            unpaced,
+            low_power,
+            profile,
+            rc_mode,
+            keyint,
+            pipeline_tier,
+            out,
+            measure_quality,
+            json,
+        } => hw_encode_bench(
+            input,
+            bitrate_kbps,
+            fps,
+            seconds,
+            unpaced,
+            low_power,
+            profile,
+            rc_mode,
+            keyint,
+            pipeline_tier,
+            out,
+            measure_quality,
+            json,
+        ),
+        Cmd::Svt4Bench {
+            svt_app,
+            input,
+            preset,
+            bitrate_kbps,
+            crf,
+            rtc,
+            scm,
+            lp,
+            fps,
+            seconds,
+            unpaced,
+            keyint,
+            out,
+            measure_quality,
+            json,
+        } => svt4_bench(
+            svt_app,
+            input,
+            preset,
+            bitrate_kbps,
+            crf,
+            rtc,
+            scm,
+            lp,
+            fps,
+            seconds,
+            unpaced,
+            keyint,
+            out,
+            measure_quality,
+            json,
+        ),
     }
 }
 
