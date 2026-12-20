@@ -19,7 +19,7 @@ pub struct NativeDav1dLibrary {
 }
 
 impl NativeDav1dLibrary {
-    /// Check whether `libdav1d.so.7` (or `libdav1d.so`) can be loaded at runtime,
+    /// Check whether `libdav1d.so.7` can be loaded at runtime,
     /// returning its version string.
     pub fn probe() -> Result<String> {
         Ok(Self::load()?.version)
@@ -29,7 +29,7 @@ impl NativeDav1dLibrary {
         &self.version
     }
 
-    /// Load `libdav1d.so.7` (fallback `libdav1d.so`) via `libloading`.
+    /// Load `libdav1d.so.7` via `libloading`.
     pub fn load() -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -152,8 +152,6 @@ mod linux {
 
     const EAGAIN: c_int = -11;
     const DAV1D_PIXEL_LAYOUT_I420: c_uint = 1;
-    const LIB_NAMES: [&str; 2] = ["libdav1d.so.7", "libdav1d.so"];
-
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct Dav1dUserData {
@@ -286,15 +284,10 @@ mod linux {
 
     impl LibDav1d {
         pub(super) fn load() -> Result<Self> {
-            let mut last_err = String::new();
-            for name in LIB_NAMES {
-                // SAFETY: loading system libdav1d shared library by SONAME.
-                match unsafe { libloading::Library::new(name) } {
-                    Ok(lib) => return Self::from_library(lib),
-                    Err(e) => last_err = format!("{name}: {e}"),
-                }
-            }
-            bail!("could not load libdav1d ({last_err})");
+            // SAFETY: These C layouts target ABI 7. The unversioned development
+            // symlink can point to a different ABI even when symbol names match.
+            let lib = unsafe { libloading::Library::new("libdav1d.so.7") }?;
+            Self::from_library(lib)
         }
 
         fn from_library(lib: libloading::Library) -> Result<Self> {
