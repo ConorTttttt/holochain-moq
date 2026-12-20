@@ -11,10 +11,12 @@ for the durable/ephemeral split this all sits inside.
 
 `moq-transport` 0.16.2 / `moq-native-ietf` 0.10.0
 ([cloudflare/moq-rs](https://github.com/cloudflare/moq-rs), `main` branch)
-implement **MoQT draft-14**. ALPN is negotiated as either
-`web-transport`'s ALPN (WebTransport-over-HTTP/3) or raw QUIC with MoQT
-framing (`moqt-16` per `moq_transport::setup::ALPN`) depending on the URL
-scheme used to connect (`https://` vs `moqt://`); Phase 1 uses `https://`.
+use the **`moqt-16`** wire identifier (`moq_transport::setup::ALPN`); the version is agreed
+via ALPN / WebTransport protocol, not via a version list in SETUP. Depending on the URL scheme:
+`https://` dials ALPN `h3` and a WebTransport CONNECT carrying protocol `moqt-16` (what this
+repo uses); `moqt://` dials raw QUIC with ALPN `moqt-16`. The ALPN string is evidence of the
+negotiated wire version only; it is not a claim of full draft compliance. See
+`docs/network-foundations/NF0-VERIFICATION.md`.
 
 ## Session roles vs. QUIC roles
 

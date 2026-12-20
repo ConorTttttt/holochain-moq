@@ -114,6 +114,10 @@ async fn watch_inner<D: SessionDirectory + Send + Sync + 'static>(
             // once, and is never part of `GET /api/state`; `session_id` is public and is
             // never authority.
             let (watch_id, token) = handle.registry().issue(&session_id.to_string());
+            handle.bind_audio_bridge(
+                watch_id.clone(),
+                crate::audio_queue::AudioBridgeState::NoAudioTrack,
+            );
             if let Some(op) = app.watch_op() {
                 handle
                     .lifecycle
@@ -154,9 +158,15 @@ pub(crate) fn end_current_watch<D: SessionDirectory + Send + Sync + 'static>(
             .with_error_kind(error_kind(&e)),
     };
     handle.telemetry().clear();
-    handle
-        .registry()
-        .end_current(serde_json::to_value(&view).unwrap_or(serde_json::Value::Null));
+    handle.clear_audio_bridge();
+    {
+        // Retire the browser-visible watch before signalling its sockets. Socket admission
+        // checks the same registry while holding this lock, so a late upgrade cannot slip
+        // between retirement and cancellation.
+        let mut registry = handle.registry();
+        registry.end_current(serde_json::to_value(&view).unwrap_or(serde_json::Value::Null));
+        handle.liveness.cancel_watch_sockets();
+    }
     view
 }
 

@@ -405,6 +405,8 @@ async fn run_watch(app: &mut App<HolochainPeerDirectory>) -> Result<Flow> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
+    holochain_moq_realtime::quic_transport::refuse_if_sslkeylogfile_set()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

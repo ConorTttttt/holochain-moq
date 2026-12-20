@@ -22,15 +22,16 @@ use holochain_moq_protocol::{
     StreamId,
 };
 use holochain_moq_realtime::{
-    transport::SubscribeTransport, AdmissionSigner, MoqSubscribeNode, MoqSubscription, PathKind,
-    TransportPath,
+    is_admission_refused, quic_transport::SetupError, transport::SubscribeTransport,
+    AdmissionIdentity, MoqSubscribeNode, MoqSubscription, PathKind, TransportPath,
 };
 
 /// Stage 14F: what to present, if anything, to prove a connecting viewer's admission to
-/// a *private* session - see `holochain_moq_realtime::subscribe::AdmissionSigner`.
+/// a *private* session - see `holochain_moq_realtime::AdmissionIdentity` (the viewer's agent,
+/// known before signing, plus the signer that proves it).
 /// `None` is the pre-Stage-14F behaviour (no proof presented; refused outright by a
 /// private publisher, accepted at once by a public one).
-pub type AdmissionProof = Option<(SessionId, AdmissionSigner)>;
+pub type AdmissionProof = Option<(SessionId, AdmissionIdentity)>;
 
 /// A connected subscriber node together with how it got connected.
 pub struct PathConnection {
@@ -199,8 +200,8 @@ impl<D: PeerDirectory> RealtimeNode<D> {
                 source,
             }
         })?;
-        if let Some((session_id, sign)) = proof {
-            subscriber = subscriber.with_admission_proof(session_id, sign);
+        if let Some((session_id, identity)) = proof {
+            subscriber = subscriber.with_admission_proof(session_id, identity);
         }
         subscriber
             .connect()
@@ -312,6 +313,14 @@ impl<D: PeerDirectory> RealtimeNode<D> {
                 }
                 Err(e @ NodeError::ConnectionFailed { .. }) => {
                     tracing::warn!(error = %e, "direct path failed");
+                    // Authentication/admission rejection, revocation, an unsupported peer,
+                    // and caller cancellation are decisions, not connectivity failures. Do
+                    // not hide them behind a second path's unrelated error or retry them by
+                    // dialing the relay. The relay remains a fallback for transport/setup
+                    // failures where another endpoint can legitimately succeed.
+                    if !should_fallback_to_relay(&e) {
+                        return Err(e);
+                    }
                     direct_failure = Some(e);
                 }
                 Err(other) => return Err(other),
@@ -321,7 +330,12 @@ impl<D: PeerDirectory> RealtimeNode<D> {
         match select_endpoint(&endpoints, EndpointKind::Relay) {
             Ok(relay) => {
                 attempted.push(PathKind::Relay);
-                let (node, path) = self.dial(agent, relay, namespace, proof).await?;
+                let (node, path) = match self.dial(agent, relay, namespace, proof).await {
+                    Ok(connected) => connected,
+                    Err(relay_error) => {
+                        return Err(prefer_direct_error(direct_failure, relay_error));
+                    }
+                };
                 Ok(PathConnection {
                     node,
                     path,
@@ -415,5 +429,146 @@ impl<D: PeerDirectory> RealtimeNode<D> {
                 stream_id: stream.stream_id,
                 source,
             })
+    }
+}
+
+/// Whether a direct endpoint's typed setup failure represents a terminal
+/// authentication/protocol/cancellation decision. Keep this classification
+/// aligned with `node::reconnect::setup_disposition`; it deliberately does not
+/// inspect display strings.
+fn is_terminal_direct_error(error: &NodeError) -> bool {
+    match error {
+        NodeError::AdmissionRefused(_) => true,
+        NodeError::ConnectionFailed { source, .. } => {
+            is_admission_refused(source)
+                || matches!(
+                    setup_cause(error),
+                    Some(
+                        SetupError::AuthRejected
+                            | SetupError::Cancelled
+                            | SetupError::UnsupportedPeerVersion
+                    )
+                )
+        }
+        _ => false,
+    }
+}
+
+fn setup_cause(error: &NodeError) -> Option<SetupError> {
+    let NodeError::ConnectionFailed { source, .. } = error else {
+        return None;
+    };
+    source
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SetupError>().copied())
+}
+
+fn should_fallback_to_relay(error: &NodeError) -> bool {
+    !is_terminal_direct_error(error)
+}
+
+fn prefer_direct_error(direct_error: Option<NodeError>, relay_error: NodeError) -> NodeError {
+    match direct_error {
+        // Preserve a pin mismatch too: the reconnect layer owns its one-time
+        // endpoint re-resolution policy. A successful, separately pinned relay
+        // is still allowed. A retryable relay failure must not hide the pin
+        // cause, while a terminal relay decision takes precedence.
+        Some(direct)
+            if is_terminal_direct_error(&direct)
+                || (setup_cause(&direct) == Some(SetupError::PinMismatch)
+                    && !is_terminal_direct_error(&relay_error)) =>
+        {
+            direct
+        }
+        _ => relay_error,
+    }
+}
+
+#[cfg(test)]
+mod direct_fallback_tests {
+    use super::*;
+    use holochain_moq_realtime::{AdmissionRefused, RefusalReason};
+
+    fn failed_setup(setup: SetupError) -> NodeError {
+        NodeError::ConnectionFailed {
+            agent: "publisher".to_string(),
+            source: anyhow::Error::new(setup),
+        }
+    }
+
+    #[test]
+    fn terminal_direct_errors_keep_precedence_over_relay_failures() {
+        for setup in [
+            SetupError::AuthRejected,
+            SetupError::UnsupportedPeerVersion,
+            SetupError::Cancelled,
+        ] {
+            let direct = failed_setup(setup);
+            assert!(
+                !should_fallback_to_relay(&direct),
+                "{setup:?} must return the direct endpoint error without attempting a relay"
+            );
+        }
+
+        let direct = failed_setup(SetupError::AuthRejected);
+        let relay = failed_setup(SetupError::TransportUnavailable);
+        let chosen = prefer_direct_error(Some(direct), relay);
+        assert!(
+            setup_cause(&chosen) == Some(SetupError::AuthRejected),
+            "a later relay connectivity error must not mask direct authentication rejection"
+        );
+
+        let revoked = NodeError::ConnectionFailed {
+            agent: "publisher".to_string(),
+            source: anyhow::Error::new(AdmissionRefused {
+                reason: RefusalReason::Revoked,
+            }),
+        };
+        assert!(
+            !should_fallback_to_relay(&revoked),
+            "revocation must not be hidden by a later relay failure"
+        );
+    }
+
+    #[test]
+    fn transient_connectivity_errors_remain_eligible_for_relay_fallback() {
+        for setup in [
+            SetupError::TransportUnavailable,
+            SetupError::AdmissionTimeout,
+            SetupError::PinMismatch,
+        ] {
+            assert!(
+                should_fallback_to_relay(&failed_setup(setup)),
+                "{setup:?} remains eligible for a separately pinned relay endpoint"
+            );
+        }
+
+        let relay = failed_setup(SetupError::TransportUnavailable);
+        let chosen = prefer_direct_error(Some(failed_setup(SetupError::AdmissionTimeout)), relay);
+        assert_eq!(
+            setup_cause(&chosen),
+            Some(SetupError::TransportUnavailable),
+            "for retryable direct failure, report the relay's final failure"
+        );
+
+        let chosen = prefer_direct_error(
+            Some(failed_setup(SetupError::PinMismatch)),
+            failed_setup(SetupError::TransportUnavailable),
+        );
+        assert_eq!(
+            setup_cause(&chosen),
+            Some(SetupError::PinMismatch),
+            "if relay fallback also fails, preserve the pin mismatch so endpoint re-resolution remains bounded"
+        );
+
+        let chosen = prefer_direct_error(
+            Some(failed_setup(SetupError::PinMismatch)),
+            failed_setup(SetupError::AuthRejected),
+        );
+        assert_eq!(
+            setup_cause(&chosen),
+            Some(SetupError::AuthRejected),
+            "a terminal relay rejection must not be masked by a retryable direct pin mismatch"
+        );
     }
 }

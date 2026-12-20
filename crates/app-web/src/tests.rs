@@ -1318,7 +1318,7 @@ mod private_sessions {
     use ed25519_dalek::{Signer, SigningKey};
     use futures::StreamExt;
     use holochain_moq_app::AccessConfig;
-    use holochain_moq_realtime::AdmissionSigner;
+    use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1328,6 +1328,9 @@ mod private_sessions {
     /// 3-byte prefix, 32 key bytes and a 4-byte location; the location is not checked
     /// by the admission code, see `agent_verifying_key`).
     pub(super) fn keypair(seed: u8) -> (SigningKey, String) {
+        // These suites sign far more than 8 proofs per minute for one session: lift the signer
+        // budget (test-only hook; production limits are constants).
+        holochain_moq_realtime::admission::relax_signer_budget_for_tests();
         let key = SigningKey::from_bytes(&[seed; 32]);
         let mut raw = vec![0x84, 0x20, 0x24];
         raw.extend_from_slice(key.verifying_key().as_bytes());
@@ -1369,7 +1372,10 @@ mod private_sessions {
     ) -> Viewer {
         let proofs = Arc::new(AtomicUsize::new(0));
         let mut app = App::starting(RealtimeNode::new(dir.as_agent(agent)))
-            .with_admission_signer(signer(key, agent.to_string(), proofs.clone()));
+            .with_admission_identity(AdmissionIdentity::new(
+                agent.to_string(),
+                signer(key, agent.to_string(), proofs.clone()),
+            ));
         app.connect().await.unwrap();
         let handle = AppHandle::new(app);
         Viewer {
@@ -1441,6 +1447,25 @@ mod private_sessions {
         .await
         .is_ok();
         (frames, closed)
+    }
+
+    pub(super) async fn close_code(
+        ws: &mut (impl futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+                  + Unpin),
+        limit: Duration,
+    ) -> Option<u16> {
+        tokio::time::timeout(limit, async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Close(Some(frame)))) => return Some(frame.code.into()),
+                    Some(Ok(WsMessage::Close(None))) | None | Some(Err(_)) => return None,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub(super) async fn first_keyframe(
@@ -1826,12 +1851,11 @@ mod private_sessions {
                 holochain_moq_screenshare::NAMESPACE,
                 holochain_moq_screenshare::TRACK,
                 Default::default(),
-                session_id,
-                self_agent.to_string(),
-                Arc::new({
-                    let acl = acl.clone();
-                    move || Some(acl.clone())
-                }),
+                holochain_moq_realtime::AccessControl::new(
+                    session_id,
+                    self_agent.to_string(),
+                    holochain_moq_realtime::AccessPolicy::private(acl.iter().cloned()),
+                ),
             ) {
                 Ok(p) => {
                     publication = Some(p);
@@ -2704,8 +2728,8 @@ mod lifecycle {
 mod observability {
     use super::lifecycle_support::*;
     use super::private_sessions::{
-        first_keyframe, frames_until_close, keypair, publisher, serve, start_raw_private_publisher,
-        stop_watch, viewer, wait_finished, ws_connect_as,
+        close_code, first_keyframe, frames_until_close, keypair, publisher, serve,
+        start_raw_private_publisher, stop_watch, viewer, wait_finished, ws_connect_as,
     };
     use super::*;
     use holochain_moq_app::lifecycle::{OpKind, OpSnapshot};
@@ -2904,16 +2928,16 @@ mod observability {
 
         // Leave while the socket is still open (the page has not closed it yet).
         stop_watch(&v).await;
-        let (_f, closed) = frames_until_close(&mut ws, Duration::from_secs(10)).await;
-        assert!(
-            closed,
-            "the server must close a socket whose watch was left"
+        assert_eq!(
+            close_code(&mut ws, Duration::from_secs(10)).await,
+            Some(4001),
+            "the server closes a left watch with the watch-ended code"
         );
         let end = wait_terminal(&v, watch_id).await;
         poll_event(&v, &end.id, "ws.closed").await;
         let end = v.handle.lifecycle.snapshot(&end.id).unwrap();
         assert!(
-            has_detail(&end, "ws.closed", "watch_not_current"),
+            has_detail(&end, "ws.closed", "watch_ended"),
             "{:?}",
             detail_of(&end, "ws.closed")
         );
@@ -2998,7 +3022,9 @@ mod observability {
             })
         };
         let mut app =
-            App::starting(RealtimeNode::new(dir.as_agent(&carol))).with_admission_signer(signer);
+            App::starting(RealtimeNode::new(dir.as_agent(&carol))).with_admission_identity(
+                holochain_moq_realtime::AdmissionIdentity::new(carol.clone(), signer),
+            );
         app.connect().await.unwrap();
         let handle = AppHandle::new(app);
         let r = router(handle.clone());
@@ -4000,8 +4026,8 @@ mod hardening {
 mod resources {
     use super::lifecycle_support::*;
     use super::private_sessions::{
-        first_keyframe, frames_until_close, keypair, publisher, serve, start_raw_private_publisher,
-        stop_watch, viewer, wait_finished, ws_connect_as, Viewer,
+        close_code, first_keyframe, frames_until_close, keypair, publisher, serve,
+        start_raw_private_publisher, stop_watch, viewer, wait_finished, ws_connect_as, Viewer,
     };
     use super::*;
     use crate::diag::ResourceView;
@@ -4093,7 +4119,11 @@ mod resources {
                 live.runtime_tasks > baseline,
                 "cycle {i}: a live watch owns tasks"
             );
-            let after = settle(&v, baseline, &format!("cycle {i}")).await;
+            // The warm-up can still include draining QUIC tasks. If the first
+            // measured cycle settles lower, wait for that same ceiling before
+            // sampling later cycles, including the final comparison below.
+            let ceiling = settled.first().copied().unwrap_or(baseline);
+            let after = settle(&v, ceiling, &format!("cycle {i}")).await;
             settled.push(after.runtime_tasks);
             assert_eq!(
                 stats.session_count().min(1),
@@ -4507,8 +4537,11 @@ mod resources {
             began.elapsed() < SHUTDOWN_LIMIT,
             "shutdown used its whole deadline"
         );
-        let (_, closed) = frames_until_close(&mut ws, Duration::from_secs(10)).await;
-        assert!(closed, "the socket is closed once the watch is gone");
+        assert_eq!(
+            close_code(&mut ws, Duration::from_secs(10)).await,
+            Some(4001),
+            "graceful shutdown retires the watch and closes its socket with the watch-ended code"
+        );
         settle(&v, baseline, "after shutdown while watching").await;
         server.abort();
         publ.request_stop();
@@ -5970,11 +6003,13 @@ mod streaming_quality_config {
 
     #[tokio::test]
     async fn capabilities_endpoint_exposes_profiles_encoders_and_limits() {
-        let handle = handle_with_ephemeral_bind().await.with_capabilities(HostCapabilities {
-            cpu_cores: 8,
-            svt_version: None,
-            svt_error: Some("libSvtAv1Enc.so.2 missing".into()),
-        });
+        let handle = handle_with_ephemeral_bind()
+            .await
+            .with_capabilities(HostCapabilities {
+                cpu_cores: 8,
+                svt_version: None,
+                svt_error: Some("libSvtAv1Enc.so.2 missing".into()),
+            });
         let r = router(handle);
         let resp = get(&r, "/api/capabilities").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -5994,11 +6029,13 @@ mod streaming_quality_config {
 
     #[tokio::test]
     async fn invalid_stream_config_fails_cleanly_without_reserving_publisher() {
-        let handle = handle_with_ephemeral_bind().await.with_capabilities(HostCapabilities {
-            cpu_cores: 4,
-            svt_version: None,
-            svt_error: Some("not installed".into()),
-        });
+        let handle = handle_with_ephemeral_bind()
+            .await
+            .with_capabilities(HostCapabilities {
+                cpu_cores: 4,
+                svt_version: None,
+                svt_error: Some("not installed".into()),
+            });
         let r = router(handle.clone());
 
         for invalid in [
@@ -6027,7 +6064,8 @@ mod streaming_quality_config {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn configured_share_exposes_effective_config_in_state_and_diagnostics_and_clears_on_stop() {
+    async fn configured_share_exposes_effective_config_in_state_and_diagnostics_and_clears_on_stop()
+    {
         let _certs = SHARE_PORT.lock().await;
         let handle = handle_with_ephemeral_bind().await;
         let r = router(handle.clone());
@@ -6115,7 +6153,12 @@ mod diagnostics_sprint2 {
         let (mut publ, sid) = publisher(&dir, &alice, "diag-telem", AccessConfig::Public).await;
         let v = viewer(&dir, bk, &bob).await;
 
-        let res = post(&v.router, "/api/watch", json!({ "session_id": sid.to_string() })).await;
+        let res = post(
+            &v.router,
+            "/api/watch",
+            json!({ "session_id": sid.to_string() }),
+        )
+        .await;
         assert_eq!(res.status(), StatusCode::OK);
         let started = json_body(res).await;
         let watch_id = started["watch"]["watch_id"].as_str().unwrap().to_string();
@@ -6145,7 +6188,9 @@ mod diagnostics_sprint2 {
 
         // Missing token -> 401; wrong token -> 403; unknown watch -> 404.
         assert_eq!(
-            post_telemetry(&v.router, &watch_id, None, payload.clone()).await.status(),
+            post_telemetry(&v.router, &watch_id, None, payload.clone())
+                .await
+                .status(),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(

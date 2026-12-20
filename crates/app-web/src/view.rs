@@ -67,7 +67,7 @@ pub fn error_kind(err: &anyhow::Error) -> Option<&'static str> {
     use holochain_moq_node::NodeError;
     use holochain_moq_screenshare::WatchError as W;
     Some(match err.downcast_ref::<W>()? {
-        W::Unauthorized => "unauthorized",
+        W::Unauthorized | W::IdentityRequired(_) => "unauthorized",
         W::SessionExpired { .. } => "expired",
         W::SessionNotLive { .. } => "ended",
         W::SessionNotFound(_) => "not_found",

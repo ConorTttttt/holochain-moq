@@ -38,7 +38,9 @@ use holochain_moq_protocol::{
     AgentPubKeyB64, Endpoint, EndpointKind, Session, SessionId, SessionState, Stream, StreamId,
     StreamKind, StreamLifecycle,
 };
-use holochain_moq_realtime::{certs, publish_media, LiveStats, MoqLivePublication, SessionAccess};
+use holochain_moq_realtime::{
+    certs, publish_media, AccessControl, AccessPolicy, LiveStats, MoqLivePublication,
+};
 use std::{
     future::Future,
     net::SocketAddr,
@@ -133,11 +135,13 @@ pub struct Sharer {
     /// checks (bound to this exact id - see `bind_with_allowed`) and the id the
     /// session record is actually published under are the same value.
     session_id: SessionId,
-    /// `Some` for a private session (see `bind_with_allowed`): what the publisher's
-    /// admission check (`SessionAccess`, read fresh on every connection attempt)
-    /// currently returns. Updated in-memory by `Self::set_allowed`, independent of
-    /// and ahead of/behind the durable `Session.allowed` record - see its docs.
+    /// `Some` for a private session (see `bind_with_allowed`): the allow-list as the durable
+    /// `Session.allowed` record publishes it (insertion order kept). Updated in-memory by
+    /// `Self::set_allowed`, independent of and ahead of/behind that durable record.
     allowed: Option<Arc<std::sync::Mutex<Vec<AgentPubKeyB64>>>>,
+    /// `Some` for a private session: the publisher's access registry (Admission v2). `set_allowed`
+    /// changes its policy, which also closes viewers that are no longer allowed.
+    access: Option<AccessControl>,
     /// The kind published in the session record: [`StreamKind::Screen`] unless
     /// [`Self::with_stream_kind`] says otherwise (a prerecorded file is `Video`). Only the durable
     /// label - the transport, track and encoder are identical for every kind.
@@ -177,6 +181,7 @@ impl Sharer {
             session_ttl: cfg.session_ttl,
             session_id: SessionId(uuid::Uuid::new_v4()),
             allowed: None,
+            access: None,
             stream_kind: StreamKind::Screen,
             media: MediaStatsHandle::default(),
         })
@@ -185,13 +190,13 @@ impl Sharer {
     /// Like [`Self::bind`], but the session is *private* (Stage 14F): a connecting
     /// viewer must present a valid admission proof for this exact session before the
     /// publisher serves it any media - `self_agent` (always allowed) plus whatever
-    /// `allowed` currently contains (re-read fresh on every connection attempt from
-    /// the in-memory cache [`Self::set_allowed`] updates - the publisher never calls
-    /// Holochain during that check, matching the workspace's Holochain-free-realtime
+    /// `allowed` currently contains (held in the publisher's in-memory
+    /// [`AccessControl`] registry, which [`Self::set_allowed`] updates - the publisher never
+    /// calls Holochain during that check, matching the workspace's Holochain-free-realtime
     /// rule; `allowed` is a *starting* allowlist, independent of the durable
     /// `Session.allowed` record `announce`/`set_allowed` publish). See
-    /// `holochain_moq_realtime::live`'s module docs for the enforcement point and its
-    /// documented limitation.
+    /// `holochain_moq_realtime::admission` for the v2 handshake and `holochain_moq_realtime::access`
+    /// for the registry.
     pub fn bind_with_allowed(
         cfg: &ShareConfig,
         self_agent: AgentPubKeyB64,
@@ -200,11 +205,12 @@ impl Sharer {
         let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&cfg.cert_dir)
             .context("creating the transport certificate")?;
         let session_id = SessionId(uuid::Uuid::new_v4());
+        let access = AccessControl::new(
+            session_id,
+            self_agent,
+            AccessPolicy::private(allowed.iter().cloned()),
+        );
         let cache = Arc::new(std::sync::Mutex::new(allowed));
-        let access: SessionAccess = {
-            let cache = cache.clone();
-            Arc::new(move || Some(cache.lock().unwrap().clone()))
-        };
         let publication = MoqLivePublication::bind_with_access_control(
             cfg.bind,
             &cert,
@@ -212,9 +218,7 @@ impl Sharer {
             NAMESPACE,
             TRACK,
             Default::default(),
-            session_id,
-            self_agent,
-            access,
+            access.clone(),
         )
         .context("binding the MoQ server")?;
         let endpoint = Endpoint {
@@ -229,26 +233,43 @@ impl Sharer {
             session_ttl: cfg.session_ttl,
             session_id,
             allowed: Some(cache),
+            access: Some(access),
             stream_kind: StreamKind::Screen,
             media: MediaStatsHandle::default(),
         })
     }
 
-    /// Update who is allowed to join, effective for the very next connection or
-    /// reconnect attempt (never a forced disconnection of anyone already admitted -
-    /// see `holochain_moq_realtime::live`'s `SessionAccess` docs). In-memory only:
-    /// pair with republishing `session.with_allowed(allowed)` (e.g. via
+    /// Update who is allowed to join. Takes effect immediately, including for viewers that are
+    /// ALREADY connected: an agent that is no longer allowed is closed with `0x4144`
+    /// `hm-admission/revoked` before this returns (spec Admission v2 R8), and every later
+    /// connection or reconnect is checked against the new list. In-memory only: pair with
+    /// republishing `session.with_allowed(allowed)` (e.g. via
     /// `RealtimeNode::directory().publish_session`) to make the change durable and
     /// discoverable, the same append-only `Session` versioning as `end_session`. A
     /// no-op (and reports so) on a session bound with [`Self::bind`] (public).
     pub fn set_allowed(&self, allowed: Vec<AgentPubKeyB64>) -> bool {
-        match &self.allowed {
-            Some(cache) => {
-                *cache.lock().unwrap() = allowed;
+        match (&self.allowed, &self.access) {
+            (Some(cache), Some(access)) => {
+                // ONE lock covers both the durable-record list and the enforced policy, so
+                // concurrent callers can never leave the two disagreeing.
+                let mut guard = cache.lock().unwrap();
+                *guard = allowed.clone();
+                access.set_policy(AccessPolicy::private(allowed));
+                drop(guard);
                 true
             }
-            None => false,
+            _ => false,
         }
+    }
+
+    /// The current durable-record allow-list (`None` for a public session).
+    pub fn allowed(&self) -> Option<Vec<AgentPubKeyB64>> {
+        self.allowed.as_ref().map(|c| c.lock().unwrap().clone())
+    }
+
+    /// The enforcement registry of a private session (`None` for a public one).
+    pub fn access_control(&self) -> Option<AccessControl> {
+        self.access.clone()
     }
 
     /// A view of the publication's connection state: how many viewers are connected
@@ -498,6 +519,11 @@ pub enum WatchError {
     /// failure. See `holochain_moq_realtime::is_admission_refused`.
     #[error("not authorized: the publisher refused this agent's admission to the session")]
     Unauthorized,
+    /// The session record says the session is private (`allowed` is set) but this viewer has no
+    /// admission identity to prove (`admission_proof` is `None`). Local and terminal: nothing is
+    /// dialled, because the publisher would only close the connection at its admission deadline.
+    #[error("session {0} is private: this viewer has no admission identity (Holochain agent signer) to present, so it cannot join")]
+    IdentityRequired(SessionId),
     #[error(transparent)]
     Session(#[from] AvReconnectError),
 }
@@ -515,6 +541,7 @@ impl WatchError {
             WatchError::SessionNotLive { .. }
             | WatchError::SessionExpired { .. }
             | WatchError::Unauthorized
+            | WatchError::IdentityRequired(_)
             | WatchError::Session(_) => false,
         }
     }
@@ -782,10 +809,12 @@ fn build_watch_plan<D: SessionDirectory + 'static>(
                             probe("watch.admission_retryable", Some(e.to_string()));
                             match e {
                                 WatchError::Discovery(node_err) => Err(node_err),
-                                other => Err(NodeError::Directory(DirectoryError::ZomeCallFailed {
-                                    call: "get_session",
-                                    source: Box::new(other),
-                                })),
+                                other => {
+                                    Err(NodeError::Directory(DirectoryError::ZomeCallFailed {
+                                        call: "get_session",
+                                        source: Box::new(other),
+                                    }))
+                                }
                             }
                         } else {
                             probe("watch.admission_refused", None);
@@ -934,6 +963,9 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
     };
     let (publisher, stream, admission, session_ended, is_private) =
         build_watch_plan(&node, id, &clock, &probe, session);
+    if is_private && admission_proof.is_none() {
+        return Err(WatchError::IdentityRequired(*id));
+    }
     probe(
         "watch.session_selected",
         Some(if is_private { "private" } else { "public" }.to_string()),

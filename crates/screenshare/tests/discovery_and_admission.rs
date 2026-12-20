@@ -13,7 +13,7 @@ use holochain_moq_protocol::{
     signing_payload, AgentPubKeyB64, Challenge, EndpointAdvertisement, Peer, PeerEndpoint, Session,
     SessionId, SessionState, Stream, StreamId,
 };
-use holochain_moq_realtime::{AdmissionSigner, MediaObject};
+use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner, MediaObject};
 use holochain_moq_screenshare::{
     end_session, find_joinable_session_with_retry, joinable_sessions, no_probe, now_ms,
     system_clock, watch_encoded_probed, PlayEnd, ShareConfig, Sharer, WatchError,
@@ -36,15 +36,17 @@ fn keypair(seed: u8) -> (SigningKey, AgentPubKeyB64) {
     (signing, format!("u{}", URL_SAFE_NO_PAD.encode(raw)))
 }
 
-fn make_signer(signing: SigningKey, agent: AgentPubKeyB64) -> AdmissionSigner {
-    Arc::new(move |session_id: SessionId, challenge: Challenge| {
+fn make_signer(signing: SigningKey, agent: AgentPubKeyB64) -> AdmissionIdentity {
+    let claimed = agent.clone();
+    let signer: AdmissionSigner = Arc::new(move |session_id: SessionId, challenge: Challenge| {
         let (signing, agent) = (signing.clone(), agent.clone());
         Box::pin(async move {
             let payload = signing_payload(session_id, &challenge, &signing.verifying_key());
             let sig = signing.sign(&payload).to_bytes();
             Ok((agent, sig))
         })
-    })
+    });
+    AdmissionIdentity::new(claimed, signer)
 }
 
 /// Wrapper directory that can inject transient `BackendConnectionFailed` or

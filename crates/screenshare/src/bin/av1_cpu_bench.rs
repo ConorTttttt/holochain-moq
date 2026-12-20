@@ -1360,6 +1360,8 @@ fn quality(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
+    holochain_moq_realtime::quic_transport::refuse_if_sslkeylogfile_set()?;
     match Cli::parse().cmd {
         Cmd::Dump {
             source,

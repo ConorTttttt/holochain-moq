@@ -369,6 +369,18 @@ export class RealBackendClient {
     return 'ws://127.0.0.1:4480/api/watch/video';
   }
 
+  audioWebSocketUrl(): string {
+    if (this.baseUrl) {
+      const wsBase = this.baseUrl.replace(/^http/i, 'ws');
+      return `${wsBase}/api/watch/audio`;
+    }
+    if (typeof window !== 'undefined') {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${window.location.host}/api/watch/audio`;
+    }
+    return 'ws://127.0.0.1:4480/api/watch/audio';
+  }
+
   // --- Durable Social API routes (wired in Phase 5) ---
 
   getProfile(agent: string): Promise<DurableChannelProfile | null> {

@@ -254,6 +254,14 @@ impl HolochainPeerDirectory {
         self.caller.local_agent().to_string()
     }
 
+    /// This connection's own agent, as the `AgentPubKeyB64` text admission proofs claim. Host-side
+    /// only (no zome or signing change): callers pair it with
+    /// [`Self::sign_admission_proof`] in an `AdmissionIdentity` so the viewer knows who it is
+    /// BEFORE it signs, and `sign_admission_proof` still verifies the signer's returned agent.
+    pub fn local_agent(&self) -> AgentPubKeyB64 {
+        self.local()
+    }
+
     /// Stage 14F: prove this agent's admission to `session_id` over `challenge`, via a
     /// real zome call to the `sign_admission_proof` coordinator function.
     ///
@@ -282,12 +290,13 @@ impl HolochainPeerDirectory {
             .await?;
         let local = self.local();
         if output.agent != local {
+            // Agent keys are identity data: debug level only, never in the error text (the error
+            // reaches `warn!` logs through the subscriber and the reconnect loop).
+            tracing::debug!(signed_as = %output.agent, local = %local, "signer returned a different agent");
             return Err(DirectoryError::InvalidResponse {
                 call: "sign_admission_proof",
-                reason: format!(
-                    "signed as {}, but this connection's own agent is {local}",
-                    output.agent
-                ),
+                reason: "the signer answered as a different agent than this connection's own"
+                    .to_string(),
             });
         }
         let bytes = output.signature;

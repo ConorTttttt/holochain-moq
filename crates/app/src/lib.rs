@@ -86,7 +86,7 @@ use holochain_moq_node::{
 };
 use holochain_moq_playback::SinkEvent;
 use holochain_moq_protocol::{AgentPubKeyB64, Session, SessionId};
-use holochain_moq_realtime::AdmissionSigner;
+use holochain_moq_realtime::AdmissionIdentity;
 use holochain_moq_realtime::{LiveStats, MediaObject};
 use holochain_moq_screenshare::{
     end_session, joinable_sessions, now_ms, system_clock, watch_encoded_probed, watch_with_status,
@@ -193,7 +193,7 @@ impl WatchingState {
         match err {
             WatchError::SessionExpired { .. } => Some(Self::Expired),
             // Stage 15.2: the publisher's own admission check refused this viewer.
-            WatchError::Unauthorized => Some(Self::Unauthorized),
+            WatchError::Unauthorized | WatchError::IdentityRequired(_) => Some(Self::Unauthorized),
             WatchError::Discovery(_)
             | WatchError::SessionNotFound(_)
             | WatchError::SessionNotLive { .. }
@@ -210,7 +210,7 @@ pub fn classify_watch_error(err: &WatchError) -> &'static str {
     use holochain_moq_av_reconnect::AvReconnectError;
     use holochain_moq_node::ReconnectError;
     match err {
-        WatchError::Unauthorized => "unauthorized",
+        WatchError::Unauthorized | WatchError::IdentityRequired(_) => "unauthorized",
         WatchError::SessionExpired { .. } => "expired",
         WatchError::SessionNotLive { .. } => "ended",
         WatchError::SessionNotFound(_) => "not_found",
@@ -267,13 +267,14 @@ pub struct App<D: holochain_moq_node::PeerDirectory> {
     /// either decoded (CLI playback) or decode-free (a browser/WebCodecs consumer), never
     /// both at once, so every getter below simply checks whichever is set.
     active_encoded_watch: Option<ActiveEncodedWatch>,
-    /// Stage 15.2: how this process proves its Holochain identity to a *private* session's
-    /// publisher (Stage 14F). Supplied by whoever constructs the `App` from the real
-    /// conductor connection (`HolochainPeerDirectory::sign_admission_proof`, exactly as
-    /// `screenshare`'s CLI builds it) - this crate holds no key and does no cryptography, and
-    /// nothing a caller/browser sends can choose the identity: the signer signs as *this*
-    /// process's own agent, nothing else. `None` = present no proof (public sessions only).
-    admission_signer: Option<AdmissionSigner>,
+    /// How this process proves its Holochain identity to a *private* session's publisher
+    /// (Admission v2): its own agent (known BEFORE signing, from
+    /// `HolochainPeerDirectory::local_agent`) plus the signer
+    /// (`HolochainPeerDirectory::sign_admission_proof`, exactly as `screenshare`'s CLI builds it).
+    /// This crate holds no key and does no cryptography, and nothing a caller/browser sends can
+    /// choose the identity: the signer signs as *this* process's own agent, nothing else. `None` =
+    /// present no proof (public sessions only).
+    admission_identity: Option<AdmissionIdentity>,
     /// Stage 15.4: the lifecycle recorder (see [`lifecycle`]). Shared (`Arc`) so a front end can
     /// record events for a request *before* it has the app lock.
     lifecycle: Arc<Lifecycle>,
@@ -292,7 +293,7 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
             last_share_result: None,
             active_watch: None,
             active_encoded_watch: None,
-            admission_signer: None,
+            admission_identity: None,
             lifecycle: Arc::new(Lifecycle::new()),
             pending_op: None,
         }
@@ -326,10 +327,10 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
         self.active_encoded_watch.as_ref().map(|a| a.op.clone())
     }
 
-    /// Give this app the ability to prove its own Holochain identity to private sessions
-    /// (Stage 15.2) - see the `admission_signer` field docs.
-    pub fn with_admission_signer(mut self, signer: AdmissionSigner) -> Self {
-        self.admission_signer = Some(signer);
+    /// Give this app the ability to prove its own Holochain identity to private sessions - see the
+    /// `admission_identity` field docs.
+    pub fn with_admission_identity(mut self, identity: AdmissionIdentity) -> Self {
+        self.admission_identity = Some(identity);
         self
     }
 
@@ -627,13 +628,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
             let hook = Arc::new(move |event: &'static str, detail: Option<String>| {
                 lc_hook.event(&op_hook, event, detail);
             });
-            LeaseRenewalTask::spawn(
-                self.node.clone(),
-                session.clone(),
-                policy,
-                clock,
-                hook,
-            )
+            LeaseRenewalTask::spawn(self.node.clone(), session.clone(), policy, clock, hook)
         });
         let lease_handle = renewal.as_ref().map(|r| r.handle());
 
@@ -690,7 +685,14 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
                 lc_task.event(
                     &op_task,
                     "share.directory_removed",
-                    Some(if directory_result.is_ok() { "ok" } else { "error" }.into()),
+                    Some(
+                        if directory_result.is_ok() {
+                            "ok"
+                        } else {
+                            "error"
+                        }
+                        .into(),
+                    ),
                 );
                 sharer.finish().await;
                 lc_task.event(&op_task, "share.transport_cleaned", None);
@@ -1475,7 +1477,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// oldest is discarded - see that type's docs for why this exists and cannot be
     /// unbounded.
     ///
-    /// Stage 15.2: if this app has an admission signer ([`Self::with_admission_signer`]) a proof
+    /// Stage 15.2: if this app has an admission identity ([`Self::with_admission_identity`]) a proof
     /// is presented for *private* sessions; without one (or for a public session) none is.
     pub async fn start_watch_encoded(
         &mut self,
@@ -1511,7 +1513,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         // Stage 15.2: bound to this exact session, re-signed fresh on every (re)connect
         // attempt by the layers below; `screenshare::watch_encoded` presents it only when
         // the session record says the session is private.
-        let admission_proof = self.admission_signer.clone().map(|sign| (session_id, sign));
+        let admission_proof = self.admission_identity.clone().map(|id| (session_id, id));
         let mut sink = EncodedQueueSink {
             queue: queue.clone(),
             trace: (lc.clone(), op.clone()),

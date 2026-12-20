@@ -83,6 +83,8 @@ pub struct LivenessView {
     pub last_owner_contact_age_ms: Option<u64>,
     pub video_sockets_open: usize,
     pub video_socket_generation: u64,
+    pub audio_sockets_open: usize,
+    pub audio_socket_generation: u64,
     pub stale_telemetry_rejected: u64,
 }
 
@@ -94,6 +96,7 @@ pub struct ResourceView {
     pub active_shares: usize,
     pub active_watches: usize,
     pub video_sockets_open: usize,
+    pub audio_sockets_open: usize,
     pub encoded_queue_depth: usize,
     pub encoded_queue_capacity: usize,
     pub encoded_queue_dropped: u64,
@@ -113,7 +116,40 @@ pub struct MediaView {
     pub capture_subprocess: Option<SubprocessView>,
     pub publisher: Option<PublisherMediaView>,
     pub viewer: Option<ViewerMediaView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_viewer: Option<AudioViewerMediaView>,
     pub browser: Option<crate::telemetry::BrowserTelemetryView>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct AudioViewerDiscardView {
+    pub detached_socket: u64,
+    pub queue_overflow: u64,
+    pub age_expired: u64,
+    pub out_of_order: u64,
+    pub invalid_media: u64,
+    pub stale_generation: u64,
+    pub reattach_clear: u64,
+    pub detach_clear: u64,
+    pub epoch_clear: u64,
+    pub send_aborted: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct AudioViewerMediaView {
+    pub objects_received: u64,
+    pub bytes_received: u64,
+    pub objects_forwarded: u64,
+    pub bytes_forwarded: u64,
+    pub queue_dropped: u64,
+    pub queue_depth: usize,
+    pub queue_bytes: usize,
+    pub queue_duration_us: u64,
+    pub epoch: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub discards: AudioViewerDiscardView,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -375,6 +411,35 @@ fn media_view<D: SessionDirectory + Send + Sync + 'static>(
             media_time_ms: v.media_time_ms,
         }
     });
+    let audio_viewer = handle.active_audio_queue().map(|q| {
+        let s = q.snapshot();
+        AudioViewerMediaView {
+            objects_received: s.objects_received,
+            bytes_received: s.bytes_received,
+            objects_forwarded: s.objects_forwarded,
+            bytes_forwarded: s.bytes_forwarded,
+            queue_dropped: s.queue_dropped,
+            queue_depth: s.queue_depth,
+            queue_bytes: s.queue_bytes,
+            queue_duration_us: s.queue_duration_us,
+            epoch: s.epoch,
+            sample_rate: s.sample_rate,
+            channels: s.channels,
+            discards: AudioViewerDiscardView {
+                detached_socket: s.discards.detached_socket,
+                queue_overflow: s.discards.queue_overflow,
+                age_expired: s.discards.age_expired,
+                out_of_order: s.discards.out_of_order,
+                invalid_media: s.discards.invalid_media,
+                stale_generation: s.discards.stale_generation,
+                reattach_clear: s.discards.reattach_clear,
+                detach_clear: s.discards.detach_clear,
+                epoch_clear: s.discards.epoch_clear,
+                send_aborted: s.discards.send_aborted,
+                total: s.discards.total(),
+            },
+        }
+    });
     let browser = {
         let watch_id = handle.registry().current_watch_id().map(str::to_owned);
         watch_id.and_then(|id| handle.telemetry().snapshot_for(&id))
@@ -384,6 +449,7 @@ fn media_view<D: SessionDirectory + Send + Sync + 'static>(
         capture_subprocess: subprocess_view(app.share_capture_pid()),
         publisher,
         viewer,
+        audio_viewer,
         browser,
     }
 }
@@ -549,6 +615,7 @@ pub fn diagnostics<D: SessionDirectory + Send + Sync + 'static>(
             active_shares: usize::from(app.share_op().is_some()),
             active_watches: usize::from(app.watch_op().is_some()),
             video_sockets_open: handle.liveness.video_sockets_open(),
+            audio_sockets_open: handle.liveness.audio_sockets_open(),
             encoded_queue_depth: queue.as_ref().map_or(0, |q| q.len()),
             encoded_queue_capacity: queue.as_ref().map_or(0, |q| q.capacity()),
             encoded_queue_dropped: queue.as_ref().map_or(0, |q| q.dropped()),
@@ -566,6 +633,8 @@ pub fn diagnostics<D: SessionDirectory + Send + Sync + 'static>(
                 .map(|age| age.as_millis() as u64),
             video_sockets_open: handle.liveness.video_sockets_open(),
             video_socket_generation: handle.liveness.current_video_socket_generation(),
+            audio_sockets_open: handle.liveness.audio_sockets_open(),
+            audio_socket_generation: handle.liveness.current_audio_socket_generation(),
             stale_telemetry_rejected: handle.telemetry().stale_rejected(),
         },
         current_share: lc.current(OpKind::Share).as_ref().map(OpView::from),

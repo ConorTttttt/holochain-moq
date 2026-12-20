@@ -28,6 +28,59 @@ use std::time::{Duration, Instant};
 /// unless the report advances `frames_decoded` from 0 or marks a state change.
 const MIN_TELEMETRY_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Bounded, non-sensitive browser audio playback telemetry (Deliverable B, AUDIO-CONTRACT §19).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+pub struct BrowserAudioTelemetry {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub audio_generation: u64,
+    #[serde(default)]
+    pub epoch: u32,
+    #[serde(default)]
+    pub sample_rate: u32,
+    #[serde(default)]
+    pub channels: u8,
+    #[serde(default)]
+    pub output_sample_rate: u32,
+    #[serde(default)]
+    pub clock_source: String,
+    #[serde(default)]
+    pub sync_mode: String,
+    #[serde(default)]
+    pub packets_received: u64,
+    #[serde(default)]
+    pub packets_decoded: u64,
+    #[serde(default)]
+    pub packets_dropped_invalid: u64,
+    #[serde(default)]
+    pub packets_dropped_old_epoch: u64,
+    #[serde(default)]
+    pub packets_dropped_out_of_order: u64,
+    #[serde(default)]
+    pub packets_dropped_overflow: u64,
+    #[serde(default)]
+    pub decoder_errors: u64,
+    #[serde(default)]
+    pub decoder_resets: u64,
+    #[serde(default)]
+    pub underrun_count: u64,
+    #[serde(default)]
+    pub rebuffer_count: u64,
+    #[serde(default)]
+    pub silence_ms: f64,
+    #[serde(default)]
+    pub buffer_fill_ms: f64,
+    #[serde(default)]
+    pub resampler_ratio: f64,
+    #[serde(default)]
+    pub av_skew_ms: Option<f64>,
+    #[serde(default)]
+    pub av_video_held: u64,
+    #[serde(default)]
+    pub av_video_dropped_late: u64,
+}
+
 /// Telemetry payload submitted by the owning browser tab.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct BrowserTelemetryReport {
@@ -86,6 +139,9 @@ pub struct BrowserTelemetryReport {
     pub js_heap_limit_mb: Option<f64>,
     #[serde(default)]
     pub hardware_concurrency: Option<u32>,
+    /// Optional browser audio playback telemetry (Deliverable B, AUDIO-CONTRACT §19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<BrowserAudioTelemetry>,
 }
 
 /// Server-held snapshot of the latest accepted browser telemetry for the active watch.
@@ -118,6 +174,8 @@ pub struct BrowserTelemetryView {
     pub js_heap_used_mb: Option<f64>,
     pub js_heap_limit_mb: Option<f64>,
     pub hardware_concurrency: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<BrowserAudioTelemetry>,
     /// Explicit documentation of measurement boundary.
     pub rendering_measurement_note: &'static str,
 }
@@ -235,6 +293,7 @@ impl BrowserTelemetryStore {
             js_heap_used_mb: r.js_heap_used_mb,
             js_heap_limit_mb: r.js_heap_limit_mb,
             hardware_concurrency: r.hardware_concurrency,
+            audio: r.audio.clone(),
             rendering_measurement_note: "frames_rendered counts requestAnimationFrame canvas drawImage submissions; OS compositor scan-out is not directly observable from WebCodecs",
         })
     }
@@ -248,6 +307,56 @@ fn sanitize_finite(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite() && *x >= 0.0)
 }
 
+fn sanitize_enum_label(raw: &str, allowed: &[&str], fallback: &str) -> String {
+    if allowed.contains(&raw) {
+        raw.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn sanitize_audio(mut a: BrowserAudioTelemetry) -> BrowserAudioTelemetry {
+    const ALLOWED_STATES: &[&str] = &[
+        "muted",
+        "connecting",
+        "buffering",
+        "playing",
+        "autoplay_suspended",
+        "no_audio_track",
+        "missing_metadata",
+        "invalid_credentials",
+        "superseded",
+        "temporarily_unavailable",
+        "codec_unsupported",
+        "worklet_unavailable",
+        "insecure_context",
+        "decoder_error",
+        "protocol_error",
+        "watch_ended",
+    ];
+    const ALLOWED_CLOCKS: &[&str] = &["output_timestamp", "fallback_estimated", "unavailable"];
+    const ALLOWED_SYNCS: &[&str] = &["audio_master", "unaligned", "video_only"];
+
+    a.state = sanitize_enum_label(&a.state, ALLOWED_STATES, "muted");
+    a.clock_source = sanitize_enum_label(&a.clock_source, ALLOWED_CLOCKS, "unavailable");
+    a.sync_mode = sanitize_enum_label(&a.sync_mode, ALLOWED_SYNCS, "video_only");
+    if !a.silence_ms.is_finite() || a.silence_ms < 0.0 {
+        a.silence_ms = 0.0;
+    }
+    if !a.buffer_fill_ms.is_finite() || a.buffer_fill_ms < 0.0 {
+        a.buffer_fill_ms = 0.0;
+    }
+    if !a.resampler_ratio.is_finite() || a.resampler_ratio <= 0.0 {
+        a.resampler_ratio = 1.0;
+    }
+    a.av_skew_ms = if a.sync_mode == "audio_master" {
+        a.av_skew_ms.filter(|x| x.is_finite())
+    } else {
+        None
+    };
+    a
+}
+
 fn sanitize_report(mut r: BrowserTelemetryReport) -> BrowserTelemetryReport {
     r.decode_fps = sanitize_finite(r.decode_fps);
     r.render_fps = sanitize_finite(r.render_fps);
@@ -258,6 +367,7 @@ fn sanitize_report(mut r: BrowserTelemetryReport) -> BrowserTelemetryReport {
     r.avg_render_delay_ms = sanitize_finite(r.avg_render_delay_ms);
     r.js_heap_used_mb = sanitize_finite(r.js_heap_used_mb);
     r.js_heap_limit_mb = sanitize_finite(r.js_heap_limit_mb);
+    r.audio = r.audio.map(sanitize_audio);
     r
 }
 
@@ -341,6 +451,7 @@ mod tests {
             js_heap_used_mb: Some(24.5),
             js_heap_limit_mb: Some(2048.0),
             hardware_concurrency: Some(8),
+            audio: None,
         }
     }
 

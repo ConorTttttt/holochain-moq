@@ -46,7 +46,10 @@ conductor state.
 - Rust for the native networking layer.
 - [Cloudflare's `moq-rs`](https://github.com/cloudflare/moq-rs) (crates
   `moq-transport` 0.16.2, `moq-native-ietf` 0.10.0) for MoQ over QUIC,
-  targeting MoQT **draft-14**.
+  whose wire protocol identifier is **`moqt-16`** (selected via ALPN for raw QUIC, or via the
+  WebTransport CONNECT `protocol` for `https://` dials, i.e. ALPN `h3` + WebTransport).
+  An ALPN string identifies the negotiated wire version only; it is not a claim of full
+  draft compliance.
 - A small internal abstraction (`holochain_moq_realtime::transport`)
   between the application and `moq-transport`, so the underlying
   implementation is replaceable later without touching call sites.

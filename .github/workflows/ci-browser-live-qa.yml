@@ -3,6 +3,23 @@ name: CI — Browser Live QA (Chromium & Firefox)
 on:
   push:
     branches: [main]
+  pull_request:
+    branches:
+      - main
+      - integration/sprint2-streaming-foundation
+      - integration/sprint25-alpha2-convergence
+      - integration/sprint3-browser-audio-foundation
+      - fix/sprint3-ci-activation
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "dna/**"
+      - "dnas/**"
+      - "frontend/**"
+      - "scripts/live-qa/**"
+      - "scripts/ci/**"
+      - ".github/workflows/ci-browser-live-qa.yml"
   schedule:
     - cron: "30 5 * * *"
   workflow_dispatch:
@@ -26,20 +43,22 @@ concurrency:
 env:
   RUST_TOOLCHAIN: "1.99.0"
   NODE_VERSION: "22.22.0"
-  HOLOCHAIN_RELEASE: "https://github.com/holochain/holochain/releases/download/holochain-0.7.0"
-  HC_LINUX_SHA256: "f1eca56b97bc2261324e00e0e86a274f7dc8363f73264e697fd0c0216b2aac23"
-  HOLOCHAIN_LINUX_SHA256: "ffa40a0c6fab5ce062c4af76328dfe2de143256ddf791a504d72bca698a9ba20"
-  KITSUNE_BOOTSTRAP_VERSION: "0.5.1"
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   build-app-web:
     name: Build holochain-moq-app-web for Browser Live QA
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Install Linux build dependencies
         run: |
@@ -52,14 +71,13 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Cache Cargo registry and target
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target
           key: linux-browser-qa-bin-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             linux-browser-qa-bin-${{ env.RUST_TOOLCHAIN }}-
@@ -68,10 +86,11 @@ jobs:
         run: cargo build --locked -p holochain-moq-app-web
 
       - name: Upload app-web binary for browser QA jobs
-        uses: actions/upload-artifact@65c4c4a1dd6b7af2ef9348ce6fbc104446c76e53 # v4.6.0
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: holochain-moq-app-web-linux
           path: target/debug/holochain-moq-app-web
+          if-no-files-found: error
           retention-days: 1
 
   browser-qa-chromium:
@@ -81,15 +100,17 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Download holochain-moq-app-web binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: holochain-moq-app-web-linux
           path: target/debug
@@ -97,56 +118,32 @@ jobs:
       - name: Mark app-web binary executable
         run: chmod +x target/debug/holochain-moq-app-web
 
-      - name: Install SHA-256-verified Holochain 0.7.0 binaries
-        run: |
-          mkdir -p "${HOME}/.local/bin"
-          curl -fsSL "${HOLOCHAIN_RELEASE}/hc-x86_64-unknown-linux-gnu" -o "${HOME}/.local/bin/hc"
-          curl -fsSL "${HOLOCHAIN_RELEASE}/holochain-x86_64-unknown-linux-gnu" -o "${HOME}/.local/bin/holochain"
-          (
-            cd "${HOME}/.local/bin"
-            printf '%s  hc\n%s  holochain\n' "${HC_LINUX_SHA256}" "${HOLOCHAIN_LINUX_SHA256}" | sha256sum -c -
-          )
-          chmod +x "${HOME}/.local/bin/hc" "${HOME}/.local/bin/holochain"
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-
-      - name: Cache kitsune2-bootstrap-srv binary
-        id: cache-kitsune
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: ~/.local/kitsune-bin
-          key: kitsune2-bootstrap-srv-${{ env.KITSUNE_BOOTSTRAP_VERSION }}-ubuntu-24.04
-
-      - name: Install kitsune2-bootstrap-srv (if cache miss)
-        if: steps.cache-kitsune.outputs.cache-hit != 'true'
-        run: |
-          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
-          rustup default "${RUST_TOOLCHAIN}"
-          cargo install --locked kitsune2_bootstrap_srv --version "${KITSUNE_BOOTSTRAP_VERSION}" --root "${HOME}/.local/kitsune-bin"
-
-      - name: Add kitsune2-bootstrap-srv to PATH
-        run: echo "${HOME}/.local/kitsune-bin/bin" >> "${GITHUB_PATH}"
+      - name: Install SHA-256-verified Holochain and local bootstrap tools
+        run: bash scripts/ci/install-holochain-linux.sh --with-bootstrap
 
       - name: Install frontend and Live QA dependencies (locked)
         run: |
           npm ci --prefix frontend
           npm ci --prefix scripts/live-qa
 
-      - name: Install Playwright Chromium with OS deps
-        run: node scripts/live-qa/node_modules/playwright-core/cli.js install --with-deps chromium
-
       - name: Run two-conductor Live QA (Chromium)
         env:
           QA_BROWSER: chromium
+          # The runner's Chrome package uses Ubuntu's AppArmor profile for this
+          # path. Playwright still launches it with the Chromium sandbox enabled.
+          QA_BROWSER_BIN: /opt/google/chrome/chrome
           QA_APP_WEB: ${{ github.workspace }}/target/debug/holochain-moq-app-web
           QA_SYNTHETIC_PROFILE: ${{ inputs.synthetic_profile || 'compact' }}
           QA_ARTIFACT_ROOT: ${{ runner.temp }}/qa-artifacts-chromium
         run: |
+          "${QA_BROWSER_BIN}" --version
+          export TMPDIR="${RUNNER_TEMP}"
           mkdir -p "${QA_ARTIFACT_ROOT}"
           node scripts/live-qa/run.mjs
 
       - name: Upload sanitized Chromium Live QA evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1dd6b7af2ef9348ce6fbc104446c76e53 # v4.6.0
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: browser-live-qa-chromium-evidence
           path: |
@@ -156,6 +153,7 @@ jobs:
             ${{ runner.temp }}/qa-artifacts-chromium/*/browser-console.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/browser-video-recovery.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/browser-refresh.json
+            ${{ runner.temp }}/qa-artifacts-chromium/*/profile-discovery.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/synthetic-profile.txt
             ${{ runner.temp }}/qa-artifacts-chromium/*/*.log
           retention-days: 14
@@ -167,15 +165,17 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Download holochain-moq-app-web binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: holochain-moq-app-web-linux
           path: target/debug
@@ -183,34 +183,8 @@ jobs:
       - name: Mark app-web binary executable
         run: chmod +x target/debug/holochain-moq-app-web
 
-      - name: Install SHA-256-verified Holochain 0.7.0 binaries
-        run: |
-          mkdir -p "${HOME}/.local/bin"
-          curl -fsSL "${HOLOCHAIN_RELEASE}/hc-x86_64-unknown-linux-gnu" -o "${HOME}/.local/bin/hc"
-          curl -fsSL "${HOLOCHAIN_RELEASE}/holochain-x86_64-unknown-linux-gnu" -o "${HOME}/.local/bin/holochain"
-          (
-            cd "${HOME}/.local/bin"
-            printf '%s  hc\n%s  holochain\n' "${HC_LINUX_SHA256}" "${HOLOCHAIN_LINUX_SHA256}" | sha256sum -c -
-          )
-          chmod +x "${HOME}/.local/bin/hc" "${HOME}/.local/bin/holochain"
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-
-      - name: Cache kitsune2-bootstrap-srv binary
-        id: cache-kitsune
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: ~/.local/kitsune-bin
-          key: kitsune2-bootstrap-srv-${{ env.KITSUNE_BOOTSTRAP_VERSION }}-ubuntu-24.04
-
-      - name: Install kitsune2-bootstrap-srv (if cache miss)
-        if: steps.cache-kitsune.outputs.cache-hit != 'true'
-        run: |
-          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
-          rustup default "${RUST_TOOLCHAIN}"
-          cargo install --locked kitsune2_bootstrap_srv --version "${KITSUNE_BOOTSTRAP_VERSION}" --root "${HOME}/.local/kitsune-bin"
-
-      - name: Add kitsune2-bootstrap-srv to PATH
-        run: echo "${HOME}/.local/kitsune-bin/bin" >> "${GITHUB_PATH}"
+      - name: Install SHA-256-verified Holochain and local bootstrap tools
+        run: bash scripts/ci/install-holochain-linux.sh --with-bootstrap
 
       - name: Install frontend and Live QA dependencies (locked)
         run: |
@@ -227,12 +201,13 @@ jobs:
           QA_SYNTHETIC_PROFILE: ${{ inputs.synthetic_profile || 'compact' }}
           QA_ARTIFACT_ROOT: ${{ runner.temp }}/qa-artifacts-firefox
         run: |
+          export TMPDIR="${RUNNER_TEMP}"
           mkdir -p "${QA_ARTIFACT_ROOT}"
           node scripts/live-qa/run.mjs
 
       - name: Upload sanitized Firefox Live QA evidence
         if: always()
-        uses: actions/upload-artifact@65c4c4a1dd6b7af2ef9348ce6fbc104446c76e53 # v4.6.0
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: browser-live-qa-firefox-evidence
           path: |
@@ -242,6 +217,7 @@ jobs:
             ${{ runner.temp }}/qa-artifacts-firefox/*/browser-console.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/browser-video-recovery.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/browser-refresh.json
+            ${{ runner.temp }}/qa-artifacts-firefox/*/profile-discovery.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/synthetic-profile.txt
             ${{ runner.temp }}/qa-artifacts-firefox/*/*.log
           retention-days: 14

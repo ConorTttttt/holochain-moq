@@ -613,7 +613,8 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_source_stops_the_capture_process() {
         // Would run forever if drop did not kill the child and join the thread.
-        let src = ScreenSource::from_command(sh("yes"), 16, 8).unwrap();
+        // Spawn the producer directly so killing the child also closes the pipe.
+        let src = ScreenSource::from_command(Command::new("yes"), 16, 8).unwrap();
         drop(src);
     }
 }

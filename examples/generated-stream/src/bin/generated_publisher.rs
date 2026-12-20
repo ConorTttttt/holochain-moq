@@ -27,6 +27,8 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
+    holochain_moq_realtime::quic_transport::refuse_if_sslkeylogfile_set()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -35,12 +37,13 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
 
-    let (cert, key) = certs::generate_localhost_cert(&args.cert_dir)?;
+    let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&args.cert_dir)?;
     let mut node = MoqPublishNode::bind(args.bind, &cert, &key, &args.namespace)?;
     println!("generated-publisher listening on {}", node.local_addr());
     println!(
-        "subscribe with: cargo run --bin generated-subscriber -- --url https://{} --namespace {} --track {}",
+        "subscribe with: cargo run --bin generated-subscriber -- --url https://{} --fingerprint {} --namespace {} --track {}",
         node.local_addr(),
+        identity.to_hex(),
         args.namespace,
         args.track
     );

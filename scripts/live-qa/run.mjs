@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { request } from 'node:http';
 import { createSocket } from 'node:dgram';
@@ -8,6 +8,7 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { chromium, firefox } from 'playwright-core';
 
 const repo = path.resolve(import.meta.dirname, '../..');
@@ -250,6 +251,26 @@ async function main() {
   await command('generate', 'hc', ['sandbox', '--piped', 'generate', path.join(work, appId + '.happ'),
     '-a', appId, '-n', '2', '--root', work, '--in-process-lair',
     'network', '--bootstrap', bootstrap, 'quic', bootstrap], { stdin: passphrase });
+  // A follow written before peer discovery may need a later gossip round.
+  // Give these two disposable sandboxes several rounds within the existing
+  // discovery deadlines. Preserve hc 0.7's irohTransport and other settings.
+  const configs = fs.readdirSync(work, { recursive: true })
+    .filter(file => path.basename(file) === 'conductor-config.yaml');
+  assert.equal(configs.length, 2, 'expected two generated conductor configs');
+  for (const file of configs) {
+    const config = path.join(work, file);
+    const yaml = fs.readFileSync(config, 'utf8');
+    assert.match(yaml, /^  advanced:$/m, 'unexpected hc network configuration');
+    assert.doesNotMatch(yaml, /^    (?:coreBootstrap|k2Gossip):/m, 'hc already configured bootstrap or gossip');
+    fs.writeFileSync(config, yaml.replace(/^  advanced:$/m, `  advanced:
+    coreBootstrap:
+      backoffMinMs: 500
+      backoffMaxMs: 2000
+    k2Gossip:
+      initiateIntervalMs: 3000
+      initiateJitterMs: 500
+      minInitiateIntervalMs: 2000`));
+  }
   const { service: conductors } = start('conductors', 'hc',
     ['sandbox', '--piped', 'run', '--all', '-p=0,0'], { stdin: passphrase });
   const admins = await until('two conductor admin ports', () => {
@@ -275,19 +296,49 @@ async function main() {
     assert.equal((await expectStatus(second, '/state', 200)).state, 'ready');
     assert.ok(Array.isArray(await expectStatus(second, '/sessions', 200)));
   });
-  await check('publisher local profile write', () =>
-    expectStatus(publisher, '/social/profile', 200, {
-      method: 'POST', body: { display_name: 'Alice Live QA', bio: 'Synthetic two-conductor QA', avatar_url: null },
-    }));
-  // Wait for a real cross-conductor read before starting the media scenarios.
-  // A failure stays visible and the remaining checks still run independently.
-  await check('cross-conductor profile discovery before media tests', () =>
-    until('profile discovery', async () =>
-      (await api(viewer, `/social/profiles/${alice}`)).json?.display_name === 'Alice Live QA', 75_000));
   async function verifyFollow() {
     await expectStatus(viewer, `/social/follow/${alice}`, 204, { method: 'POST' });
-    await until('verified follower', async () =>
-      (await api(publisher, `/social/follows/${alice}`)).json?.followers?.includes(bob), 75_000);
+    // Preserve enough bounded evidence to distinguish a missing local follow
+    // from DHT propagation that has not reached the publisher conductor. The
+    // assertion remains strict: a successful POST is not proof of a verified
+    // cross-conductor relationship.
+    const evidence = {
+      publisher: { responses: {}, verified: 0, absent: 0, timeouts: 0 },
+      viewer: { responses: {}, following: 0, absent: 0, timeouts: 0 },
+    };
+    const sample = async (base, side, route, predicate, presentKey, absentKey) => {
+      try {
+        const result = await api(base, route);
+        evidence[side].responses[result.status] = (evidence[side].responses[result.status] ?? 0) + 1;
+        if (result.status !== 200 || !Array.isArray(result.json?.[presentKey])) return false;
+        const present = result.json[presentKey].includes(side === 'publisher' ? bob : alice);
+        const observation = present
+          ? (presentKey === 'followers' ? 'verified' : 'following')
+          : absentKey;
+        evidence[side][observation]++;
+        return predicate(result, present);
+      } catch (error) {
+        if (error.name !== 'TimeoutError') throw error;
+        evidence[side].timeouts++;
+        return false;
+      }
+    };
+    try {
+      await until('verified follower', async () => {
+        const publisherHasViewer = await sample(
+          publisher, 'publisher', `/social/follows/${alice}`,
+          (_result, present) => present, 'followers', 'absent');
+        // Read the viewer's local outgoing link only when the publisher has not
+        // verified it yet; this keeps the additional QA DHT traffic bounded.
+        if (publisherHasViewer) return true;
+        await sample(viewer, 'viewer', `/social/follows/${bob}`,
+          () => false, 'following', 'absent');
+        return false;
+      }, 75_000);
+    } catch (error) {
+      if (!/^Timed out waiting for verified follower$/.test(error.message)) throw error;
+      assert.fail(`cross-conductor follow was not verified: ${JSON.stringify(evidence)}`);
+    }
   }
 
   async function share(access, title, allowed_agents = []) {
@@ -335,10 +386,77 @@ async function main() {
     await discover(viewer, id, false);
   }
 
+  // A listening app does not imply that both DNA peer stores have converged.
+  // Wait for both live agents' addresses on both conductors before the first
+  // write. Only compare the records in memory, keeping peer data out of CI logs.
+  const listAgents = async port => {
+    const { stdout } = await promisify(execFile)('hc',
+      ['client', 'call', '--port', String(port), 'list-agents'],
+      { cwd: work, timeout: 5000, signal: abort.signal });
+    return JSON.parse(stdout.replace(/^Initialising log output formatting with option Log\r?\n/, ''));
+  };
+  await check('mutual peer discovery on both DNAs', () => until('both peer stores', async () => {
+    const peers = await Promise.all(admins.map(listAgents));
+    return [alice, bob].every((agent, index) => {
+      const own = peers[index].filter(record => record.agent_pub_key === agent && record.url);
+      return new Set(own.map(record => record.dna_hash)).size === 2 &&
+        own.every(local => peers[1 - index].some(remote =>
+          remote.dna_hash === local.dna_hash && remote.url === local.url));
+    });
+  }));
+
+  // Exercise both conductors on the social DNA before starting public media QA.
+  // The separate directory DNA still has its own discovery assertion and deadline.
+  const displayName = 'Alice Live QA';
+  let profileAction;
+  await check('publisher local profile write', async () => {
+    const profile = await expectStatus(publisher, '/social/profile', 200, {
+      method: 'POST', body: { display_name: displayName, bio: 'Synthetic two-conductor QA', avatar_url: null },
+    });
+    assert.ok(profile?.agent === alice && profile?.display_name === displayName && profile?.action_hash,
+      'publisher did not return the authored profile');
+    profileAction = profile.action_hash;
+  });
+  await check('cross-conductor profile discovery', async () => {
+    assert.ok(profileAction, 'publisher profile write did not return an action');
+    const samples = { missing: 0, nonmatching: 0, requestTimeouts: 0, otherResponses: {} };
+    try {
+      await until('published profile on the viewer conductor', async () => {
+        let result;
+        try {
+          result = await api(viewer, `/social/profiles/${alice}`);
+        } catch (error) {
+          if (error.name !== 'TimeoutError') throw error;
+          samples.requestTimeouts++;
+          return false;
+        }
+        if (result.status !== 200) {
+          samples.otherResponses[result.status] = (samples.otherResponses[result.status] ?? 0) + 1;
+          return false;
+        }
+        if (!result.json) {
+          samples.missing++;
+          return false;
+        }
+        const profile = result.json;
+        const matches = profile.agent === alice && profile.action_hash === profileAction && profile.display_name === displayName;
+        if (!matches) samples.nonmatching++;
+        return matches;
+      }, 75_000);
+    } finally {
+      writeEvidence('profile-discovery.json', JSON.stringify(samples, null, 2));
+    }
+  });
+
+  // Match the social DNA E2E ordering. First establish that the viewer can
+  // read the publisher's exact profile action, then verify the reverse path.
+  await check('cross-conductor verified follow', verifyFollow);
+
   const title = 'Live QA Public AV1';
   const publicId = await share('public', title);
-  await check('cross-conductor session discovery', () => discover(viewer, publicId));
-  await check('public admission and independent simultaneous subscribers', async () => {
+  const subscribersCheck = 'public admission and independent simultaneous subscribers';
+  const ownershipCheck = 'watch token ownership and isolation';
+  async function verifyPublicSubscribers() {
     const firstGrant = await watch(viewer, publicId);
     let secondGrant;
     try {
@@ -347,7 +465,7 @@ async function main() {
       const secondVideo = openVideo(second, secondGrant.token);
       await until('both subscribers receive AV1 keyframes and media', () =>
         [firstVideo, secondVideo].every(s => s.opened && s.frames >= 3 && s.keys > 0));
-      await check('watch token ownership and isolation', async () => {
+      await check(ownershipCheck, async () => {
         assert.ok(firstGrant.token !== secondGrant.token, 'independent watches must have distinct credentials');
         assert.ok(!Object.hasOwn(await expectStatus(viewer, '/state', 200), 'watch_token'));
         await stop(viewer, firstGrant, 401, '');
@@ -362,7 +480,16 @@ async function main() {
       await stop(viewer, firstGrant);
       if (secondGrant) await stop(second, secondGrant);
     }
-  });
+  }
+  const discovered = await check('cross-conductor session discovery', () => discover(viewer, publicId));
+  if (discovered) {
+    await check(subscribersCheck, verifyPublicSubscribers);
+  } else {
+    results.push({ check: subscribersCheck, result: 'SKIP', detail: 'Public session discovery failed' });
+  }
+  if (!results.some(result => result.check === ownershipCheck)) {
+    results.push({ check: ownershipCheck, result: 'SKIP', detail: 'Public subscribers did not reach live media' });
+  }
 
   const vitePort = await port();
   const ui = local(vitePort);
@@ -387,18 +514,19 @@ async function main() {
 
   if (browser) {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    const page = await context.newPage();
     const exceptions = [];
     let phase = 'browse';
-    page.on('console', message => {
-      if (message.type() === 'error') consoles.push({ phase, type: 'console', text: sanitize(message.text()), url: sanitize(message.location().url) });
-    });
-    page.on('pageerror', error => {
-      exceptions.push(error);
-      consoles.push({ phase, type: 'pageerror', text: sanitize(error.message) });
+    context.on('page', page => {
+      page.on('console', message => {
+        if (message.type() === 'error') consoles.push({ phase, type: 'console', text: sanitize(message.text()), url: sanitize(message.location().url) });
+      });
+      page.on('pageerror', error => {
+        exceptions.push(error);
+        consoles.push({ phase, type: 'pageerror', text: sanitize(error.message) });
+      });
     });
     // Observe real paints and count only draws from a decoded VideoFrame.
-    await page.addInitScript(() => {
+    await context.addInitScript(() => {
       const original = CanvasRenderingContext2D.prototype.drawImage;
       window.qaVideoPaints = 0;
       CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
@@ -408,6 +536,7 @@ async function main() {
         }
       };
     });
+    const page = await context.newPage();
     await page.addInitScript(() => {
       const OriginalWebSocket = window.WebSocket;
       window.qaVideoSockets = 0;
@@ -511,18 +640,32 @@ async function main() {
         assert.ok(elapsedMs < 20_000, `refresh exceeded the recovery budget: ${elapsedMs} ms`);
         writeEvidence('browser-refresh.json', JSON.stringify({ connections, elapsedMs }, null, 2));
       });
+      phase = 'tab isolation';
       await check('an independent browser tab cannot attach to the running watch', async () => {
+        const watchId = (await expectStatus(viewer, '/state', 200)).watch?.watch_id;
+        assert.ok(watchId, 'no watch to isolate');
         const other = await context.newPage();
         try {
           const sockets = [];
           other.on('websocket', socket => sockets.push(new URL(socket.url()).pathname));
-          await other.goto(page.url());
-          await other.getByText(/Session .* · .* · Idle/).waitFor({ timeout: 8_000 });
+          const [state] = await Promise.all([
+            other.waitForResponse(response => new URL(response.url()).pathname === '/api/state', { timeout: 8_000 }),
+            other.goto(page.url()),
+          ]);
+          assert.equal(state.status(), 200);
+          assert.ok(!(await state.request().headerValue('authorization')), 'the other tab sent an attendance credential');
+          const unowned = await state.json();
+          assert.ok(unowned.watch?.watch_id === watchId, 'the other tab did not observe the running watch');
+          assert.ok(!unowned.watch_owned && !Object.hasOwn(unowned, 'watch_token'), 'the other tab received ownership');
+          await other.getByText(`Session ${publicId} · Idle`, { exact: true }).waitFor({ timeout: 8_000 });
           assert.equal(await other.getByRole('button', { name: 'Leave Stream' }).count(), 0);
           await page.bringToFront();
           const before = await paints();
-          await until('the original tab still receives video', async () => (await paints()) > before, 8_000);
-          assert.ok(!sockets.includes('/api/watch/video'), 'a tab without the grant tried to attach');
+          await until('the original tab still receives video', async () => (await paints()) >= before + 3, 8_000);
+          assert.ok((await expectStatus(viewer, '/state', 200)).watch?.watch_id === watchId, 'the original watch was replaced');
+          assert.equal(await other.evaluate(() => window.qaVideoPaints), 0);
+          assert.ok(!sockets.some(url => url === '/api/watch/video' || url === '/api/watch/audio'),
+            'a tab without the grant tried to attach to media');
         } finally {
           await other.close();
         }
@@ -580,7 +723,6 @@ async function main() {
       await check('remove admitted invite-only broadcast', () => stopShare(id));
     }
   });
-  await check('cross-conductor verified follow', verifyFollow);
 }
 
 console.log(`Live QA evidence: ${artifacts}`);

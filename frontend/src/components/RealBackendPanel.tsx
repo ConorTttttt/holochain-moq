@@ -49,6 +49,8 @@ import {
 } from './ui/StatusBadge';
 import { StreamCard } from './ui/StreamCard';
 import { VideoPlayerStage } from './ui/VideoPlayerStage';
+import { WatchAudioControls } from './ui/WatchAudioControls';
+import { useWatchAudio } from '../audio/hooks';
 
 interface RealBackendPanelProps {
   client: RealBackendClient;
@@ -296,6 +298,16 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   const watch = appState?.state === 'watching' ? appState.watch : null;
   const ownedWatch = watch?.watch_id === watchCredential.current?.id ? watch : null;
   const activeWatchId = ownedWatch?.finished ? null : ownedWatch?.watch_id ?? null;
+  const activeWatchToken =
+    activeWatchId && watchCredential.current?.id === activeWatchId
+      ? watchCredential.current.token
+      : null;
+  const watchAudio = useWatchAudio({
+    audioUrl: client.audioWebSocketUrl(),
+    token: activeWatchToken,
+    watchId: activeWatchId,
+    ownsWatch: () => Boolean(activeWatchId && watchCredential.current?.id === activeWatchId),
+  });
 
   useEffect(() => {
     const credential = watchCredential.current;
@@ -974,6 +986,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                   }
                   statusDetail={videoStatus}
                   codecLabel="AV1"
+                  audioControlsSlot={<WatchAudioControls {...watchAudio} />}
                   resolutionLabel={
                     appState.watch.width > 0
                       ? `${appState.watch.width}×${appState.watch.height}`

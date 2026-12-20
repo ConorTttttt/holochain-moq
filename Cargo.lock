@@ -3108,6 +3108,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures",
  "holochain-moq-protocol",
+ "holochain-moq-realtime",
  "moq-native-ietf",
  "moq-transport",
  "quinn",
@@ -3121,6 +3122,7 @@ dependencies = [
  "url",
  "uuid 1.26.1",
  "web-transport",
+ "web-transport-quinn",
 ]
 
 [[package]]

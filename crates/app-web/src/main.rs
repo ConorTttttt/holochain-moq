@@ -7,6 +7,9 @@
 //! `crates/app-web/README.md` for the API, the security model, and what is deliberately
 //! not implemented yet (browser video, WebSocket/SSE, authentication beyond loopback).
 
+mod audio_queue;
+mod audio_wire;
+mod audio_ws;
 mod build_info;
 mod config;
 mod diag;
@@ -17,6 +20,8 @@ mod stream_config;
 mod telemetry;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_audio_bridge;
 mod video_ws;
 mod view;
 mod wire;
@@ -28,7 +33,7 @@ use holochain_moq_hdk_bridge::{
     ConductorConfig, HolochainPeerDirectory, HolochainSocialDirectory, DEFAULT_SOCIAL_ROLE_NAME,
 };
 use holochain_moq_node::{RealtimeNode, SocialDirectory};
-use holochain_moq_realtime::AdmissionSigner;
+use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -124,6 +129,8 @@ impl Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
+    holochain_moq_realtime::quic_transport::refuse_if_sslkeylogfile_set()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -164,11 +171,14 @@ async fn main() -> Result<()> {
             })
         })
     };
-    let mut app = App::starting(RealtimeNode::new(directory)).with_admission_signer(sign);
+    // The agent is known BEFORE signing (admission v2 checks the signer's answer against it).
+    let identity = AdmissionIdentity::new(directory.local_agent(), sign);
+    let mut app = App::starting(RealtimeNode::new(directory)).with_admission_identity(identity);
     app.connect().await.context("loading the local identity")?;
     let bi = build_info::build_info();
+    // The agent key is identity data: debug level only (R14).
+    tracing::debug!(agent = %app.agent().await?, "local identity loaded");
     tracing::info!(
-        agent = %app.agent().await?,
         version = bi.version,
         git_sha = bi.git_short_sha,
         dirty = ?bi.dirty,

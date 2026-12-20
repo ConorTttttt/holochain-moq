@@ -37,7 +37,7 @@ pub use error::{BoxError, DirectoryError, NodeError};
 pub use memory::InMemoryPeerDirectory;
 pub use node::{AdmissionProof, PathConnection, RealtimeNode};
 pub use reconnect::{
-    Admission, Clock, ConnectionState, Event, ReconnectError, ReconnectingSubscriber, RetryPolicy,
+    Admission, BudgetThrottle, Clock, ConnectionState, Event, ReconnectError, ReconnectingSubscriber, RetryPolicy,
 };
 pub use select::{select_endpoint, select_path, transport_path, SelectError};
 pub use session::SessionDirectory;
