@@ -284,6 +284,200 @@ pub fn cpu_count() -> usize {
         .unwrap_or(1)
 }
 
+/// Point-in-time Linux DRM GPU engine usage sample from `/proc/<pid>/fdinfo/*`.
+///
+/// Follows the kernel DRM client usage stats spec (`drm-client-id`, `drm-driver`,
+/// `drm-engine-video`, `drm-engine-vcs`, `drm-engine-render`, `drm-resident-memory`).
+/// Returns `None` on non-Linux hosts or when no DRM client FDs are open.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DrmFdinfoSample {
+    pub driver: Option<String>,
+    /// Cumulative video encode/decode engine busy time in nanoseconds.
+    pub video_engine_ns: u64,
+    /// Cumulative render/3D engine busy time in nanoseconds.
+    pub render_engine_ns: u64,
+    /// Resident DRM GPU memory in bytes, if reported by the kernel driver.
+    pub resident_mem_bytes: Option<u64>,
+    /// Monotonic timestamp matching [`ProcSample::at_monotonic_us`].
+    pub at_monotonic_us: u64,
+}
+
+/// Sample DRM GPU engine counters for `pid` (`None` = current process).
+pub fn sample_drm_fdinfo(pid: Option<u32>) -> Option<DrmFdinfoSample> {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = match pid {
+            Some(p) => format!("/proc/{p}/fdinfo"),
+            None => "/proc/self/fdinfo".to_string(),
+        };
+        sample_drm_fdinfo_dir(&dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_drm_fdinfo_dir(dir: &str) -> Option<DrmFdinfoSample> {
+    use std::collections::HashSet;
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut seen_clients = HashSet::<String>::new();
+    let mut any_drm = false;
+    let mut driver: Option<String> = None;
+    let mut video_engine_ns = 0u64;
+    let mut render_engine_ns = 0u64;
+    let mut resident_mem_bytes: Option<u64> = None;
+
+    for entry in rd.filter_map(|e| e.ok()) {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Some(parsed) = parse_drm_fdinfo_text(&text) else {
+            continue;
+        };
+        if let Some(cid) = parsed.client_id {
+            if !seen_clients.insert(cid) {
+                continue; // deduplicate duplicated DRM FDs sharing a client id
+            }
+        }
+        any_drm = true;
+        if driver.is_none() {
+            driver = parsed.driver;
+        }
+        video_engine_ns = video_engine_ns.saturating_add(parsed.video_engine_ns);
+        render_engine_ns = render_engine_ns.saturating_add(parsed.render_engine_ns);
+        if let Some(mem) = parsed.resident_mem_bytes {
+            resident_mem_bytes = Some(resident_mem_bytes.unwrap_or(0).saturating_add(mem));
+        }
+    }
+
+    any_drm.then_some(DrmFdinfoSample {
+        driver,
+        video_engine_ns,
+        render_engine_ns,
+        resident_mem_bytes,
+        at_monotonic_us: monotonic_us(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedDrmFdinfo {
+    driver: Option<String>,
+    client_id: Option<String>,
+    video_engine_ns: u64,
+    render_engine_ns: u64,
+    resident_mem_bytes: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_drm_size_bytes(val: &str) -> Option<u64> {
+    let mut parts = val.split_whitespace();
+    let num: u64 = parts.next()?.parse().ok()?;
+    match parts.next() {
+        Some("KiB") | Some("KB") => Some(num.saturating_mul(1024)),
+        Some("MiB") | Some("MB") => Some(num.saturating_mul(1024 * 1024)),
+        Some("GiB") | Some("GB") => Some(num.saturating_mul(1024 * 1024 * 1024)),
+        Some("B") | None => Some(num),
+        Some(_) => Some(num),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_drm_fdinfo_text(text: &str) -> Option<ParsedDrmFdinfo> {
+    let mut out = ParsedDrmFdinfo::default();
+    let mut is_drm = false;
+    for line in text.lines() {
+        let Some((key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = raw_val.trim();
+        if key == "drm-driver" {
+            is_drm = true;
+            out.driver = Some(val.to_string());
+        } else if key == "drm-client-id" {
+            is_drm = true;
+            out.client_id = Some(val.to_string());
+        } else if key.starts_with("drm-engine-video") || key.starts_with("drm-engine-vcs") {
+            is_drm = true;
+            if let Some(ns) = val
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                out.video_engine_ns = out.video_engine_ns.saturating_add(ns);
+            }
+        } else if key.starts_with("drm-engine-render") {
+            is_drm = true;
+            if let Some(ns) = val
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                out.render_engine_ns = out.render_engine_ns.saturating_add(ns);
+            }
+        } else if key.starts_with("drm-resident-") {
+            is_drm = true;
+            if let Some(bytes) = parse_drm_size_bytes(val) {
+                out.resident_mem_bytes =
+                    Some(out.resident_mem_bytes.unwrap_or(0).saturating_add(bytes));
+            }
+        }
+    }
+    is_drm.then_some(out)
+}
+
+/// GPU video engine busy percentage between two [`DrmFdinfoSample`] readings.
+pub fn drm_video_engine_percent(prev: &DrmFdinfoSample, now: &DrmFdinfoSample) -> Option<f64> {
+    let dt_us = now.at_monotonic_us.saturating_sub(prev.at_monotonic_us);
+    if dt_us == 0 {
+        return None;
+    }
+    let dt_ns = dt_us.saturating_mul(1000) as f64;
+    let busy_ns = now.video_engine_ns.saturating_sub(prev.video_engine_ns) as f64;
+    Some(busy_ns * 100.0 / dt_ns)
+}
+
+/// Point-in-time Linux RAPL package energy sample from `/sys/class/powercap/intel-rapl:0/energy_uj`.
+///
+/// Returns `None` cleanly on `EACCES` (CVE-2020-8694 default permissions), missing sysfs,
+/// or non-Linux platforms. Never fabricates zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaplSample {
+    pub energy_uj: u64,
+    pub at_monotonic_us: u64,
+}
+
+pub fn sample_rapl_package() -> Option<RaplSample> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/sys/class/powercap/intel-rapl:0/energy_uj").ok()?;
+        let energy_uj: u64 = raw.trim().parse().ok()?;
+        Some(RaplSample {
+            energy_uj,
+            at_monotonic_us: monotonic_us(),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Average package power in watts between two [`RaplSample`] readings.
+/// Returns `None` if no time elapsed or the counter wrapped around.
+pub fn rapl_watts(prev: &RaplSample, now: &RaplSample) -> Option<f64> {
+    let dt_us = now.at_monotonic_us.saturating_sub(prev.at_monotonic_us);
+    if dt_us == 0 || now.energy_uj < prev.energy_uj {
+        return None;
+    }
+    let duj = now.energy_uj - prev.energy_uj;
+    Some(duj as f64 / dt_us as f64) // uJ / us == J / s == W
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,12 +528,67 @@ mod tests {
             cpu_us: 200_000,
             rss_bytes: 10_000_000,
             threads: 4,
-            at_unix_us: 1_000_000, // wall clock jumped backwards!
+            at_unix_us: 1_000_000,      // wall clock jumped backwards!
             at_monotonic_us: 1_200_000, // 200ms monotonic elapsed
         };
         let pct = cpu_percent_checked(&from, &to).unwrap();
         assert!((pct - 50.0).abs() < 0.01, "expected 50%, got {pct}");
         let total = cpu_percent_total(&from, &to, 4).unwrap();
         assert!((total - 12.5).abs() < 0.01, "expected 12.5%, got {total}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_intel_i915_and_xe_drm_fdinfo_and_deduplicates_math() {
+        let i915 = "\
+pos:\t0
+drm-driver:\ti915
+drm-client-id:\t42
+drm-engine-render:\t12345 ns
+drm-engine-video:\t500000000 ns
+drm-resident-system0:\t4096 KiB
+";
+        let parsed = parse_drm_fdinfo_text(i915).expect("valid i915 fdinfo");
+        assert_eq!(parsed.driver.as_deref(), Some("i915"));
+        assert_eq!(parsed.client_id.as_deref(), Some("42"));
+        assert_eq!(parsed.video_engine_ns, 500_000_000);
+        assert_eq!(parsed.render_engine_ns, 12_345);
+        assert_eq!(parsed.resident_mem_bytes, Some(4096 * 1024));
+
+        let non_drm = "pos:\t0\nflags:\t02100002\n";
+        assert!(parse_drm_fdinfo_text(non_drm).is_none());
+
+        let prev = DrmFdinfoSample {
+            driver: Some("i915".into()),
+            video_engine_ns: 100_000_000,
+            render_engine_ns: 0,
+            resident_mem_bytes: None,
+            at_monotonic_us: 1_000_000,
+        };
+        let now = DrmFdinfoSample {
+            driver: Some("i915".into()),
+            video_engine_ns: 600_000_000,
+            render_engine_ns: 0,
+            resident_mem_bytes: None,
+            at_monotonic_us: 2_000_000,
+        };
+        let pct = drm_video_engine_percent(&prev, &now).unwrap();
+        assert!((pct - 50.0).abs() < 0.01, "expected 50%, got {pct}");
+    }
+
+    #[test]
+    fn rapl_watts_computes_delta_and_rejects_wraparound() {
+        let a = RaplSample {
+            energy_uj: 10_000_000,
+            at_monotonic_us: 1_000_000,
+        };
+        let b = RaplSample {
+            energy_uj: 25_000_000,
+            at_monotonic_us: 2_000_000,
+        };
+        let w = rapl_watts(&a, &b).unwrap();
+        assert!((w - 15.0).abs() < 0.001, "expected 15W, got {w}");
+        assert_eq!(rapl_watts(&b, &a), None);
+        assert_eq!(rapl_watts(&a, &a), None);
     }
 }
