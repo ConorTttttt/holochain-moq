@@ -66,11 +66,10 @@ export class WatchTelemetryCollector {
     this.waitingForKeyframe = true;
   }
 
-  onChunkReceived(tsMs: number): void {
-    const t = this.now();
+  onChunkReceived(tsMs: number, receivedAt = this.now()): void {
     this.chunksReceived++;
     if (this.ring.length >= TIMING_RING_CAPACITY) this.ring.shift();
-    this.ring.push({ tsMs, recvMs: t, decodedMs: null, renderedMs: null });
+    this.ring.push({ tsMs, recvMs: receivedAt, decodedMs: null, renderedMs: null });
   }
 
   onDiscardedOldEpoch(): void {
@@ -85,6 +84,10 @@ export class WatchTelemetryCollector {
   onDecoderInput(isKey: boolean): void {
     this.decoderInputs++;
     if (isKey) this.waitingForKeyframe = false;
+  }
+
+  onWaitingForKeyframe(): void {
+    this.waitingForKeyframe = true;
   }
 
   onDecoderError(): void {

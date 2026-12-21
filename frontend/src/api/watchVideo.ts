@@ -1,7 +1,8 @@
 import { WatchTelemetryCollector } from '../engine/watchTelemetry';
 import type { BrowserTelemetryReport } from './types';
+import { AV1_CODEC, readVideoMessage } from './watchVideoProtocol';
+import { openWatchVideoWorker, type ExperimentalWatchVideo } from './watchVideoWorker';
 
-const AV1_CODEC = 'av01.0.08M.08';
 const RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000];
 // Includes app-web's ended, unavailable and superseded close codes.
 const TERMINAL_CLOSE_CODES = new Set([1000, 1005, 1008, 4001, 4004, 4009]);
@@ -14,16 +15,12 @@ interface WatchVideoOptions {
   setStatus: (status: string) => void;
   onTelemetry?: (report: BrowserTelemetryReport) => void;
   isRefreshRecovery?: boolean;
+  experimentalWorker?: ExperimentalWatchVideo;
 }
 
 export function playWatchVideo({
-  url, token, ownsWatch, drawFrame, setStatus, onTelemetry, isRefreshRecovery,
+  url, token, ownsWatch, drawFrame, setStatus, onTelemetry, isRefreshRecovery, experimentalWorker,
 }: WatchVideoOptions): () => void {
-  if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
-    setStatus('WebCodecs VideoDecoder unavailable in this browser');
-    return () => {};
-  }
-
   let active = true;
   let socket: WebSocket | undefined;
   let decoder: VideoDecoder | undefined;
@@ -35,13 +32,30 @@ export function playWatchVideo({
   let emittedFirstFrame = false;
   const telemetry = new WatchTelemetryCollector({ isRefreshRecovery });
 
-  function emitTelemetry() {
-    if (!active || !ownsWatch() || !onTelemetry) return;
-    onTelemetry(telemetry.buildReport(null));
+  let worker: ReturnType<typeof openWatchVideoWorker>;
+  let connected = false;
+  let telemetrySeq = 0;
+
+  function report(report: BrowserTelemetryReport) {
+    if (active && ownsWatch()) onTelemetry?.({ ...report, seq: ++telemetrySeq });
   }
 
-  if (onTelemetry) {
-    telemetryTimer = setInterval(emitTelemetry, 1000);
+  function emitTelemetry() {
+    if (onTelemetry) report(telemetry.buildReport(null));
+  }
+
+  function startMainThread() {
+    if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
+      stop();
+      setStatus('WebCodecs VideoDecoder unavailable in this browser');
+      return;
+    }
+    if (onTelemetry) telemetryTimer = setInterval(emitTelemetry, 1000);
+    if (!connected) connect();
+    else if (socket?.readyState === WebSocket.OPEN) {
+      telemetry.onEpochStarted(epoch);
+      setStatus('Waiting for keyframe...');
+    }
   }
 
   function resetDecoder() {
@@ -53,6 +67,8 @@ export function playWatchVideo({
 
   function stop() {
     active = false;
+    worker?.stop();
+    worker = undefined;
     clearTimeout(retryTimer);
     if (telemetryTimer !== undefined) {
       clearInterval(telemetryTimer);
@@ -69,26 +85,21 @@ export function playWatchVideo({
   }
 
   function decode(connection: WebSocket, data: unknown) {
-    if (!isCurrent(connection) || !(data instanceof ArrayBuffer) || data.byteLength === 0) return;
-    const view = new DataView(data);
-    const opcode = view.getUint8(0);
-
-    if (opcode === 2 && data.byteLength >= 5) {
-      epoch = view.getUint32(1, false);
+    const message = readVideoMessage(data);
+    if (!message) return;
+    if (message.type === 'epoch') {
+      epoch = message.epoch;
       telemetry.onEpochStarted(epoch);
       resetDecoder();
       return;
     }
-    if (opcode !== 1 || data.byteLength <= 14) return;
-    const frameEpoch = view.getUint32(2, false);
-    const timestampMs = Number(view.getBigUint64(6, false));
+    const { epoch: frameEpoch, timestampMs, isKey, payload } = message;
     telemetry.onChunkReceived(timestampMs);
     if (frameEpoch !== epoch) {
       telemetry.onDiscardedOldEpoch();
       return;
     }
 
-    const isKey = (view.getUint8(1) & 1) !== 0;
     if (waitingForKey && !isKey) {
       telemetry.onDiscardedWaitingForKeyframe();
       return;
@@ -139,7 +150,7 @@ export function playWatchVideo({
       decoder.decode(new EncodedVideoChunk({
         type: isKey ? 'key' : 'delta',
         timestamp: timestampMs * 1000,
-        data: new Uint8Array(data, 14),
+        data: payload,
       }));
       telemetry.onDecoderInput(isKey);
       waitingForKey = false;
@@ -154,6 +165,7 @@ export function playWatchVideo({
     if (!active || !ownsWatch()) return;
 
     epoch = 0;
+    connected = true;
     setStatus(retryCount ? 'Reconnecting video socket...' : 'Connecting video socket...');
     let connection: WebSocket;
     try {
@@ -167,10 +179,22 @@ export function playWatchVideo({
     connection.onopen = () => {
       if (isCurrent(connection)) setStatus('Waiting for keyframe...');
     };
-    connection.onmessage = (event) => decode(connection, event.data);
+    connection.onmessage = (event) => {
+      if (!isCurrent(connection)) return;
+      if (worker) {
+        // Keep the wire epoch for an in-place fallback on this same authenticated socket.
+        const data = event.data;
+        if (data instanceof ArrayBuffer && data.byteLength >= 5) {
+          const view = new DataView(data);
+          if (view.getUint8(0) === 2) epoch = view.getUint32(1, false);
+        }
+        worker.push(data);
+      } else decode(connection, event.data);
+    };
     connection.onclose = ({ code }) => {
       if (!isCurrent(connection)) return;
       socket = undefined;
+      worker?.reset();
       resetDecoder();
 
       const delay = RETRY_DELAYS_MS[retryCount];
@@ -184,6 +208,23 @@ export function playWatchVideo({
     };
   }
 
-  connect();
+  if (experimentalWorker) {
+    worker = openWatchVideoWorker(experimentalWorker, {
+      isRefreshRecovery,
+      isCurrent: () => Boolean(active && ownsWatch() && socket?.readyState === WebSocket.OPEN),
+      onReady: connect,
+      onFailure() {
+        worker = undefined;
+        startMainThread();
+      },
+      onStatus: setStatus,
+      onFrame() {
+        retryCount = 0;
+        setStatus('Decoding live AV1 (worker)');
+      },
+      onTelemetry: report,
+    });
+  }
+  if (!worker) startMainThread();
   return stop;
 }
