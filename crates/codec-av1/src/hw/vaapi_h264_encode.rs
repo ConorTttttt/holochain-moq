@@ -11,7 +11,8 @@ use anyhow::{bail, Result};
 #[cfg(target_os = "linux")]
 use std::io::{Read, Write};
 #[cfg(target_os = "linux")]
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout};
 
 /// H.264 profile for the experimental VA-API hardware encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,9 +238,7 @@ fn classify_au(data: &[u8], pts: u64) -> EncodedH264Packet {
 pub struct VaapiH264Encoder {
     #[cfg(target_os = "linux")]
     child: Child,
-    #[cfg(target_os = "linux")]
     stdin: Option<ChildStdin>,
-    #[cfg(target_os = "linux")]
     stdout: Option<ChildStdout>,
     config: VaapiH264Config,
     device_path: String,
@@ -353,12 +352,10 @@ impl VaapiH264Encoder {
         0
     }
 
-    #[cfg(target_os = "linux")]
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.stdin.take()
     }
 
-    #[cfg(target_os = "linux")]
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.stdout.take()
     }
@@ -429,7 +426,6 @@ impl Drop for VaapiH264Encoder {
 }
 
 /// Pre-flight check confirming VA-API H.264 hardware encode is genuinely advertised.
-#[cfg(target_os = "linux")]
 pub fn verify_h264_vaapi_device(profile: H264Profile) -> Result<String> {
     use super::VideoCodec;
     let report = super::vaapi::probe_vaapi();

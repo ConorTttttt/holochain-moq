@@ -7,9 +7,11 @@
 
 use anyhow::{bail, Result};
 #[cfg(target_os = "linux")]
-use std::io::{Read, Write};
+use std::io::Read;
+use std::io::Write;
 #[cfg(target_os = "linux")]
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout};
 
 /// Output mode for [`VaapiAv1Decoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,9 +34,7 @@ impl VaapiOutputMode {
 pub struct VaapiAv1Decoder {
     #[cfg(target_os = "linux")]
     child: Child,
-    #[cfg(target_os = "linux")]
     stdin: Option<ChildStdin>,
-    #[cfg(target_os = "linux")]
     stdout: Option<ChildStdout>,
     width: usize,
     height: usize,
@@ -204,13 +204,11 @@ impl VaapiAv1Decoder {
 
     /// Take the stdout pipe (when `readback == true`) so a reader thread can drain
     /// decoded luma frames concurrently with feeding IVF packets, preventing pipe deadlock.
-    #[cfg(target_os = "linux")]
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.stdout.take()
     }
 
     /// Take the stdin pipe for feeding from a writer thread.
-    #[cfg(target_os = "linux")]
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.stdin.take()
     }
