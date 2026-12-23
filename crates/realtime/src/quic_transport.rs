@@ -1495,6 +1495,8 @@ pub struct ServerEndpoint {
     shared: Arc<ServerShared>,
     queue: Arc<AcceptQueue>,
     task: JoinHandle<()>,
+    /// The same configuration with room for no new connection; installed when this handle drops.
+    closed_config: quinn::ServerConfig,
 }
 
 impl ServerEndpoint {
@@ -1518,6 +1520,8 @@ impl ServerEndpoint {
         server_config.incoming_buffer_size(limits.incoming_buffer_size);
         server_config.incoming_buffer_size_total(limits.incoming_buffer_size_total);
 
+        let mut closed_config = server_config.clone();
+        closed_config.max_incoming(0);
         let endpoint = quinn::Endpoint::server(server_config, addr)
             .map_err(|e| TransportError::Io(e.kind().to_string()))?;
         let local_addr = endpoint
@@ -1537,6 +1541,7 @@ impl ServerEndpoint {
             shared,
             queue,
             task,
+            closed_config,
         })
     }
 
@@ -1604,7 +1609,11 @@ impl Drop for ServerEndpoint {
         // Stop accepting and abort in-flight handshakes. Established connections keep running
         // (they hold their own endpoint reference), exactly like dropping moq-native's `Server`.
         self.task.abort();
-        self.endpoint.set_server_config(None);
+        // New dials are refused (`CONNECTION_REFUSED`, retryable). The config is replaced, never
+        // removed: quinn-proto 0.11 panics on a datagram for a connection that nobody accepted yet
+        // if there is none, and that panic takes the whole process down.
+        self.endpoint
+            .set_server_config(Some(self.closed_config.clone()));
     }
 }
 
@@ -2840,6 +2849,42 @@ mod tests {
         assert!(matches!(err, TransportError::ConnectTimeout), "{err:?}");
         assert!(t0.elapsed() < Duration::from_secs(3));
         held.abort();
+    }
+
+    /// A viewer that dials exactly while the publisher shuts down: its first datagram is already
+    /// waiting in quinn when the server stops, and it then retransmits. quinn-proto 0.11.14 unwraps
+    /// the server config for that second datagram, so removing the config panicked its driver and
+    /// aborted the process.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_that_is_still_waiting_when_the_server_stops_does_not_kill_the_endpoint() {
+        let (c, k, id) = fixture("stop-incoming");
+        let server = ServerEndpoint::bind(loopback(), &c, &k, Default::default()).unwrap();
+        let addr = server.local_addr();
+        // Nobody takes the connection: it stays an unaccepted `Incoming` inside quinn.
+        server.task.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let dial = |id| async move {
+            let client = ClientEndpoint::new_pinned(id).unwrap();
+            client.connect(&url(addr, "moqt")).await.err()
+        };
+        let waiting = tokio::spawn(dial(id));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Another handle keeps the driver running, as an open viewer connection would.
+        let endpoint = server.endpoint.clone();
+        drop(server);
+        tokio::time::sleep(Duration::from_millis(3000)).await; // at least one retransmission
+        assert_eq!(endpoint.open_connections(), 0, "the endpoint still works");
+
+        // A new dial is told at once instead of running into its timeout, and may be retried.
+        let refused = tokio::time::timeout(Duration::from_secs(3), dial(id))
+            .await
+            .expect("refused at once");
+        assert!(
+            matches!(refused, Some(TransportError::Connect)),
+            "{refused:?}"
+        );
+        waiting.abort();
     }
 
     #[tokio::test]
