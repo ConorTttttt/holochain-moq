@@ -1,6 +1,7 @@
 # Phase 1: owner decision record
 
-Status of every item: **PROPOSED**. Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
+Status: **6 is approved and done. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
 | # | Decision | Recommendation | Needs a DNA change | Needs a wire change |
@@ -10,9 +11,10 @@ convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STAB
 | 3 | Allowlists | Keep the disclosure; design private lists before internet-wide use | Yes, for the private design | Yes |
 | 4 | App credential | Split into three credentials and revoke them on exit | No | No |
 | 5 | Session namespaces | One namespace per session, published in the existing record | No | New namespace value |
-| 6 | Windows pin | Pin the point release 1.0.22, not the rolling file: see [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) | No | No |
+| 6 | Windows pin | **APPROVED 2026-12-23, applied.** Point release 1.0.22: see [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) | No | No |
 | 7 | Holochain upgrade | Approve an assessment only | To be assessed | To be assessed |
-| 8 | Viewer that is too far behind | Disconnect it at a fixed limit | No | No |
+| 8 | Viewer that is too far behind | **Implemented as requested; confirm the limits** | No | No |
+| 9 | Packet loss ends subscriptions | Patch or upgrade `moq-transport`; needed before use on real networks | No | No for a patch, unknown for an upgrade |
 
 ## 1. Signer budget
 
@@ -125,8 +127,8 @@ publisher can still serve anything it likes under its own identity.
 
 ## 6. Windows pin
 
-The evidence and the proposed value are in [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md). The workflow still has the old pin and
-stops until the owner authorises a new one.
+Approved by the owner on 2026-12-23 and applied to the Windows workflow only. Evidence and the Windows result are in
+[LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md).
 
 ## 7. New: a Holochain upgrade assessment
 
@@ -138,17 +140,45 @@ It would **not** fix the known-peers defect behind the restart failure in the st
 kitsune2 0.5.4 and should be reported upstream.
 **Recommendation:** approve a separate compatibility assessment before any use outside an isolated test.
 
-## 8. New: a limit for viewers that fall too far behind
+## 8. A limit for viewers that fall too far behind
 
-A connected viewer that accepts no more streams makes the publisher keep the whole stream in memory (evidence in the stabilisation report).
+A connected viewer that accepts no more streams made the publisher keep the whole stream in memory. The owner asked for a bounded
+retention per viewer with byte and age limits. It is implemented on this branch (`crates/realtime/src/viewer_track.rs`). Results are in the
+stabilisation report. **Please confirm or change these provisional limits:**
+
+| Limit | Value | Effect | Why this value |
+|---|---|---|---|
+| `VIEWER_SKIP_AFTER` | 2 s | If a group has waited this long, all waiting groups but the newest are dropped | A live stream more than 2 s behind has little use |
+| `MAX_VIEWER_BACKLOG_BYTES` | 16 MiB, plus the group that crosses it | The same | About 25 s at 5 Mbit/s, so normally the age decides; bytes protect against very high rates |
+| `VIEWER_CLOSE_AFTER` | 30 s | The connection is closed, retryable, if one finished group is still not written | See below |
+| `SERVER_SEND_WINDOW` | 1 MiB per connection (quinn's default: 10 MB) | quinn keeps a separate copy for every viewer up to this size | Still 80 Mbit/s at 100 ms round trip and 28 Mbit/s at 300 ms. The client's receive window allows 40 Mbit/s at 300 ms, so this is now the limit there |
+
+**Total.** The waiting groups are shared between viewers, the send buffers are not: 1,024 viewers can hold at most 1 GiB there, 64 from
+one address 64 MiB. Viewers that got stuck at different times hold different parts of the stream, together about the last 30 s of it.
+
+**Delay.** Up to 1 MiB in the send buffer comes on top of the 2 s: about 2.6 s more on a link of 0.4 MB/s, 8 s more at 1 Mbit/s.
+
+**Why 30 s and not the 10 s first proposed.** An honest viewer on a slow link gets gaps, not a disconnect. The close is meant for viewers that
+take nothing. The time runs for one group, so with the usual short groups only a link that is practically dead gets there. Groups may last
+10 s, though, and then a link below about a third of the stream's rate is closed (calculated). On a private stream each return costs a
+signature, at most about 120 an hour, which is above the guarantee of 60 but below the ceiling of 240.
+
+**Compatibility.** No new message or close code. The close reuses `0x4146 hm-admission/overload`, which every viewer already treats as
+retryable and never as an admission refusal. The viewer cannot tell "too slow" from "publisher overloaded". A separate reason text would
+fix that but is visible on the wire, so it needs approval.
+
+**Alternative.** A bounded `moq-transport`, from upstream or a fork, could drop old groups without a disconnect. It changes the protected
+`Cargo.lock`. Reporting the defect upstream is still recommended.
+
+## 9. New: packet loss ends subscriptions
+
+At 1 % loss, audio-like subscriptions ended after 3 to 6 seconds (measurements in the stabilisation report). The cause is in the receiving side
+of `moq-transport` 0.16.2, which treats a late group as a cancelled subscription.
 
 | Option | Effect | Cost |
 |---|---|---|
-| A. The publisher counts what waits for each viewer and closes that connection at a limit | Bounded memory | A new limit, chosen by the owner. `moq-transport` does not show its waiting tasks, so the publisher must track each session's payloads itself; data already in QUIC's send buffer is not counted |
-| B. A bounded `moq-transport`, from upstream or a fork | Old groups could be dropped without a disconnect | Changes the protected `Cargo.lock`; a fork must be maintained |
+| A. A small patch: ignore a group older than the newest | Fixes the cause; no wire change | Changes the protected `Cargo.toml` and `Cargo.lock`; a patched copy must be maintained until upstream has the fix |
+| B. Upgrade to an upstream version with a fix | The same, without a copy | Not checked whether one exists; a newer version may speak another draft |
+| C. Put several audio packets into one group | Makes it rarer, does not fix it | More delay after a loss; changes how audio is sent |
 
-**Recommendation:** A as a safety net, limited by **bytes and age**, not by number of groups: each audio packet is a group, so 64 groups
-can be a third of a second. First proposal: 16 MiB or 10 s behind, to be confirmed by measurement. Report the defect upstream for B.
-
-**To settle.** An honest viewer on a link that is too slow would be disconnected again and again, and on a private stream each return
-costs a signature. It must end in a visible "connection too slow", not in a loop. The close must never look like an admission refusal.
+**Recommendation:** report it upstream and approve A, unless B turns out to be possible. Every viewer needs the new build.

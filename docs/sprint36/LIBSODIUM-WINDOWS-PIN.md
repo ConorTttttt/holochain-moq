@@ -1,7 +1,27 @@
-# Windows libsodium pin: investigation and proposal
+# Windows libsodium pin
 
-Status: **PROPOSED, waiting for the owner.** `ci-windows.yml` is unchanged: the old pin, the signature check and the stop on a mismatch
-are still in place. Nothing from these archives was executed. Checked on 2026-12-23.
+Status: **AUTHORISED by the owner on 2026-12-23 and applied** in commit `1a608ff`, for Windows dependency provisioning only. The signature
+check, the trusted key, the SHA-256 check and the stop on a mismatch did not change.
+
+## Result on Windows
+
+[Run 51384923882](https://github.com/ConorTttttt/holochain-moq/actions/runs/51384923882) on `1a608ff`: **PASS**, 10 minutes.
+
+| Step | Result |
+|---|---|
+| Signature and SHA-256 of the archive | Pass |
+| Native MSVC build of `holochain-moq-app-web` | Pass |
+| `codec-av1` process diagnostics | 3 passed |
+| `screen-linux` Windows stub | 6 passed |
+| `app-web` security, configuration and integration | 45 passed |
+| Built-in JavaScript tests | 101 passed |
+| Frontend type check, tests and build | 109 passed |
+
+The workflow selects the Windows-relevant Rust tests: 126 other `app-web` and 15 other `codec-av1` tests are filtered out there and run on Linux only. The
+release build step runs only on `main` or by hand, so it was skipped. The linker warns (LNK4099) that `libsodium.pdb` is not next to the
+library. That affects only debug information.
+
+The rest of this document is the investigation from before the approval.
 
 ## Recommendation
 
@@ -61,11 +81,11 @@ The public headers differ in comments, `nonnull` attributes and one include. No 
   same library, member paths, headers and symbol list equal to the 19 December build. The new stable file also has 144. The comparison above uses the signed point release instead. A copy may still
   exist on a machine that followed `docs/WINDOWS-VIEWER-SETUP.md` (`%LOCALAPPDATA%\moq-qa\sodium`); its SHA-256 would start with `cebf89a1`.
 - **That the binaries come from the published source.** There is no reproducible MSVC build here. Trust rests on the signing key.
-- **Linking and tests on Windows** with either archive. They run only after the pin is authorised.
+- **Linking and tests on Windows** with the replaced stable archive.
 
-## Change to apply after approval
+## The change
 
-In `.github/workflows/ci-windows.yml`, keep both checks and change two values:
+In `.github/workflows/ci-windows.yml`, two values:
 
 ```diff
 -          $File = 'libsodium-1.0.22-stable-msvc.zip'
@@ -74,8 +94,8 @@ In `.github/workflows/ci-windows.yml`, keep both checks and change two values:
 +          $SodiumSha256 = '3e03a726fac4bc09cb61d8f29d658ef7a5eca0811de59082130414f7ca2e4279'
 ```
 
-Then run the Windows workflow and accept the pin only if the build and all tests pass. The message "Libsodium stable archive changed" can stay.
+The message "Libsodium stable archive changed" was left as it is.
 
-`docs/WINDOWS-VIEWER-SETUP.md` also downloads the rolling archive, without a digest. Do not just change the name there: it uses
+Not part of the approval, still to do: `docs/WINDOWS-VIEWER-SETUP.md` also downloads the rolling archive, without a digest. Do not just change the name there: it uses
 `SODIUM_DIST_DIR`, for which `libsodium-sys-stable` 1.24.0 only accepts the "stable" file name. That guide has to move to `SODIUM_LIB_DIR`,
 as the workflow does. `docs/sprint25/CI-RUNBOOK.md` still describes the older `SODIUM_DIST_DIR` method.
