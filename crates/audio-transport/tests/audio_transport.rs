@@ -328,6 +328,7 @@ async fn three_subscribers_share_the_stream_and_a_slow_one_sheds_without_blockin
         );
         assert_eq!(s.rx.stats().out_of_order, 0);
         let real = real_frames(out);
+        assert!(real.len() >= 600, "{name} received only {}", real.len());
         let snr = snr_db(&real, 4);
         assert!(
             snr > 20.0,
@@ -700,7 +701,8 @@ async fn delivery_timing_never_touches_the_audio_clock() {
         audio.push(r);
     }
     let frames: Vec<AudioFrame> = audio.iter().map(|r| r.frame.clone()).collect();
-    assert!(frames.len() >= 60, "received {}", frames.len());
+    let received = real_frames(&audio).len();
+    assert!(received >= 60, "received {received}");
     for f in &frames {
         assert_eq!(
             (f.sample_rate, f.channels, f.samples_per_channel()),
