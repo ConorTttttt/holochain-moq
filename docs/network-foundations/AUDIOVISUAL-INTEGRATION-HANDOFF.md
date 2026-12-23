@@ -119,7 +119,7 @@ Transport failures are not evidence that access control worked; do not display t
 
 See `GATE-G1-REPORT.md`, `NF-H-TRANSPORT-NOTES.md`, `NF-H-VERIFICATION.md`, `F05-AND-SIGNING-EXPOSURE.md`.
 Notably: per-agent cap of 8 admitted sessions (two publications sharing one `AccessControl` use 2 slots per device, so ~4 devices; anyone able to call the victim's signer can hold all 8); admitted per-source cap 64 (shared by users behind one IPv4/CGNAT, no per-agent cap on public sessions); agent keys can still reach warn-level logs through `NodeError::ConnectionFailed`/`EndpointNotFound`/hdk-bridge `InvalidResponse` text (`reconnect.rs:464`, R14 Low, release gate); no hard pre-admission memory cap (moq-transport buffers without a byte cap), pool
-exhaustion from many distinct sources, no maximum admission age, local signing oracle reachable by
+exhaustion from many distinct sources, local signing oracle reachable by
 holders of app-interface credentials, allowlist visible in the DHT (F-05). This work does not
 authorise internet-facing deployment.
 

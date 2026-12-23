@@ -14,6 +14,7 @@ Status words: **Fixed** (code changed, regression test), **Owner decision** (nee
 | M1: a few hostile private sessions use up the process-wide signer window | Medium | The window was first come, first served | Each session has a guarantee (4 per minute, 60 per hour). Use above it is borrowed from what is left after 8 guarantees. No cap was raised | Fixed for up to 8 sessions, for the first 60 signatures per hour of each |
 | M2: a hostile relay uses up the session window the direct path needs | Medium | Both paths share one window | A relay dialled after a failed direct attempt gets at most 6 of 8 per minute and 180 of 240 per hour. A refusal limited to one path is retried after at most 15 s | Fixed within the session window (see the residual below) |
 | M3: an old budget deadline fails a later, unrelated loss | Medium | Only the first object of a new session cleared it | A session that lasted 10 s also ends the previous loss. Budget refusals and short sessions keep the deadline | Fixed |
+| A viewer that dials while the publisher stops could abort the publisher's whole process | High (existed since #16) | Dropping the server removed quinn's server config; quinn-proto 0.11.14 unwraps it for a connection received but not yet accepted, and the panic poisons the endpoint lock | A config that refuses new connections is installed instead | Fixed |
 | A typed admission refusal could be classified as retryable during setup | Medium | Two classifiers disagreed | Both treat it as terminal | Fixed |
 | The session list poll held the app lock across a conductor call, so a slow DHT read stopped live video and audio | High (existed before) | `GET /api/sessions` awaited discovery under the lock both media sockets need | The lock is released before the call | Fixed |
 | A connection attempt had no time limit (a directory call may never answer) | Low | Only the gaps between attempts were bounded | 40 s per attempt; a hang ends the reconnection visibly | Fixed |
@@ -81,3 +82,44 @@ Today production always reports "no audio track", so audio cannot be attached to
   `SIGNER_FALLBACK_*`, `SIGNER_FAIR_SESSIONS`. `NodeError` is not `non_exhaustive`, so an outside exhaustive match must add the variant.
 - Live encoder, hardware decoding and the browser worker keep their previous defaults.
 
+## 5. Reliability findings
+
+Local host: 4 cores, no IPv6. "Load N" means N busy loops beside the test. Counts are failed runs / runs.
+
+| Failure | Class | Evidence | Result |
+|---|---|---|---|
+| Publisher process aborts when a viewer redials during shutdown | **Production defect**, not a regression of #27 | 2/111 runs of the screenshare suite ended in SIGABRT; a deterministic test aborts on the old code every time | Fixed; 0/147 afterwards |
+| Audio quality below target under load (`audio_transport`) | Test defect plus host overload | Load 8: 15/15 before. The score counted concealment frames as received audio. Received audio alone was 20 to 24 dB | Score uses received frames, same thresholds, minimum of received frames added. Idle 0/10, load 4 0/8, load 8 1/8 (62 of 700 packets really skipped). **Not immune to overload** |
+| Audio concealment-cap case ends in a lost transport | **Unresolved** | Not reproduced in any of the runs above | Watch. Likely the fixed 300 ms linger plus 500 ms drain under starvation |
+| Fast viewer asks for a keyframe during slow-viewer overload (`recovery_transport`) | **Unresolved** | Not reproduced: idle 0/25, load 4 0/8, load 8 0/8 | Watch |
+| Publisher memory grows over 400 000 objects (`retention`) | **Unresolved** | Not reproduced: idle 0/20, load 4 0/4, load 8 0/4, original 20 MiB limit | Watch |
+| SVT packet handoff took 630 ms | **Not tested** | These tests skip here: `libSvtAv1Enc.so.2` is missing | Needs a host with the library |
+| Sharer restart test cannot rebind its address (hosted run 51213411252) | Test defect | The port is held for QUIC's closing period: 3090 ms measured once, about 110 ms otherwise. The test allowed 2 s | The test waits up to 6 s and reports the bind error. A real user who restarts a share on the same fixed port at once can meet the same delay |
+| `an_abandoned_watch_records_why` | Test defect (existed before) | 1/25 idle. Fails every time when the gap between two log events is widened | Waits for the second event; 0/60 |
+| `nf_h35_fixes`: two cases fail locally | Environment | They bind `[::]:0`; this host has no IPv6 | Unchanged; evidence comes from hosted CI |
+| Social restart timeout, directory discovery, screenshare E2E crash | **Unresolved** | Not reproduced or not run locally | Watch. The crash above ends in SIGABRT; no link to the earlier SIGSEGV is shown |
+
+The abort needs a dial that quinn has received but the accept loop has not taken at the moment the server stops. Sessions that finished
+their handshake but were never taken can also keep the port open for up to 5 s after a stop. That is unchanged.
+
+## 6. Release gates
+
+| Gate | Status |
+|---|---|
+| Protected paths, DNA hashes, supply-chain pins, workflow policy | PASS |
+| Independent reviews A to D: no open Critical or High finding | PASS (code reading by separate review agents, not by people) |
+| Linux workspace, Holochain E2E, browser QA in hosted CI | See the pull request for the final revision |
+| Windows native build and tests | **BLOCKED**: upstream replaced `libsodium-1.0.22-stable-msvc.zip` (signed 2026-12-21). The signature verifies, the reviewed SHA-256 pin does not match. The owner must review the new archive and update the pin |
+| Physical camera, microphone, hardware codecs, A/V skew | NOT RUN |
+| Real networks between machines, relays, IPv6 outside hosted CI | NOT RUN |
+| Private-session metadata confidentiality | NOT PROVIDED by design; owner decision |
+| Owner approval, merge, release | NOT REQUESTED here |
+
+## 7. Decisions for the owner
+
+1. Review the new libsodium archive and update the Windows pin, or move to an immutable copy.
+2. Accept the signer guarantee (4 per minute, 60 per hour for up to 8 sessions) and the relay fallback share. The caps are unchanged.
+3. Approve or reject one endpoint with video and `<track>.audio` (section 3).
+4. Keep private allowlists public in the DHT, or start a design for local lists and invitations.
+5. Limit the conductor credential of the app to the functions it uses.
+6. Accept that a viewer of an ended session can be shown a later public session of the same publisher, or approve a per-session namespace.

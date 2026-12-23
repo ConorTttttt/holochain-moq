@@ -1,5 +1,7 @@
 # Sprint 3.6 consolidated integration
 
+The Phase 1 security closure and reliability results are in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
+
 This draft is the baseline for media performance work. Keep release and physical QA gated on owner review. The earlier [candidate report](INTEGRATION-STATUS.md) describes #20 before consolidation.
 
 ## Ancestry and hosted evidence
