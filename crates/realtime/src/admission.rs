@@ -1690,6 +1690,17 @@ mod tests {
         }
     }
 
+    /// Where the protection ends: it covers eight sessions, so a ninth can be starved by eight
+    /// hostile ones. This records the limit the owner is asked to accept; it is not a goal.
+    #[tokio::test]
+    async fn more_than_eight_active_sessions_are_beyond_the_guarantee() {
+        let refused = contend(&[0; 8], 60);
+        assert!(
+            refused > 0,
+            "eight hostile sessions no longer starve a ninth"
+        );
+    }
+
     /// M1, joining late: a session that has never signed gets its guarantee although seven others
     /// have taken everything they are allowed to.
     #[tokio::test]

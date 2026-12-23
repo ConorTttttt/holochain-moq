@@ -886,13 +886,13 @@ async fn social_dna_persists_across_conductor_restart() {
         .space(cells[0].dna_hash().to_k2_space(), None)
         .await
         .expect("social DNA networking space after restart");
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let restarted = tokio::time::timeout(Duration::from_secs(30), async {
         let agent = alice_key.to_k2_agent();
         loop {
             if let Some(url) = space.current_url() {
                 let info = space.peer_store().get(agent.clone()).await.unwrap();
-                if info.is_some_and(|info| info.url.as_ref() == Some(&url)) {
-                    break;
+                if let Some(info) = info.filter(|info| info.url.as_ref() == Some(&url)) {
+                    break info;
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -900,7 +900,28 @@ async fn social_dna_persists_across_conductor_restart() {
     })
     .await
     .expect("restarted social conductor did not publish its current relay URL");
-    conductors.exchange_peer_info().await;
+    // Hand over the current records only. `exchange_peer_info` would also insert the record from
+    // before the restart, in random order, and kitsune2 0.5 indexes known peers by the record
+    // written last, not the newest: with the old one last, conductor 1 treats the restarted agent
+    // as blocked, drops its requests, and the first DHT read below times out.
+    let peer_space = conductors[1]
+        .holochain_p2p()
+        .test_kitsune()
+        .space(cells[1].dna_hash().to_k2_space(), None)
+        .await
+        .expect("social DNA networking space of the running conductor");
+    let running = peer_space
+        .peer_store()
+        .get(bob_key.to_k2_agent())
+        .await
+        .unwrap()
+        .expect("the running conductor must know its own peer record");
+    peer_space
+        .peer_store()
+        .insert(vec![restarted])
+        .await
+        .unwrap();
+    space.peer_store().insert(vec![running]).await.unwrap();
     conductors[0]
         .require_initial_gossip_activity_for_cell(&cells[0], 1, Duration::from_secs(60))
         .await

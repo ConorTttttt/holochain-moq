@@ -208,16 +208,19 @@ fn assert_metadata(frames: &[AudioFrame], spf: usize) {
 /// compensating the Opus lookahead. Frames are judged independently, skipping the
 /// first `warmup` frames after (re)start and any frame whose predecessor is missing.
 /// Pass real frames only (see [`real_frames`]): concealment is not a copy of the source.
-fn snr_db(frames: &[AudioFrame], warmup: usize) -> f64 {
+/// Fails if fewer than `min_scored` frames remain: a few good frames prove nothing about the rest.
+fn snr_db(frames: &[AudioFrame], warmup: usize, min_scored: usize) -> f64 {
     let lookahead = AudioEncoder::new(cfg()).unwrap().lookahead_samples() as u64;
     let (mut sig, mut err, mut n) = (0f64, 0f64, 0u64);
     let mut run = 0usize;
+    let mut scored = 0usize;
     for (k, f) in frames.iter().enumerate() {
         let contiguous = k > 0 && f.sequence == frames[k - 1].sequence + 1;
         run = if contiguous { run + 1 } else { 0 };
         if run < warmup {
             continue;
         }
+        scored += 1;
         let spf = f.samples_per_channel();
         for i in 0..spf {
             let pos = f.start_sample + i as u64;
@@ -234,6 +237,7 @@ fn snr_db(frames: &[AudioFrame], warmup: usize) -> f64 {
         }
     }
     assert!(n > 0, "nothing to compare");
+    assert!(scored >= min_scored, "only {scored} frames scored");
     10.0 * (sig / err.max(1e-9)).log10()
 }
 
@@ -277,7 +281,7 @@ async fn a_subscriber_receives_and_decodes_the_stream_with_continuous_metadata()
     assert_metadata(&frames, 960);
     let s = a.rx.stats();
     assert_eq!((s.out_of_order, s.decode_errors), (0, 0));
-    let snr = snr_db(&frames, 4);
+    let snr = snr_db(&frames, 4, 60);
     println!(
         "single subscriber: {} frames, {} skipped, {} bytes on the wire, SNR {snr:.1} dB",
         frames.len(),
@@ -329,7 +333,7 @@ async fn three_subscribers_share_the_stream_and_a_slow_one_sheds_without_blockin
         assert_eq!(s.rx.stats().out_of_order, 0);
         let real = real_frames(out);
         assert!(real.len() >= 600, "{name} received only {}", real.len());
-        let snr = snr_db(&real, 4);
+        let snr = snr_db(&real, 4, 300);
         assert!(
             snr > 20.0,
             "{name}: {snr:.1} dB over {} received frames, {:?}",
@@ -487,7 +491,10 @@ async fn one_missing_packet_is_concealed_and_the_next_real_packet_decodes() {
         .expect("the packet after the gap");
     assert!(!after.concealed && after.frame.samples.len() == 960 * CH as usize);
     let frames: Vec<AudioFrame> = out.iter().map(|r| r.frame.clone()).collect();
-    assert!(snr_db(&frames, 5) > 20.0, "quality recovers after the gap");
+    assert!(
+        snr_db(&frames, 5, 1) > 20.0,
+        "quality recovers after the gap"
+    );
     // Concealed frames are not network objects.
     assert_eq!(
         s.received as usize,
@@ -750,7 +757,7 @@ async fn delivery_timing_never_touches_the_audio_clock() {
         "arrival jitter was only {spread:?}"
     );
     assert!(
-        snr_db(&real_frames(&audio), 4) > 25.0,
+        snr_db(&real_frames(&audio), 4, 30) > 25.0,
         "the audio itself is intact"
     );
     live.stop();
