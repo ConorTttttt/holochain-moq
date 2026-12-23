@@ -116,6 +116,11 @@ pub enum DirectoryError {
 /// key stays available in the typed field.
 #[derive(Debug, Error)]
 pub enum NodeError {
+    /// One connection attempt did not finish within its limit (a conductor call that never
+    /// answered, for example). Retryable like any other connectivity failure.
+    #[error("the connection attempt did not finish within {0:?}")]
+    AttemptTimedOut(std::time::Duration),
+
     #[error("the peer was not found in the directory")]
     PeerNotFound(AgentPubKeyB64),
 

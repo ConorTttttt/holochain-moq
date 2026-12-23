@@ -179,6 +179,14 @@ pub const ADMISSION_CLOSE_MIN_DELAY: Duration = Duration::from_secs(1);
 pub const ADMISSION_CLOSE_MAX_DELAY: Duration = Duration::from_secs(60);
 /// A session that lived at least this long counts as healthy and resets the backoff.
 pub const HEALTHY_SESSION: Duration = Duration::from_secs(10);
+
+/// Longest wait before redialling when only ONE path's signer window (its certificate, or the relay
+/// fallback share) is exhausted while the session still has budget: another path may work at once.
+const PATH_BUDGET_RETRY: Duration = Duration::from_secs(15);
+
+/// Limit for one connection attempt (admission check, discovery, direct dial, relay dial). Above the
+/// two 10 s dials it may contain; it stops a directory call that never answers.
+const ATTEMPT_LIMIT: Duration = Duration::from_secs(30);
 /// An age-expiry close (`0x4145`) is retried with a fresh proof; but if the NEW session is expired
 /// again within this long, the publisher's age is not workable for this viewer and it is terminal
 /// ("retryable once in quick succession"). A normal expiry (a long-lived session) never is.
@@ -189,7 +197,7 @@ pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
 ///
 /// THE BOUND on signer calls is NOT this gate: it is the signer budget inside
 /// `holochain_moq_realtime::admission::present_proof` (three sliding windows that must all have
-/// room: per session id 8 per 60 s and 240 per hour, per (publisher certificate, session) 8 and 120,
+/// room, plus a share of the first for relay fallback: per session id 8 per 60 s and 240 per hour, per (publisher certificate, session) 8 and 120,
 /// process-wide 64 and 960), covering `establish` retries, reconnects and renewals. A publisher
 /// that rotates its certificate gets no fresh budget (the session window does not depend on it).
 /// When exhausted `present_proof` returns a typed retryable `SignerBudgetExhausted { retry_after }`
@@ -197,7 +205,9 @@ pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
 /// `budget_throttle()`), redial, gate untouched, no failed admission counted. A wait longer than
 /// `max_budget_wait` (default 90 s) ends in `ReconnectError::Subscription(SignerBudgetExhausted)`
 /// and the `Failed` state. The session-level budget is also checked BEFORE dialling; the per-pin
-/// window is only known after the dial (open limitation).
+/// and
+/// relay-fallback windows are only known after the dial; a refusal by one of those alone waits at
+/// most [`PATH_BUDGET_RETRY`], so that another path is tried.
 ///
 /// This gate only spaces redials after admission-coded closes. Per-minute figures below are
 /// UNMEASURED ESTIMATES of the gate alone (no test asserts them; the budget makes them moot).
@@ -349,7 +359,8 @@ pub struct ReconnectingSubscriber<D: PeerDirectory> {
     close_gate: AdmissionCloseGate,
     /// Longest ONE loss waits for the signer budget in total, counted from its first budget wait
     /// (`loss_deadline`), however many `next()` calls and redials it spans (a loss is over when the
-    /// new session delivers its first object or, having signed, lives [`HEALTHY_SESSION`]; signing
+    /// new session delivers its first object or lasts [`HEALTHY_SESSION`], measured from the end of
+    /// `establish()` to the moment the caller sees the loss, admitted or not; signing
     /// happens inside the session task, after `establish()` returned), before it fails with a typed
     /// `SignerBudgetExhausted` (default 90 s, clamped 65 s..=300 s: at least the 60 s signer window
     /// plus 5 s). Non-budget (gated) delays are not counted.
@@ -644,7 +655,14 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
         // The signer was never called, so this session did not recover anything: same loss, same
         // deadline, however late the caller looked.
         if let Some(wait) = signer_budget_wait(e) {
-            return SessionLoss::Wait(wait);
+            // The session itself still has room: the refusal was for this path only.
+            let path_only = matches!(&self.admission_proof,
+                Some((sid, _)) if signer_budget_peek(*sid).is_none());
+            return SessionLoss::Wait(if path_only {
+                wait.min(PATH_BUDGET_RETRY)
+            } else {
+                wait
+            });
         }
         let proof_session = self.admission_proof.is_some();
         if proof_session && self.close_gate.lived(now) >= HEALTHY_SESSION {
@@ -736,12 +754,14 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             }
             tried = attempt;
             // Stage 15.4: log-only. The steps of one attempt (admission check, endpoint
-            // discovery, dial) are each unbounded awaits; bracketing the attempt lets a log
+            // discovery, dial) share `ATTEMPT_LIMIT`; bracketing the attempt lets a log
             // (correlated by the caller's tracing span) say whether one started and how long
-            // it ran. Nothing here changes what is attempted or when.
+            // it ran.
             let started = std::time::Instant::now();
             tracing::debug!(attempt, of = attempts, "session attempt started");
-            let outcome = self.try_once().await;
+            let outcome = tokio::time::timeout(ATTEMPT_LIMIT, self.try_once())
+                .await
+                .unwrap_or(Err(NodeError::AttemptTimedOut(ATTEMPT_LIMIT)));
             tracing::debug!(
                 attempt,
                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1267,6 +1287,50 @@ mod tests {
             "{err:?}"
         );
         assert!(t0.elapsed() < Duration::from_secs(26), "{:?}", t0.elapsed());
+    }
+
+    /// A directory that never answers ends the attempt instead of hanging the watch.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_whose_directory_never_answers_is_bounded() {
+        let node = Arc::new(RealtimeNode::new(InMemoryPeerDirectory::new("bob")));
+        let hang: Admission = Arc::new(|| Box::pin(std::future::pending()));
+        let t0 = tokio::time::Instant::now();
+        let err = ReconnectingSubscriber::connect_live_admitted(
+            node,
+            "alice".into(),
+            stream(),
+            policy(3),
+            Arc::new(|| 0),
+            hang,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                err,
+                ReconnectError::Exhausted {
+                    source: NodeError::AttemptTimedOut(_),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(35), "{:?}", t0.elapsed());
+    }
+
+    /// The hourly window of one path must not fail a stream whose session still has budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_path_only_budget_refusal_is_retried_soon() {
+        let (mut sub, _c) = subscriber_with_counting_signer();
+        let e = anyhow::Error::new(holochain_moq_realtime::SignerBudgetExhausted::new(
+            Duration::from_secs(3000),
+        ));
+        let SessionLoss::Wait(w) = sub.on_session_lost(&e, tokio::time::Instant::now()) else {
+            panic!("a budget refusal waits");
+        };
+        assert_eq!(w, PATH_BUDGET_RETRY);
+        assert!(sub.may_wait_for_budget(w, tokio::time::Instant::now()));
     }
 
     #[test]
