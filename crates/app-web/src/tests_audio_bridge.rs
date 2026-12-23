@@ -680,3 +680,45 @@ async fn audio_telemetry_sanitizes_unaligned_skew_and_invalid_labels() {
 
     stop_publisher(publisher).await;
 }
+
+/// Ending the watch closes the audio socket at once even while another request holds the app lock
+/// (the socket checks the app under that lock on every tick).
+#[tokio::test]
+async fn a_held_app_lock_does_not_delay_closing_the_audio_socket() {
+    let (addr, handle, publisher, watch_id, token) = start_live_watch_server("audio-lock").await;
+    let valid_proto = format!("moq-watch.v1, moq-watch-token.{token}");
+    let config = AudioStreamConfig {
+        sample_rate: 48_000,
+        channels: 1,
+        frame_duration_us: 20_000,
+        alignment: None,
+    };
+    let audio_queue = Arc::new(EncodedAudioQueue::new(config).unwrap());
+    handle.bind_audio_bridge(watch_id, AudioBridgeState::Ready(audio_queue));
+    let (mut audio, _) = connect_async(ws_request(addr, Some(&valid_proto), None, None))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), audio.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Binary(_)))
+    ));
+
+    let app = handle.app.lock().await;
+    // Several drain ticks: the socket task is now waiting for the lock held here.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    {
+        let mut registry = handle.registry();
+        registry.end_current(serde_json::Value::Null);
+        handle.liveness.cancel_watch_sockets();
+    }
+    match tokio::time::timeout(Duration::from_secs(2), audio.next()).await {
+        Ok(Some(Ok(Message::Close(Some(frame))))) => {
+            assert_eq!(u16::from(frame.code), CLOSE_WATCH_ENDED)
+        }
+        other => panic!("expected a watch-ended close while the lock is held, got {other:?}"),
+    }
+    drop(app);
+    stop_publisher(publisher).await;
+}
