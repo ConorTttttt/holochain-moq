@@ -97,10 +97,15 @@ Local host: 4 cores, no IPv6. "Load N" means N busy loops beside the test. Count
 | Sharer restart test cannot rebind its address (hosted run 51213411252) | Test defect | The port is held for QUIC's closing period: 3090 ms measured once, about 110 ms otherwise. The test allowed 2 s | The test waits up to 6 s and reports the bind error. A real user who restarts a share on the same fixed port at once can meet the same delay |
 | `an_abandoned_watch_records_why` | Test defect (existed before) | 1/25 idle. Fails every time when the gap between two log events is widened | Waits for the second event; 0/60 |
 | `nf_h35_fixes`: two cases fail locally | Environment | They bind `[::]:0`; this host has no IPv6 | Unchanged; evidence comes from hosted CI |
+| `dna_sweettest` process ends in SIGSEGV after its 12 tests passed (hosted run 51222584271, `ad4f173`) | **Unresolved** | Happens at process exit, after conductor shutdown. The same workflow passed on `bc7a25a` and `a6ddaf6`; its DNA tests do not use the changed QUIC or signer code. The eight binaries after it did not run | Open, not claimed as environmental |
+| `social_dna_persists_across_conductor_restart`: `get_links response channel dropped` (same run) | **Unresolved** | A Holochain host-call timeout inside the test conductor; five other tests in the file passed | Open; matches the known social restart timeout |
+| `v2_viewer_vs_v1_publisher_shows_upgrade_hint`: proof not seen by the fake publisher | **Unresolved** | One failure in a full local workspace run. Then 0/140 alone and 0/5 in the full file on this branch, and the same on `a6ddaf6`, idle and at load 8 | Watch |
 | Social restart timeout, directory discovery, screenshare E2E crash | **Unresolved** | Not reproduced or not run locally | Watch. The crash above ends in SIGABRT; no link to the earlier SIGSEGV is shown |
 
 The abort needs a dial that quinn has received but the accept loop has not taken at the moment the server stops. Sessions that finished
-their handshake but were never taken can also keep the port open for up to 5 s after a stop. That is unchanged.
+their handshake but were never taken can also keep the port open for up to 5 s after a stop. That is unchanged. A dial caught in quinn's
+queue at that moment gets no answer and runs into its 10 s connect timeout if other viewers keep the endpoint alive. Agent keys in
+directory mismatch errors can still reach local diagnostics; only the errors for submitted allowlists are left out.
 
 ## 6. Release gates
 
@@ -108,7 +113,9 @@ their handshake but were never taken can also keep the port open for up to 5 s a
 |---|---|
 | Protected paths, DNA hashes, supply-chain pins, workflow policy | PASS |
 | Independent reviews A to D: no open Critical or High finding | PASS (code reading by separate review agents, not by people) |
-| Linux workspace, Holochain E2E, browser QA in hosted CI | See the pull request for the final revision |
+| Linux workspace and frontend in hosted CI (`ad4f173`, run 51222587395) | PASS |
+| Browser QA in hosted CI (`ad4f173`, run 51222580662) | PASS |
+| Holochain E2E in hosted CI | **FAIL** on `ad4f173` (run 51222584271, two unresolved failures above); passed on `bc7a25a` (run 51213407780) |
 | Windows native build and tests | **BLOCKED**: upstream replaced `libsodium-1.0.22-stable-msvc.zip` (signed 2026-12-21). The signature verifies, the reviewed SHA-256 pin does not match. The owner must review the new archive and update the pin |
 | Physical camera, microphone, hardware codecs, A/V skew | NOT RUN |
 | Real networks between machines, relays, IPv6 outside hosted CI | NOT RUN |

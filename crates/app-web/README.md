@@ -423,8 +423,8 @@ Browser -> POST /api/watch {session_id}          (no identity anywhere in the re
   1s poll it is rarely visible. It is an honesty gap in the state label, not a media leak.
 * **Allowlist changes** are not exposed through `App`/app-web (`Sharer::set_allowed` exists
   and is covered by 14F, but the running share is owned by a background task). Not added,
-  per scope: future work. The 14F rule (existing connections are not cut off; later
-  connections use the new list) is unchanged.
+  per scope: future work. Since Admission v2 a removed agent's existing connections are
+  closed at once, and later connections use the new list.
 * An unauthorized peer can still open a transient transport session before it is refused
   (already documented in `crates/realtime/src/admission.rs`); it cannot obtain media.
 
