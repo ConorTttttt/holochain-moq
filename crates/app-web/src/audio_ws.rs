@@ -305,12 +305,23 @@ async fn forward_audio<D: SessionDirectory + Send + Sync + 'static>(
                 }
 
                 // Check whether the underlying watch ended cleanly or was replaced.
-                let (finished, mine) = {
-                    let app = handle.app.lock().await;
-                    let mine = app
-                        .encoded_video_queue()
-                        .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &video_queue));
-                    (app.watch_finished(), mine)
+                // As in `video_ws`: a stop or a newer socket is not made to wait for the app lock,
+                // which another request may hold for as long as its own operation takes.
+                let (finished, mine) = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        break 'serve if handle.registry().is_current(&watch_id) {
+                            "superseded"
+                        } else {
+                            "watch_ended"
+                        };
+                    }
+                    app = handle.app.lock() => {
+                        let mine = app
+                            .encoded_video_queue()
+                            .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &video_queue));
+                        (app.watch_finished(), mine)
+                    }
                 };
                 if (finished || !mine) && audio_queue.snapshot().queue_depth == 0 {
                     let code = if !mine || !handle.registry().is_current(&watch_id) {

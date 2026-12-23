@@ -43,6 +43,8 @@ Verification branch `verify/admission-v2-real-conductor` (retained): tested tip 
 
 ## Reviews (code reading) and what they found
 No Critical in six rounds. One High (signer budget bypass by rotating certificates) fixed and re-reviewed. Fixed Mediums included: replacement waits without a limit, attempt-budget exhaustion before expiry, unvalidated renewal policy, signer amplification, receive-limit breach never reaching the caller, 0x4146/0x4147 terminal after overload, unbounded subgroup feeds (introduced and fixed this sprint), cross-track close of the audio/video sibling, accounting race, reserve renewals draining the reserve, wrong sizing arithmetic, reserve marks held too long.
+Status update: M1, M2, M3 and the terminal classification below were addressed after this report; see [PHASE1-STABILISATION.md](../sprint36/PHASE1-STABILISATION.md) for what remains.
+
 Open at the final code (none blocks isolated development; each is a release gate):
 - M1: the process-wide signer window can be consumed by hostile private sessions the viewer watches, so legitimate renewals and new private joins in that process are refused and streams can fail terminally.
 - M2: per-session keying couples relay and direct paths; a hostile relay can exhaust the budget the honest direct path needs.

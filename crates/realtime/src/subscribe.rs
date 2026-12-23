@@ -5,10 +5,11 @@
 use crate::quic_transport::{ClientEndpoint, PinnedConnection, SetupError};
 use crate::{
     admission::{
-        admission_setup_error, present_proof, signer_budget_wait, SignerBudgetExhausted, refusal_reason, retryable_admission,
-        retryable_admission_code, AdmissionIdentity, AdmissionRefused, AdmissionSetupError,
-        ProofBytes, RefusalReason, RetryableAdmission, ACCESS_POLICY_CHANGED_CODE,
-        ADMISSION_EXPIRED_CODE, ADMISSION_REFUSED_CODE, PREADMISSION_OVERLOAD_CODE,
+        admission_setup_error, present_proof_via, refusal_reason, retryable_admission,
+        retryable_admission_code, signer_budget_wait, AdmissionIdentity, AdmissionRefused,
+        AdmissionSetupError, ProofBytes, RefusalReason, RetryableAdmission, SignerBudgetExhausted,
+        SigningRoute, ACCESS_POLICY_CHANGED_CODE, ADMISSION_EXPIRED_CODE, ADMISSION_REFUSED_CODE,
+        PREADMISSION_OVERLOAD_CODE,
     },
     recovery::{
         encode_request, KeyframeRequester, RecoveryError, CONTROL_NAMESPACE, CONTROL_TRACK,
@@ -68,6 +69,7 @@ pub struct MoqSubscribeNode {
     /// The live pinned connection (kept for admission: the proof is bound to ITS exporter).
     pinned: Option<PinnedConnection>,
     admission: Option<(AppSessionId, AdmissionIdentity)>,
+    signing_route: SigningRoute,
     setup_timeout: Duration,
     receive_limits: ReceiveLimits,
 }
@@ -114,6 +116,7 @@ impl MoqSubscribeNode {
             pin,
             pinned: None,
             admission: None,
+            signing_route: SigningRoute::default(),
             setup_timeout: crate::quic_transport::MOQ_SETUP_TIMEOUT,
             receive_limits: ReceiveLimits::default(),
         }
@@ -137,6 +140,15 @@ impl MoqSubscribeNode {
         identity: AdmissionIdentity,
     ) -> Self {
         self.admission = Some((session_id, identity));
+        self
+    }
+
+    /// This node dials a relay only because the peer's advertised direct path failed. Its proofs
+    /// may then use at most half of the session's signer budget (`SIGNER_FALLBACK_*`), so a hostile
+    /// relay cannot leave the direct path without signatures. Accounting only: pinning, the proof
+    /// and its verification are the same.
+    pub fn as_relay_fallback(mut self) -> Self {
+        self.signing_route = SigningRoute::Fallback;
         self
     }
 }
@@ -236,6 +248,7 @@ impl MoqSubscribeNode {
             .context("subscribe() called before connect()")?;
         let admission = self.admission.clone();
         let presenting_proof = admission.is_some();
+        let route = self.signing_route;
         let pinned = self.pinned.take();
         let pin = self.pin;
         // `cancel` is observed in EVERY phase (signing, admission wait, namespace discovery,
@@ -312,7 +325,7 @@ impl MoqSubscribeNode {
                     let built = tokio::select! {
                         biased;
                         _ = cancelled(&mut cancel_rx) => None,
-                        r = present_proof(pinned, pin.as_ref(), session_id, &identity) => Some(r),
+                        r = present_proof_via(pinned, pin.as_ref(), session_id, &identity, route) => Some(r),
                     };
                     let Some(built) = built else {
                         // Cancelled while the signer was working: nothing was sent, and the

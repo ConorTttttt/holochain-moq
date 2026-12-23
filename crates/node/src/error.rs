@@ -111,12 +111,21 @@ pub enum DirectoryError {
 /// `holochain_moq_realtime` itself returns (a transport-plane concern);
 /// `ConnectionFailed`/`SubscriptionFailed` wrap the latter with the
 /// application-level context of *which* peer/stream was involved.
+///
+/// The `Display` texts name no agent key: they reach `warn!` logs through the reconnect loop. The
+/// key stays available in the typed field.
 #[derive(Debug, Error)]
 pub enum NodeError {
-    #[error("peer {0} not found in the directory")]
+    /// One connection attempt did not finish within its limit (a conductor call that never
+    /// answered, for example). Not a refusal. The limit is longer than the time in which a
+    /// (re)connection starts new attempts, so it normally ends that (re)connection.
+    #[error("the connection attempt did not finish within {0:?}")]
+    AttemptTimedOut(std::time::Duration),
+
+    #[error("the peer was not found in the directory")]
     PeerNotFound(AgentPubKeyB64),
 
-    #[error("peer {agent} is in the directory but has published no endpoint")]
+    #[error("the peer is in the directory but has no usable endpoint")]
     EndpointNotFound { agent: AgentPubKeyB64 },
 
     #[error("stream {0} not found in the directory")]
@@ -127,7 +136,7 @@ pub enum NodeError {
     /// identity-less development endpoint). Today `TransportIdentity` is a
     /// mandatory field on `Endpoint`, so the type system already makes this
     /// case unrepresentable - see `InMemoryPeerDirectory`'s doc comment.
-    #[error("endpoint for agent {agent} has no transport identity")]
+    #[error("the endpoint has no transport identity")]
     MissingTransportIdentity { agent: AgentPubKeyB64 },
 
     /// Reserved for a verification step performed *before* handing the
@@ -136,7 +145,7 @@ pub enum NodeError {
     /// mismatch surfaces as [`Self::ConnectionFailed`] rather than this
     /// variant - kept distinct in case a future directory implementation
     /// wants to reject an obviously-stale identity before dialing at all.
-    #[error("transport identity mismatch connecting to {agent}: directory said {expected}, presented {actual}")]
+    #[error("transport identity mismatch: directory said {expected}, presented {actual}")]
     TransportIdentityMismatch {
         agent: AgentPubKeyB64,
         expected: String,
@@ -154,7 +163,7 @@ pub enum NodeError {
     #[error("not admitted: {0}")]
     AdmissionRefused(#[source] BoxError),
 
-    #[error("failed to connect to {agent}'s MoQ endpoint")]
+    #[error("failed to connect to the peer's MoQ endpoint")]
     ConnectionFailed {
         agent: AgentPubKeyB64,
         #[source]
@@ -217,3 +226,32 @@ impl NodeError {
 /// (`crates/holochain-e2e`), so a change there cannot silently break the
 /// classification above.
 const IDENTITY_MISMATCH_MARKER: &str = "transport identity mismatch";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R14: these texts are logged at WARN by the reconnect loop and `RealtimeNode`.
+    #[test]
+    fn peer_errors_do_not_print_the_agent_key() {
+        const KEY: &str = "uhCAkSECRETAGENTKEY";
+        let agent = || KEY.to_string();
+        for error in [
+            NodeError::PeerNotFound(agent()),
+            NodeError::EndpointNotFound { agent: agent() },
+            NodeError::MissingTransportIdentity { agent: agent() },
+            NodeError::TransportIdentityMismatch {
+                agent: agent(),
+                expected: "a".into(),
+                actual: "b".into(),
+            },
+            NodeError::ConnectionFailed {
+                agent: agent(),
+                source: anyhow::anyhow!("transport unavailable"),
+            },
+        ] {
+            let text = format!("{:#}", anyhow::Error::new(error));
+            assert!(!text.contains(KEY), "{text}");
+        }
+    }
+}

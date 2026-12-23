@@ -559,7 +559,8 @@ where
                 } else {
                     "invalid_input"
                 };
-                lc.terminal(&op_task, failed, Some(kind), Some(e.message.clone()));
+                let detail = (!e.quotes_agent_keys).then(|| e.message.clone());
+                lc.terminal(&op_task, failed, Some(kind), detail);
             }
         }
         result
@@ -580,6 +581,9 @@ where
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    /// The message repeats agent keys the caller sent: for the caller only, never for the
+    /// diagnostics record or a log.
+    quotes_agent_keys: bool,
 }
 
 impl ApiError {
@@ -587,6 +591,15 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
+            quotes_agent_keys: false,
+        }
+    }
+
+    /// A bad request whose message repeats the submitted agent keys.
+    pub fn bad_agent_list(message: impl Into<String>) -> Self {
+        Self {
+            quotes_agent_keys: true,
+            ..Self::bad_request(message)
         }
     }
 
@@ -594,6 +607,7 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -601,6 +615,7 @@ impl ApiError {
         Self {
             status: StatusCode::FORBIDDEN,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -608,6 +623,7 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -615,6 +631,7 @@ impl ApiError {
         Self {
             status: StatusCode::GONE,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -622,6 +639,7 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -629,6 +647,7 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -636,6 +655,7 @@ impl ApiError {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 }
@@ -789,4 +809,20 @@ pub fn router_with_policy<D: SessionDirectory + Send + Sync + 'static>(
             policy,
             crate::guard::guard,
         ))
+        .layer(axum::middleware::map_response(deny_framing))
+}
+
+/// The page controls sharing and watching, so no other page may frame it and steer clicks onto it.
+/// (Requests made inside a frame are same-origin, so the Origin guard cannot see the difference.)
+async fn deny_framing(mut response: axum::response::Response) -> axum::response::Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    response
 }

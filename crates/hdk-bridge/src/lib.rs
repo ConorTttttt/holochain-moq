@@ -411,10 +411,8 @@ impl HolochainPeerDirectory {
             if ad.peer_endpoint.agent != *agent {
                 return Err(DirectoryError::InvalidResponse {
                     call: "get_endpoint_advertisements",
-                    reason: format!(
-                        "asked for {agent}, got an advertisement for {}",
-                        ad.peer_endpoint.agent
-                    ),
+                    // No agent keys: this text reaches `warn!` logs through the reconnect loop.
+                    reason: "got an advertisement for a different agent".to_string(),
                 });
             }
             ad.validate().map_err(|e| DirectoryError::InvalidResponse {
@@ -439,7 +437,7 @@ impl PeerDirectory for HolochainPeerDirectory {
         match peer {
             Some(p) if p.agent != *agent => Err(DirectoryError::InvalidResponse {
                 call: "get_peer",
-                reason: format!("asked for {agent}, got a record for {}", p.agent),
+                reason: "got a record for a different agent".to_string(),
             }),
             // `get_peer` lists endpoints newest first.
             Some(mut p) => {

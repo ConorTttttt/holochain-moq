@@ -567,6 +567,24 @@ pub async fn present_proof(
     session_id: SessionId,
     identity: &AdmissionIdentity,
 ) -> Result<ProofBytes> {
+    present_proof_via(
+        pinned,
+        expected_pin,
+        session_id,
+        identity,
+        SigningRoute::Primary,
+    )
+    .await
+}
+
+/// [`present_proof`], charging the signature to `route` as well (see [`SigningRoute`]).
+pub(crate) async fn present_proof_via(
+    pinned: &PinnedConnection,
+    expected_pin: Option<&TransportIdentity>,
+    session_id: SessionId,
+    identity: &AdmissionIdentity,
+    route: SigningRoute,
+) -> Result<ProofBytes> {
     // 1. Pinned.
     let Some(pin) = expected_pin else {
         return Err(AdmissionSetupError::Unpinned.into());
@@ -596,7 +614,7 @@ pub async fn present_proof(
     // 5. Sign (exactly one signer call per attempt), no faster than MIN_SIGNING_INTERVAL per
     // (publisher, session): a misbehaving renewal or reconnect loop cannot turn into a stream of
     // conductor zome calls.
-    signing_slot(pin, session_id)
+    signing_slot(pin, session_id, route)
         .await
         .map_err(anyhow::Error::from)?;
     let (agent, signature) = (identity.signer)(session_id, *binding.as_challenge())
@@ -637,7 +655,8 @@ pub async fn present_proof(
 /// per connection. Per hour per session: 8 x 18.5 = 148 renewals + 3 network blips x 8 = 24 =
 /// 172, cap 240 (about 1.4x margin for retries). Per pin: 4 x 18.5 = 74 + 12 = 86, cap 120. At the
 /// 15-minute default it is 5.3 cycles per hour, far below. A blip reconnects all 8 connections at
-/// once, so the per-minute caps are 8. Global hourly cap 960 = 4 sessions at the session cap.
+/// once, so the per-minute caps are 8. Global hourly cap 960: four sessions at
+/// once fit up to 180 per hour each (see FAIR SHARE).
 ///
 /// ASSUMPTIONS: default `RenewalPolicy` only (a renew fraction down to 0.5 is accepted by
 /// `validated()` and would exceed the session cap at 300 s: 8 x 30 + 24 = 264 > 240); successful
@@ -646,12 +665,33 @@ pub async fn present_proof(
 /// and the 0.65 jitter end it is 6.2 cycles per hour; the process-wide cap supports about 4
 /// sessions at the 5-minute maximum load.
 ///
-/// WORST CASE (stated, not prevented): the process-wide window is shared by every session in the
-/// process. Hostile PRIVATE sessions that the viewer is made to watch can consume it, after which
-/// EVERY legitimate private renewal and reconnect in the process is refused; after
-/// `max_budget_wait` those streams fail terminally (`AdmissionRenewalFailed` or `Failed`). The
-/// budget bounds Holochain signer calls from the viewer process; it does NOT protect availability
-/// and can reduce it under attack. See the handoff "Known limitations (release blockers)".
+/// FAIR SHARE of the process-wide window. The caps above are ceilings. Within the process-wide one
+/// every session has a fixed guarantee (`SIGNER_GUARANTEED_*`); signatures above it are BORROWED,
+/// and all sessions together may borrow only what is left once [`SIGNER_FAIR_SESSIONS`] guarantees
+/// are set aside. With `n_i` signatures of session `i` in a window and guarantee `G`, the total is
+/// `sum(min(n_i, G)) + borrowed`, so with at most that many sessions a session below `G` always
+/// finds a free slot, whatever the others do and in whatever order they start. Hostile private
+/// sessions therefore cannot starve the renewals and reconnects of another watched session. The key
+/// is the session id, which the VIEWER chooses: a publisher cannot mint more of them. The rule only
+/// ever refuses a signature the plain ceilings would have allowed, never the reverse.
+///
+/// The guarantee covers one audio+video watch at the 5-minute minimum age (2 x 18.5 + 6 = 43 per
+/// hour). Borrowing covers the documented maximum: eight sessions may all use their whole
+/// per-minute cap at once (8 x 8 = 64), and four sessions may sign 172 per hour each. COST: with five
+/// sessions at that maximum some are refused where the plain ceiling (960) would still have had room.
+///
+/// FALLBACK SHARE of the session window: a relay dialled because the advertised direct path failed
+/// ([`SigningRoute::Fallback`]) may take at most `SIGNER_FALLBACK_*` of the session's signatures, so
+/// a hostile relay always leaves room in the SESSION window for the direct path to recover. It does
+/// spend the session's process-wide guarantee, so a hostile relay together with other hostile
+/// sessions that borrow the whole pool can still make the direct path wait. COST: a viewer whose direct
+/// path never works and that opens more than `SIGNER_FALLBACK_SHORT_CAP` connections to one session
+/// within a minute waits for the rest.
+///
+/// RESIDUAL (stated, not prevented): with more than [`SIGNER_FAIR_SESSIONS`] sessions signing in the
+/// same hour the guarantees are no longer all covered; several connections of ONE session (tabs,
+/// audio and video) share that session's window first come, first served; and the budget is per
+/// process. When it is exhausted a stream waits at most `max_budget_wait` and then fails visibly.
 pub const SIGNER_SHORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 pub const SIGNER_LONG_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 pub const SIGNER_SESSION_SHORT_CAP: usize = 8;
@@ -660,6 +700,26 @@ pub const SIGNER_PIN_SHORT_CAP: usize = 8;
 pub const SIGNER_PIN_LONG_CAP: usize = 120;
 pub const SIGNER_GLOBAL_SHORT_CAP: usize = 64;
 pub const SIGNER_GLOBAL_LONG_CAP: usize = 960;
+/// How many concurrently signing sessions the guarantees cover.
+pub const SIGNER_FAIR_SESSIONS: usize = 8;
+/// The part of the process-wide window each of those sessions can always use.
+pub const SIGNER_GUARANTEED_SHORT: usize = 4;
+pub const SIGNER_GUARANTEED_LONG: usize = 60;
+/// Most of a session's signatures that may go to a relay standing in for a failed direct path: all
+/// but 2 per minute and one guarantee per hour.
+pub const SIGNER_FALLBACK_SHORT_CAP: usize = SIGNER_SESSION_SHORT_CAP - 2;
+pub const SIGNER_FALLBACK_LONG_CAP: usize = SIGNER_SESSION_LONG_CAP - SIGNER_GUARANTEED_LONG;
+
+/// Which path a signature is for. Budget accounting only: it is not part of the proof, and every
+/// route is pinned and verified identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SigningRoute {
+    /// The direct path, or a relay that is the only advertised path.
+    #[default]
+    Primary,
+    /// A relay dialled because an advertised direct path could not be established.
+    Fallback,
+}
 
 /// DEF: minimum spacing between signer calls for one key (a DELAY, never a refusal). A cheap
 /// burst-smoother in front of the budget; it is NOT the bound (the budget is) and not a security
@@ -700,24 +760,30 @@ pub fn signer_budget_wait(err: &anyhow::Error) -> Option<std::time::Duration> {
 struct BudgetLimits {
     session: (usize, usize),
     pin: (usize, usize),
+    fallback: (usize, usize),
     global: (usize, usize),
 }
 
 const PRODUCTION_LIMITS: BudgetLimits = BudgetLimits {
     session: (SIGNER_SESSION_SHORT_CAP, SIGNER_SESSION_LONG_CAP),
     pin: (SIGNER_PIN_SHORT_CAP, SIGNER_PIN_LONG_CAP),
+    fallback: (SIGNER_FALLBACK_SHORT_CAP, SIGNER_FALLBACK_LONG_CAP),
     global: (SIGNER_GLOBAL_SHORT_CAP, SIGNER_GLOBAL_LONG_CAP),
 };
 
 type SlotKey = ([u8; 32], [u8; 16]);
 type Log = std::collections::VecDeque<tokio::time::Instant>;
+type SessionKey = [u8; 16];
 
 struct Slots {
     /// Next allowed signing instant per (pin, session) (spacing).
     next: std::collections::HashMap<SlotKey, tokio::time::Instant>,
     pin: std::collections::HashMap<SlotKey, Log>,
-    session: std::collections::HashMap<[u8; 16], Log>,
-    global: Log,
+    session: std::collections::HashMap<SessionKey, Log>,
+    /// The part of `session` that went to [`SigningRoute::Fallback`].
+    fallback: std::collections::HashMap<SessionKey, Log>,
+    /// Every grant with the session it went to, oldest first.
+    global: std::collections::VecDeque<(tokio::time::Instant, SessionKey)>,
     limits: BudgetLimits,
 }
 
@@ -727,6 +793,7 @@ impl Slots {
             next: Default::default(),
             pin: Default::default(),
             session: Default::default(),
+            fallback: Default::default(),
             global: Default::default(),
             limits,
         }
@@ -746,6 +813,7 @@ pub fn relax_signer_budget_for_tests() {
     slots().lock().unwrap().limits = BudgetLimits {
         session: m,
         pin: m,
+        fallback: m,
         global: m,
     };
 }
@@ -805,43 +873,137 @@ fn wait_for(
     wait
 }
 
+/// How long until `session` may take one more signature from the process-wide window of length
+/// `window`, or `None` if it may now. `grants` are the grants inside that window, oldest first.
+///
+/// Below its `guaranteed` part a session only needs a free slot; above it, it borrows from the pool
+/// that is left once [`SIGNER_FAIR_SESSIONS`] guarantees are set aside. Every term only falls as
+/// grants age out, so the first moment it fits is exact.
+fn global_wait(
+    grants: &[(tokio::time::Instant, SessionKey)],
+    session: SessionKey,
+    cap: usize,
+    guaranteed: usize,
+    window: std::time::Duration,
+    now: tokio::time::Instant,
+) -> Option<std::time::Duration> {
+    let pool = cap.saturating_sub(SIGNER_FAIR_SESSIONS * guaranteed);
+    let mut used: std::collections::HashMap<SessionKey, usize> = std::collections::HashMap::new();
+    for (_, s) in grants {
+        *used.entry(*s).or_default() += 1;
+    }
+    let mut own = used.get(&session).copied().unwrap_or(0);
+    let mut borrowed: usize = used.values().map(|n| n.saturating_sub(guaranteed)).sum();
+    let mut total = grants.len();
+    let fits = |own: usize, borrowed: usize, total: usize| {
+        total < cap && (own < guaranteed || borrowed < pool)
+    };
+    if fits(own, borrowed, total) {
+        return None;
+    }
+    // Let the grants age out one by one until it fits (it does at the latest when none are left).
+    for (at, s) in grants {
+        total -= 1;
+        if let Some(n) = used.get_mut(s) {
+            if *n > guaranteed {
+                borrowed -= 1;
+            }
+            *n -= 1;
+        }
+        if *s == session {
+            own -= 1;
+        }
+        if fits(own, borrowed, total) {
+            return Some(
+                (*at + window).saturating_duration_since(now) + std::time::Duration::from_millis(1),
+            );
+        }
+    }
+    Some(window)
+}
+
+/// The process-wide check over both windows (see [`global_wait`]).
+fn global_budget_wait(
+    s: &mut Slots,
+    session: SessionKey,
+    now: tokio::time::Instant,
+) -> Option<std::time::Duration> {
+    while s
+        .global
+        .front()
+        .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= SIGNER_LONG_WINDOW)
+    {
+        s.global.pop_front();
+    }
+    let caps = s.limits.global;
+    let long: &[_] = s.global.make_contiguous();
+    let first_short =
+        long.partition_point(|(t, _)| now.saturating_duration_since(*t) >= SIGNER_SHORT_WINDOW);
+    let a = global_wait(
+        &long[first_short..],
+        session,
+        caps.0,
+        SIGNER_GUARANTEED_SHORT,
+        SIGNER_SHORT_WINDOW,
+        now,
+    );
+    let b = global_wait(
+        long,
+        session,
+        caps.1,
+        SIGNER_GUARANTEED_LONG,
+        SIGNER_LONG_WINDOW,
+        now,
+    );
+    a.into_iter().chain(b).max()
+}
+
 /// Take one signature from the budget for `key` at `now`, or say how long until one frees up.
-/// All three windows are checked first; a grant is recorded in all three or none.
+/// Every window is checked first; a grant is recorded in all of them or none.
 fn take_budget(
     s: &mut Slots,
     key: SlotKey,
+    route: SigningRoute,
     now: tokio::time::Instant,
 ) -> Result<(), std::time::Duration> {
-    if s.pin.len() > 1024 {
-        s.pin.retain(|_, g| {
-            g.back()
-                .is_some_and(|t| now.duration_since(*t) < SIGNER_LONG_WINDOW)
-        });
+    fn prune<K>(m: &mut std::collections::HashMap<K, Log>, now: tokio::time::Instant) {
+        if m.len() > 1024 {
+            m.retain(|_, g| {
+                g.back()
+                    .is_some_and(|t| now.duration_since(*t) < SIGNER_LONG_WINDOW)
+            });
+        }
     }
-    if s.session.len() > 1024 {
-        s.session.retain(|_, g| {
-            g.back()
-                .is_some_and(|t| now.duration_since(*t) < SIGNER_LONG_WINDOW)
-        });
-    }
+    prune(&mut s.pin, now);
+    prune(&mut s.session, now);
+    prune(&mut s.fallback, now);
     let l = s.limits;
+    let fallback = route == SigningRoute::Fallback;
     let waits = [
         wait_for(s.session.entry(key.1).or_default(), l.session, now),
         wait_for(s.pin.entry(key).or_default(), l.pin, now),
-        wait_for(&mut s.global, l.global, now),
+        if fallback {
+            wait_for(s.fallback.entry(key.1).or_default(), l.fallback, now)
+        } else {
+            None
+        },
+        global_budget_wait(s, key.1, now),
     ];
     if let Some(w) = waits.into_iter().flatten().max() {
         return Err(w);
     }
     s.session.entry(key.1).or_default().push_back(now);
     s.pin.entry(key).or_default().push_back(now);
-    s.global.push_back(now);
+    if fallback {
+        s.fallback.entry(key.1).or_default().push_back(now);
+    }
+    s.global.push_back((now, key.1));
     Ok(())
 }
 
 /// How long until the SESSION-level and process-wide windows have room for one more signature
-/// (`None` = room now). Does NOT take a grant. The per-pin window is not known before dialling,
-/// so a `None` here does not guarantee the signer budget at `present_proof`; a `Some` is a sure
+/// (`None` = room now). Does NOT take a grant. The per-pin and relay-fallback windows depend on the
+/// path and are not known before dialling, so a `None` here does not guarantee the signer budget at `present_proof`; a `Some` is a sure
 /// refusal, so callers use it to avoid dialling a throttled attempt.
 pub fn signer_budget_peek(session_id: SessionId) -> Option<std::time::Duration> {
     let mut s = slots().lock().unwrap();
@@ -852,7 +1014,7 @@ pub fn signer_budget_peek(session_id: SessionId) -> Option<std::time::Duration> 
         l.session,
         now,
     );
-    let b = wait_for(&mut s.global, l.global, now);
+    let b = global_budget_wait(&mut s, *session_id.0.as_bytes(), now);
     a.into_iter().chain(b).max()
 }
 
@@ -861,13 +1023,14 @@ pub fn signer_budget_peek(session_id: SessionId) -> Option<std::time::Duration> 
 async fn signing_slot(
     pin: &TransportIdentity,
     session_id: SessionId,
+    route: SigningRoute,
 ) -> Result<(), SignerBudgetExhausted> {
     let key = (pin.fingerprint, *session_id.0.as_bytes());
     let (now, at) = {
         let mut s = slots().lock().unwrap();
         // `now` is taken INSIDE the lock so the window logs stay sorted across threads.
         let now = tokio::time::Instant::now();
-        take_budget(&mut s, key, now).map_err(SignerBudgetExhausted::new)?;
+        take_budget(&mut s, key, route, now).map_err(SignerBudgetExhausted::new)?;
         if s.next.len() > 1024 {
             s.next
                 .retain(|_, t| *t + std::time::Duration::from_secs(60) > now);
@@ -1284,16 +1447,28 @@ mod tests {
         let mut s = fresh();
         let t0 = tokio::time::Instant::now();
         for _ in 0..8 {
-            take_budget(&mut s, key(1, 1), t0).unwrap();
+            take_budget(&mut s, key(1, 1), SigningRoute::Primary, t0).unwrap();
         }
-        let wait = take_budget(&mut s, key(1, 1), t0).unwrap_err();
+        let wait = take_budget(&mut s, key(1, 1), SigningRoute::Primary, t0).unwrap_err();
         assert!(wait > secs(59) && wait <= secs(61), "{wait:?}");
         // Another session (and pin) has its own budget.
-        take_budget(&mut s, key(2, 2), t0).unwrap();
+        take_budget(&mut s, key(2, 2), SigningRoute::Primary, t0).unwrap();
         tokio::time::advance(secs(59)).await;
-        assert!(take_budget(&mut s, key(1, 1), tokio::time::Instant::now()).is_err());
+        assert!(take_budget(
+            &mut s,
+            key(1, 1),
+            SigningRoute::Primary,
+            tokio::time::Instant::now()
+        )
+        .is_err());
         tokio::time::advance(secs(2)).await;
-        take_budget(&mut s, key(1, 1), tokio::time::Instant::now()).unwrap();
+        take_budget(
+            &mut s,
+            key(1, 1),
+            SigningRoute::Primary,
+            tokio::time::Instant::now(),
+        )
+        .unwrap();
     }
 
     /// H1: a hostile publisher that rotates its certificate (a NEW pin per connection) for the
@@ -1304,7 +1479,7 @@ mod tests {
         let t0 = tokio::time::Instant::now();
         let mut granted = 0;
         for i in 0..40u8 {
-            if take_budget(&mut s, key(i, 7), t0).is_ok() {
+            if take_budget(&mut s, key(i, 7), SigningRoute::Primary, t0).is_ok() {
                 granted += 1;
             }
         }
@@ -1312,11 +1487,11 @@ mod tests {
         // A relay pin and a direct pin of one session share the session budget.
         let mut s = fresh();
         for _ in 0..4 {
-            take_budget(&mut s, key(1, 9), t0).unwrap(); // direct
-            take_budget(&mut s, key(2, 9), t0).unwrap(); // relay
+            take_budget(&mut s, key(1, 9), SigningRoute::Primary, t0).unwrap(); // direct
+            take_budget(&mut s, key(2, 9), SigningRoute::Primary, t0).unwrap(); // relay
         }
-        assert!(take_budget(&mut s, key(1, 9), t0).is_err());
-        assert!(take_budget(&mut s, key(2, 9), t0).is_err());
+        assert!(take_budget(&mut s, key(1, 9), SigningRoute::Primary, t0).is_err());
+        assert!(take_budget(&mut s, key(2, 9), SigningRoute::Primary, t0).is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1324,7 +1499,7 @@ mod tests {
         let mut s = fresh();
         let t0 = tokio::time::Instant::now();
         let granted = (0..200u8)
-            .filter(|i| take_budget(&mut s, key(*i, *i), t0).is_ok())
+            .filter(|i| take_budget(&mut s, key(*i, *i), SigningRoute::Primary, t0).is_ok())
             .count();
         assert_eq!(granted, SIGNER_GLOBAL_SHORT_CAP);
     }
@@ -1336,13 +1511,21 @@ mod tests {
         let mut granted = 0;
         for minute in 0..59u64 {
             for _ in 0..8 {
-                if take_budget(&mut s, key(1, 1), t0 + secs(minute * 61)).is_ok() {
+                if take_budget(
+                    &mut s,
+                    key(1, 1),
+                    SigningRoute::Primary,
+                    t0 + secs(minute * 61),
+                )
+                .is_ok()
+                {
                     granted += 1;
                 }
             }
         }
         assert_eq!(granted, SIGNER_PIN_LONG_CAP, "the hourly pin cap holds");
-        let wait = take_budget(&mut s, key(1, 1), t0 + secs(59 * 61)).unwrap_err();
+        let wait =
+            take_budget(&mut s, key(1, 1), SigningRoute::Primary, t0 + secs(59 * 61)).unwrap_err();
         assert!(wait > std::time::Duration::ZERO);
     }
 
@@ -1382,7 +1565,7 @@ mod tests {
         for (t, pin) in events {
             let now = t0 + secs(t);
             tokio::time::advance(now.saturating_duration_since(tokio::time::Instant::now())).await;
-            take_budget(&mut s, key(pin, 1), now)
+            take_budget(&mut s, key(pin, 1), SigningRoute::Primary, now)
                 .unwrap_or_else(|w| panic!("legitimate use throttled at t={t}s (wait {w:?})"));
         }
     }
@@ -1424,7 +1607,7 @@ mod tests {
                 let now = t0 + secs(t);
                 tokio::time::advance(now.saturating_duration_since(tokio::time::Instant::now()))
                     .await;
-                take_budget(&mut s, key(pin, 1), now)
+                take_budget(&mut s, key(pin, 1), SigningRoute::Primary, now)
                     .unwrap_or_else(|w| panic!("cycle {cycle}: throttled at t={t}s (wait {w:?})"));
             }
             // The worst hour stays well inside the caps (session 240, pin 120).
@@ -1446,11 +1629,183 @@ mod tests {
         let now = tokio::time::Instant::now();
         let mut s = fresh();
         for _ in 0..SIGNER_GLOBAL_LONG_CAP - 1 {
-            s.global.push_back(t0);
+            s.global.push_back((t0, [7; 16]));
         }
-        take_budget(&mut s, key(1, 1), now).expect("one below the cap still fits");
-        let wait = take_budget(&mut s, key(2, 2), now).unwrap_err();
+        take_budget(&mut s, key(1, 1), SigningRoute::Primary, now)
+            .expect("one below the cap still fits");
+        let wait = take_budget(&mut s, key(2, 2), SigningRoute::Primary, now).unwrap_err();
         assert!(wait > secs(1790) && wait <= secs(1801), "{wait:?}");
+    }
+
+    // --- fairness (M1, M2). `now` is a parameter, so these are deterministic and do not sleep. ---
+
+    fn take(
+        s: &mut Slots,
+        pin: u8,
+        session: u8,
+        now: tokio::time::Instant,
+    ) -> Result<(), std::time::Duration> {
+        take_budget(s, key(pin, session), SigningRoute::Primary, now)
+    }
+
+    /// Hostile sessions sign as fast as they are let, session `10 + i` from second `starts[i]` on,
+    /// while session 1 asks for one signature every `victim_every_secs`. Returns how often session 1
+    /// was refused.
+    fn contend(starts: &[u64], victim_every_secs: u64) -> usize {
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        let mut refused = 0;
+        // Three hours: the later ones start with the hostile sessions holding all they can get.
+        for sec in (0..3 * 3600u64).step_by(2) {
+            let now = t0 + std::time::Duration::from_secs(sec);
+            for (h, _) in (10u8..).zip(starts).filter(|(_, start)| sec >= **start) {
+                // Two pins, so the hourly pin cap does not hold a session below its session cap.
+                for pin in 0..2 {
+                    let _ = take(&mut s, pin, h, now);
+                }
+            }
+            if sec % victim_every_secs == 0 {
+                refused += usize::from(take(&mut s, 0, 1, now).is_err());
+            }
+            assert!(s.global.len() <= SIGNER_GLOBAL_LONG_CAP);
+        }
+        refused
+    }
+
+    /// M1: hostile private sessions flooding the process-wide window cannot take the guarantee of a
+    /// legitimate one, however their starts are staggered. 60 s apart is 60 signatures an hour, the
+    /// whole guarantee.
+    #[tokio::test]
+    async fn hostile_sessions_cannot_starve_a_legitimate_one_of_the_process_wide_window() {
+        for starts in [
+            &[0][..],
+            &[0; 4],
+            &[0; 7],
+            &[0, 0, 1800, 1800, 1800, 1800],
+            &[0, 0, 0, 1440, 1440, 1440, 1440],
+            &[0, 600, 1200, 1800, 2400, 3000, 3600],
+        ] {
+            let refused = contend(starts, 60);
+            assert_eq!(refused, 0, "hostile starts {starts:?} starved the victim");
+        }
+    }
+
+    /// Where the protection ends: it covers eight sessions, so a ninth can be starved by eight
+    /// hostile ones. This records the limit the owner is asked to accept; it is not a goal.
+    #[tokio::test]
+    async fn more_than_eight_active_sessions_are_beyond_the_guarantee() {
+        let refused = contend(&[0; 8], 60);
+        assert!(
+            refused > 0,
+            "eight hostile sessions no longer starve a ninth"
+        );
+    }
+
+    /// M1, joining late: a session that has never signed gets its guarantee although seven others
+    /// have taken everything they are allowed to.
+    #[tokio::test]
+    async fn a_new_session_can_join_while_others_flood() {
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        let mut now = t0;
+        for sec in 0..3600u64 {
+            now = t0 + std::time::Duration::from_secs(sec);
+            for h in 10..17 {
+                let _ = take(&mut s, 0, h, now);
+                let _ = take(&mut s, 1, h, now);
+            }
+        }
+        for _ in 0..SIGNER_GUARANTEED_SHORT {
+            take(&mut s, 0, 1, now).expect("the newcomer's guarantee is free");
+        }
+    }
+
+    /// The documented load is not reduced: a busy session (one signature every 21 s, about 172 per
+    /// hour) is never refused because seven quieter sessions exist, four busy ones fit together, and
+    /// eight sessions may reconnect all their connections in the same minute.
+    #[tokio::test]
+    async fn the_guarantees_do_not_reduce_the_documented_load() {
+        for (busy, quiet) in [(1u8, 7u8), (4, 0)] {
+            let mut s = fresh();
+            let t0 = tokio::time::Instant::now();
+            for sec in 0..3 * 3600u64 {
+                let now = t0 + std::time::Duration::from_secs(sec);
+                for b in 0..busy {
+                    if sec % 21 == u64::from(b) {
+                        take(&mut s, (sec / 21 % 2) as u8, b, now)
+                            .unwrap_or_else(|w| panic!("busy {b} of {busy} at {sec}: {w:?}"));
+                    }
+                }
+                for q in 0..quiet {
+                    if sec % 600 == u64::from(q) {
+                        take(&mut s, 0, 100 + q, now).expect("a quiet session");
+                    }
+                }
+            }
+        }
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        for session in 0..SIGNER_FAIR_SESSIONS as u8 {
+            for _ in 0..SIGNER_SESSION_SHORT_CAP {
+                take(&mut s, 0, session, t0).expect("a whole blip");
+            }
+        }
+    }
+
+    /// The reported wait is exact: refused one millisecond earlier, granted at the end of it.
+    #[tokio::test]
+    async fn a_fair_share_refusal_names_the_moment_it_ends() {
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let (now, wait) = 'refused: {
+            for step in 0..3600u64 {
+                let now = t0 + ms(step * 1000);
+                for h in 10..15 {
+                    for pin in 0..2 {
+                        let _ = take(&mut s, pin, h, now);
+                    }
+                }
+                // Only the process-wide rule is refusing session 10 here.
+                if wait_for(
+                    s.session.get_mut(&[10; 16]).unwrap(),
+                    PRODUCTION_LIMITS.session,
+                    now,
+                )
+                .is_none()
+                {
+                    if let Some(w) = global_budget_wait(&mut s, [10; 16], now) {
+                        break 'refused (now, w);
+                    }
+                }
+            }
+            panic!("the flood never reached the fair-share rule");
+        };
+        assert!(global_budget_wait(&mut s, [10; 16], now + wait - ms(2)).is_some());
+        assert!(global_budget_wait(&mut s, [10; 16], now + wait).is_none());
+    }
+
+    /// M2: a hostile relay standing in for a failed direct path cannot use up the session window.
+    #[tokio::test]
+    async fn a_hostile_fallback_relay_always_leaves_room_for_the_direct_path() {
+        let mut s = fresh();
+        let t0 = tokio::time::Instant::now();
+        for sec in 0..2 * 3600u64 {
+            let now = t0 + std::time::Duration::from_secs(sec);
+            // Two advertised relay pins, so the per-pin hourly cap alone would not hold it.
+            for pin in [8, 9] {
+                let _ = take_budget(&mut s, key(pin, 1), SigningRoute::Fallback, now);
+            }
+            if sec % 60 == 0 {
+                take(&mut s, 0, 1, now)
+                    .unwrap_or_else(|w| panic!("direct refused at {sec}: {w:?}"));
+            }
+        }
+        // A relay that is the ONLY path is not a fallback and keeps the whole session window.
+        let mut s = fresh();
+        for _ in 0..SIGNER_SESSION_SHORT_CAP {
+            take(&mut s, 9, 2, t0).unwrap();
+        }
     }
 
     #[test]

@@ -285,6 +285,8 @@ these figures are debug-build numbers.
 
 ## Known limitations (release blockers)
 
+> M1, M2 and M3 were changed after this note; see [PHASE1-STABILISATION.md](../sprint36/PHASE1-STABILISATION.md).
+
 These are DOCUMENTED, not fixed. The signer budget bounds Holochain signer calls from the viewer process; it does NOT protect availability and can reduce it under attack.
 
 - **Sizing assumptions (F4).** The caps assume (1) the DEFAULT `RenewalPolicy` only: `validated()` accepts a renew fraction down to 0.5, which exceeds the session cap at a 300 s age (8 x 30 + 24 = 264 > 240); (2) SUCCESSFUL renewals only: retries after `0x4146` can add up to 8 x 4 x 12 = 384 per hour; (3) the 5-minute minimum age is documentation only, because `MIN_ADMISSION_AGE` is 200 ms in code; (4) at the 15-minute default and the 0.65 end of the jitter the figure is 6.2 cycles per hour per connection; (5) the process-wide cap supports about 4 sessions at the 5-minute maximum load. `renew_fraction` is not clamped in this pass.

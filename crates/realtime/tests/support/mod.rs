@@ -477,10 +477,18 @@ impl Observer {
                 let _ = session.run().await;
             });
             let mut subscriber = subscriber.unwrap();
-            let got = timeout(wait, read_first_control_object(&mut subscriber))
-                .await
-                .ok()
-                .and_then(|r| r.ok());
+            // Say why nothing was read: the tests only see `None`.
+            let got = match timeout(wait, read_first_control_object(&mut subscriber)).await {
+                Ok(Ok(object)) => Some(object),
+                Ok(Err(e)) => {
+                    eprintln!("observer: no control object: {e:#}");
+                    None
+                }
+                Err(_) => {
+                    eprintln!("observer: no control object within {wait:?}");
+                    None
+                }
+            };
             let _ = tx.send(got);
             if let Some((code, reason)) = close {
                 closer.close(code, reason);
