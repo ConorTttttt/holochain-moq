@@ -121,7 +121,7 @@ jobs:
           $Minisign = Join-Path $SodiumDir 'minisign-win64/x86_64/minisign.exe'
 
           $Base = 'https://download.libsodium.org/libsodium/releases'
-          $File = 'libsodium-1.0.22-stable-msvc.zip'
+          $File = 'libsodium-1.0.22-msvc.zip'
           $Archive = Join-Path $SodiumDir $File
           $Signature = "$Archive.minisig"
           Invoke-WebRequest "$Base/$File" -OutFile $Archive
@@ -129,7 +129,7 @@ jobs:
           # Use the same signing key as libsodium-sys-stable v1.24.0.
           $SodiumKey = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
           & $Minisign -Vm $Archive -x $Signature -P $SodiumKey
-          $SodiumSha256 = 'cebf89a1366a4c292aea311bb03cb27714de90d2b104b1e5388e53a179efe744'
+          $SodiumSha256 = '3e03a726fac4bc09cb61d8f29d658ef7a5eca0811de59082130414f7ca2e4279'
           if ((Get-FileHash $Archive -Algorithm SHA256).Hash -ne $SodiumSha256) {
             throw 'Libsodium stable archive changed. Review the new signed artifact before updating the pin.'
           }
