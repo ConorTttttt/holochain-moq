@@ -559,9 +559,7 @@ where
                 } else {
                     "invalid_input"
                 };
-                // Invalid input is quoted back to the caller (an agent key, for example); the
-                // diagnostics record and its log line only keep the kind.
-                let detail = (kind != "invalid_input").then(|| e.message.clone());
+                let detail = (!e.quotes_agent_keys).then(|| e.message.clone());
                 lc.terminal(&op_task, failed, Some(kind), detail);
             }
         }
@@ -583,6 +581,9 @@ where
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    /// The message repeats agent keys the caller sent: for the caller only, never for the
+    /// diagnostics record or a log.
+    quotes_agent_keys: bool,
 }
 
 impl ApiError {
@@ -590,6 +591,15 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
+            quotes_agent_keys: false,
+        }
+    }
+
+    /// A bad request whose message repeats the submitted agent keys.
+    pub fn bad_agent_list(message: impl Into<String>) -> Self {
+        Self {
+            quotes_agent_keys: true,
+            ..Self::bad_request(message)
         }
     }
 
@@ -597,6 +607,7 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -604,6 +615,7 @@ impl ApiError {
         Self {
             status: StatusCode::FORBIDDEN,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -611,6 +623,7 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -618,6 +631,7 @@ impl ApiError {
         Self {
             status: StatusCode::GONE,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -625,6 +639,7 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -632,6 +647,7 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -639,6 +655,7 @@ impl ApiError {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 }

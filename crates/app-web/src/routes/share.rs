@@ -110,7 +110,7 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     let access = match req.access.as_deref() {
         None | Some("public") => AccessConfig::Public,
         Some("allowed") => AccessConfig::allowed(&req.allowed_agents)
-            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?,
+            .map_err(|e| ApiError::bad_agent_list(format!("{e:#}")))?,
         Some(other) => {
             return Err(ApiError::bad_request(format!(
                 "unrecognized access {other:?} (expected \"public\" or \"allowed\")"

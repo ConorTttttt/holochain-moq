@@ -74,7 +74,8 @@ impl RetryPolicy {
     /// Bounded live-watch recovery policy tuned for real network interruptions:
     /// 12 attempts, 250 ms initial delay doubling up to 2 s (~17.75 s backoff
     /// budget). Recovers automatically from 5 s and 10 s interruptions while
-    /// exhausting cleanly before 30 s so dead sessions never poll indefinitely.
+    /// starting no attempt after about 24 s, so dead sessions never poll indefinitely (one
+    /// attempt may itself take up to `ATTEMPT_LIMIT` if a conductor call hangs).
     pub const fn live_recovery() -> Self {
         Self {
             max_attempts: 12,
@@ -181,12 +182,13 @@ pub const ADMISSION_CLOSE_MAX_DELAY: Duration = Duration::from_secs(60);
 pub const HEALTHY_SESSION: Duration = Duration::from_secs(10);
 
 /// Longest wait before redialling when only ONE path's signer window (its certificate, or the relay
-/// fallback share) is exhausted while the session still has budget: another path may work at once.
+/// fallback share) is exhausted while the session still has budget: the direct path may be back.
 const PATH_BUDGET_RETRY: Duration = Duration::from_secs(15);
 
 /// Limit for one connection attempt (admission check, discovery, direct dial, relay dial). Above the
-/// two 10 s dials it may contain; it stops a directory call that never answers.
-const ATTEMPT_LIMIT: Duration = Duration::from_secs(30);
+/// two dials it may contain (10 s connect and 5 s setup each); it stops a directory call that never
+/// answers.
+const ATTEMPT_LIMIT: Duration = Duration::from_secs(40);
 /// An age-expiry close (`0x4145`) is retried with a fresh proof; but if the NEW session is expired
 /// again within this long, the publisher's age is not workable for this viewer and it is terminal
 /// ("retryable once in quick succession"). A normal expiry (a long-lived session) never is.
@@ -197,17 +199,17 @@ pub const EXPIRY_RETRY_FLOOR: Duration = Duration::from_secs(5);
 ///
 /// THE BOUND on signer calls is NOT this gate: it is the signer budget inside
 /// `holochain_moq_realtime::admission::present_proof` (three sliding windows that must all have
-/// room, plus a share of the first for relay fallback: per session id 8 per 60 s and 240 per hour, per (publisher certificate, session) 8 and 120,
-/// process-wide 64 and 960), covering `establish` retries, reconnects and renewals. A publisher
+/// room: per session id 8 per 60 s and 240 per hour, of which a relay fallback may use 6 and 180;
+/// per (publisher certificate, session) 8 and 120; process-wide 64 and 960), covering `establish` retries, reconnects and renewals. A publisher
 /// that rotates its certificate gets no fresh budget (the session window does not depend on it).
 /// When exhausted `present_proof` returns a typed retryable `SignerBudgetExhausted { retry_after }`
 /// WITHOUT calling the signer; `on_session_lost` answers `SessionLoss::Wait`: wait (visible through
 /// `budget_throttle()`), redial, gate untouched, no failed admission counted. A wait longer than
 /// `max_budget_wait` (default 90 s) ends in `ReconnectError::Subscription(SignerBudgetExhausted)`
 /// and the `Failed` state. The session-level budget is also checked BEFORE dialling; the per-pin
-/// and
-/// relay-fallback windows are only known after the dial; a refusal by one of those alone waits at
-/// most [`PATH_BUDGET_RETRY`], so that another path is tried.
+/// and relay-fallback windows are only known after the dial; a refusal by one of those alone waits at
+/// most [`PATH_BUDGET_RETRY`], so a direct path that has recovered is used soon. (Direct is always
+/// dialled first: an exhausted DIRECT pin is therefore met again until `max_budget_wait`.)
 ///
 /// This gate only spaces redials after admission-coded closes. Per-minute figures below are
 /// UNMEASURED ESTIMATES of the gate alone (no test asserts them; the budget makes them moot).
@@ -1289,9 +1291,10 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(26), "{:?}", t0.elapsed());
     }
 
-    /// A directory that never answers ends the attempt instead of hanging the watch.
+    /// A conductor call that never answers (here the admission check; discovery shares the limit)
+    /// ends the attempt instead of hanging the watch.
     #[tokio::test(start_paused = true)]
-    async fn an_attempt_whose_directory_never_answers_is_bounded() {
+    async fn an_attempt_whose_conductor_never_answers_is_bounded() {
         let node = Arc::new(RealtimeNode::new(InMemoryPeerDirectory::new("bob")));
         let hang: Admission = Arc::new(|| Box::pin(std::future::pending()));
         let t0 = tokio::time::Instant::now();
@@ -1316,10 +1319,15 @@ mod tests {
             ),
             "{err:?}"
         );
-        assert!(t0.elapsed() < Duration::from_secs(35), "{:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < ATTEMPT_LIMIT + Duration::from_secs(5),
+            "{:?}",
+            t0.elapsed()
+        );
     }
 
-    /// The hourly window of one path must not fail a stream whose session still has budget.
+    /// The hourly window of one path does not fail the stream at the first refusal while the session
+    /// still has budget: another path is tried, within `max_budget_wait` in total.
     #[tokio::test(start_paused = true)]
     async fn a_path_only_budget_refusal_is_retried_soon() {
         let (mut sub, _c) = subscriber_with_counting_signer();

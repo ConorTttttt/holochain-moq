@@ -655,7 +655,8 @@ pub(crate) async fn present_proof_via(
 /// per connection. Per hour per session: 8 x 18.5 = 148 renewals + 3 network blips x 8 = 24 =
 /// 172, cap 240 (about 1.4x margin for retries). Per pin: 4 x 18.5 = 74 + 12 = 86, cap 120. At the
 /// 15-minute default it is 5.3 cycles per hour, far below. A blip reconnects all 8 connections at
-/// once, so the per-minute caps are 8. Global hourly cap 960 = 4 sessions at the session cap.
+/// once, so the per-minute caps are 8. Global hourly cap 960: four sessions at
+/// once fit up to 180 per hour each (see FAIR SHARE).
 ///
 /// ASSUMPTIONS: default `RenewalPolicy` only (a renew fraction down to 0.5 is accepted by
 /// `validated()` and would exceed the session cap at 300 s: 8 x 30 + 24 = 264 > 240); successful
@@ -676,12 +677,14 @@ pub(crate) async fn present_proof_via(
 ///
 /// The guarantee covers one audio+video watch at the 5-minute minimum age (2 x 18.5 + 6 = 43 per
 /// hour). Borrowing covers the documented maximum: eight sessions may all use their whole
-/// per-minute cap at once (8 x 8 = 64), and four sessions may sign 172 per hour each. COST: a fifth
-/// session at that maximum is refused where the plain ceiling (960) would still have had room.
+/// per-minute cap at once (8 x 8 = 64), and four sessions may sign 172 per hour each. COST: with five
+/// sessions at that maximum some are refused where the plain ceiling (960) would still have had room.
 ///
 /// FALLBACK SHARE of the session window: a relay dialled because the advertised direct path failed
 /// ([`SigningRoute::Fallback`]) may take at most `SIGNER_FALLBACK_*` of the session's signatures, so
-/// a hostile relay always leaves room for the direct path to recover. COST: a viewer whose direct
+/// a hostile relay always leaves room in the SESSION window for the direct path to recover. It does
+/// spend the session's process-wide guarantee, so a hostile relay together with other hostile
+/// sessions that borrow the whole pool can still make the direct path wait. COST: a viewer whose direct
 /// path never works and that opens more than `SIGNER_FALLBACK_SHORT_CAP` connections to one session
 /// within a minute waits for the rest.
 ///

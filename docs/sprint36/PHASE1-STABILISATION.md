@@ -11,12 +11,12 @@ Status words: **Fixed** (code changed, regression test), **Owner decision** (nee
 
 | Finding | Severity | Root cause | Action | Status |
 |---|---|---|---|---|
-| M1: a few hostile private sessions use up the process-wide signer window | Medium | The window was first come, first served | Each session has a guarantee (4 per minute, 60 per hour). Use above it is borrowed from what is left after 8 guarantees. No cap was raised | Fixed for up to 8 sessions |
-| M2: a hostile relay uses up the session window the direct path needs | Medium | Both paths share one window | A relay dialled after a failed direct attempt gets at most 6 of 8 per minute and 180 of 240 per hour. A refusal limited to one path is retried after at most 15 s | Fixed |
+| M1: a few hostile private sessions use up the process-wide signer window | Medium | The window was first come, first served | Each session has a guarantee (4 per minute, 60 per hour). Use above it is borrowed from what is left after 8 guarantees. No cap was raised | Fixed for up to 8 sessions, for the first 60 signatures per hour of each |
+| M2: a hostile relay uses up the session window the direct path needs | Medium | Both paths share one window | A relay dialled after a failed direct attempt gets at most 6 of 8 per minute and 180 of 240 per hour. A refusal limited to one path is retried after at most 15 s | Fixed within the session window (see the residual below) |
 | M3: an old budget deadline fails a later, unrelated loss | Medium | Only the first object of a new session cleared it | A session that lasted 10 s also ends the previous loss. Budget refusals and short sessions keep the deadline | Fixed |
 | A typed admission refusal could be classified as retryable during setup | Medium | Two classifiers disagreed | Both treat it as terminal | Fixed |
 | The session list poll held the app lock across a conductor call, so a slow DHT read stopped live video and audio | High (existed before) | `GET /api/sessions` awaited discovery under the lock both media sockets need | The lock is released before the call | Fixed |
-| A connection attempt had no time limit (a directory call may never answer) | Low | Only the gaps between attempts were bounded | 30 s per attempt, retryable | Fixed |
+| A connection attempt had no time limit (a directory call may never answer) | Low | Only the gaps between attempts were bounded | 40 s per attempt; a hang ends the reconnection visibly | Fixed |
 | The control page could be framed by another site (clickjacking) | Medium (existed before) | No framing headers | `X-Frame-Options: DENY` and `frame-ancestors 'none'` on every response | Fixed |
 | Agent keys in warning logs and diagnostics (R14) | Low | Error texts included them | Removed from peer, bridge and invalid-input texts. `Debug` output of the typed errors still has them | Fixed |
 | An audio socket waited for the app lock before closing | Low | Cancellation not observed while waiting | It now is, as for video | Fixed |
@@ -25,7 +25,8 @@ Status words: **Fixed** (code changed, regression test), **Owner decision** (nee
 | Signing oracle: whoever reaches the conductor admin port can be admitted as the user | Medium | The zome signs any 32-byte challenge; app credentials cover all functions | None. See section 2 | Owner decision |
 | A viewer of ended private session A may be shown public session B of the same publisher, labelled as A | Low | Namespace and track are constants and a public publisher never sees the session id | None. A per-session namespace is a wire convention | Owner decision |
 | More than 8 sessions signing in one hour are not all guaranteed; tabs of one session share its window; budgets are per process | Low | Fixed budgets | Documented in `admission.rs` | Accepted residual |
-| A fifth session at the documented maximum load (172 per hour each) is refused although the 960 ceiling has room | Low | Price of the M1 guarantee | Documented. The documented design load is 4 such sessions | Accepted residual |
+| A hostile relay plus other hostile sessions that borrow the whole pool can still make the direct path wait in the process-wide window | Low | Relay signatures count against the session's guarantee | Documented in `admission.rs` | Accepted residual |
+| With five sessions at the documented maximum load (172 per hour each) some are refused although the 960 ceiling has room | Low | Price of the M1 guarantee | Documented. The documented design load is 4 such sessions | Accepted residual |
 | "Lasted 10 s" is measured until the caller notices the loss and does not prove admission | Low | The viewer gets no admission acknowledgement | Documented. Signature caps hold regardless | Accepted residual |
 | A same-/24 renewer can occupy reserve marks; a second tab can use a renewal exemption | Low | No authenticated predecessor name | `RENEWAL-PREDECESSOR-PROPOSAL.md` | Accepted residual |
 | Any local tab or process can read state and stop a share | Low | Loopback trust model | None | Accepted residual |

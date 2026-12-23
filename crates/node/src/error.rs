@@ -117,7 +117,8 @@ pub enum DirectoryError {
 #[derive(Debug, Error)]
 pub enum NodeError {
     /// One connection attempt did not finish within its limit (a conductor call that never
-    /// answered, for example). Retryable like any other connectivity failure.
+    /// answered, for example). Not a refusal. The limit is longer than the time in which a
+    /// (re)connection starts new attempts, so it normally ends that (re)connection.
     #[error("the connection attempt did not finish within {0:?}")]
     AttemptTimedOut(std::time::Duration),
 

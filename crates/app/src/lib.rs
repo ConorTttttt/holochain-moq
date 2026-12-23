@@ -338,13 +338,13 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
         &self.state
     }
 
-    /// The underlying node, e.g. for direct access to the directory.
     /// The node itself, for a query that must not keep the caller's lock on this `App` while it
     /// waits for the conductor.
     pub fn shared_node(&self) -> Arc<RealtimeNode<D>> {
         self.node.clone()
     }
 
+    /// The underlying node, e.g. for direct access to the directory.
     pub fn node(&self) -> &RealtimeNode<D> {
         &self.node
     }

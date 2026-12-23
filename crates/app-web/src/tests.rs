@@ -3374,7 +3374,7 @@ mod observability {
         let watch_id = newest(&v, OpKind::Watch).id;
 
         wait_terminal(&v, watch_id.clone()).await; // no page polls, no socket: abandoned
-        // The request to leave is recorded right after the terminal event, not with it.
+                                                   // The request to leave is recorded right after the terminal event, not with it.
         poll_event(&v, &watch_id, "watch.leave_requested").await;
         let end = v.handle.lifecycle.snapshot(&watch_id).unwrap();
         assert_eq!(end.terminal, Some("watch.abandoned"));
@@ -6450,4 +6450,16 @@ async fn every_response_forbids_framing() {
             "{path}"
         );
     }
+    // The guard's own refusals pass through the same layer.
+    let refused = r
+        .oneshot(
+            Request::get("/")
+                .header("host", "attacker.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(refused.headers()["x-frame-options"], "DENY");
 }
