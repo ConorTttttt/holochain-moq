@@ -86,7 +86,9 @@ Stream-time (from `recv()`): `0x4144` terminal refusals (`not-allowed`, `invalid
 `0x4147` re-admit once. Signer failure (conductor down) and plain transport loss surface as
 `TransportLost` and ARE retried, which re-calls the zome signer. Local `AdmissionSetupError`
 (identity mismatch, unpinned, self-verify failure) is terminal.
-KNOWN MISMATCH: `crates/node/src/reconnect.rs` currently retries every `NodeError` except
+CLOSED (Phase 1 stabilisation, see [PHASE1-STABILISATION.md](../sprint36/PHASE1-STABILISATION.md)): the reconnect loop treats `AuthRejected`, `UnsupportedPeerVersion` and
+a typed `AdmissionRefused` as terminal. The next paragraph is kept as history.
+KNOWN MISMATCH (historical): `crates/node/src/reconnect.rs` currently retries every `NodeError` except
 `AdmissionRefused`, including `AuthRejected`/`UnsupportedPeerVersion`. Codex must not rely on the
 reconnect loop for terminal classification until that is reconciled (joint review item).
 Do not show transport failures as "access denied".
@@ -196,6 +198,9 @@ classification of those. A joint review is still needed. We did not edit Codex-o
 
 ### 12.3a Known limitations (release blockers)
 
+> Phase 1 stabilisation changed M1, M2 and M3 below without raising any cap. Current behaviour and residual limits are in
+> [PHASE1-STABILISATION.md](../sprint36/PHASE1-STABILISATION.md). The original text is kept as history.
+
 These are DOCUMENTED, not fixed. The signer budget bounds Holochain signer calls from the viewer process; it does NOT protect availability and can reduce it under attack.
 
 - **Sizing assumptions (F4).** The caps assume (1) the DEFAULT `RenewalPolicy` only: `validated()` accepts a renew fraction down to 0.5, which exceeds the session cap at a 300 s age (8 x 30 + 24 = 264 > 240); (2) SUCCESSFUL renewals only: retries after `0x4146` can add up to 8 x 4 x 12 = 384 per hour; (3) the 5-minute minimum age is documentation only, because `MIN_ADMISSION_AGE` is 200 ms in code; (4) at the 15-minute default and the 0.65 end of the jitter the figure is 6.2 cycles per hour per connection; (5) the process-wide cap supports about 4 sessions at the 5-minute maximum load. `renew_fraction` is not clamped in this pass.
@@ -226,7 +231,7 @@ IPv6 beyond unit tests, browser and physical QA, real-QUIC reconnect-gate test t
 
 - **No predecessor eviction.** The server never closes another connection when a replacement registers. Section 12.3's "server-side break" and the 30 s grace no longer exist. Teardown of the replaced connection is application-owned: `RenewingSubscription` drops the old connection after the swap; every session still ends at its `0x4145` admission age and by `set_policy`. Two independent tabs never close one another. A second tab near the reserve line can consume a renewal exemption and have its own renewal refused (retryable `0x4146`); it never causes a close.
 - **Signer budget (replaces the single 8/60 s per (pin, session) rule).** Three windows checked before every signer call: per session id 8 per 60 s and 240 per hour; per (pin, session) 8 per 60 s and 120 per hour; process-wide 64 per 60 s and 960 per hour. An exhausted budget returns `SignerBudgetExhausted{retry_after}` without calling the signer, is retryable, and honours cancel. `ReconnectingSubscriber::with_max_budget_wait` (default 90 s, 65 to 300 s) bounds waiting per loss; `budget_throttle()` exposes the waiting state. These bound signer calls from the viewer process; they do not protect availability (see 12.3a and `NF-H-TRANSPORT-NOTES.md`). Supported minimum admission age for production is 5 minutes (documentation only; the code floor is 200 ms for tests).
-- **Reconnect gate** (`crates/node/src/reconnect.rs`, shared): any session that presented a proof and ended in under 10 s backs off exponentially (1 s to 60 s) whatever the close code; `0x4146`/`0x4147` never terminal; `0x4145` recurring within 5 s of a new session is terminal; `ReceiveLimitExceeded` is terminal; `shutdown()` clears waits. Codex still owns classification of `AuthRejected` and `UnsupportedPeerVersion`, which the loop still retries.
+- **Reconnect gate** (`crates/node/src/reconnect.rs`, shared): any session that presented a proof and ended in under 10 s backs off exponentially (1 s to 60 s) whatever the close code; `0x4146`/`0x4147` never terminal; `0x4145` recurring within 5 s of a new session is terminal; `ReceiveLimitExceeded` is terminal; `shutdown()` clears waits. `AuthRejected` and `UnsupportedPeerVersion` are terminal as of the consolidated integration (this note previously said they were retried).
 - **Reserve renewals** are capped at 2 per source and count against the /24 or /48 aggregate; a mark releases only when a same-source permit drops.
 - **Audio and video.** Use ONE `AccessControl` for two publications (works today, tested) or, preferably after approval, one publication with a second audio track on one admitted connection: `AUDIOVISUAL-PUBLICATION-ARCHITECTURE.md`. Do not rely on two endpoints per agent in the directory: it returns one live endpoint per agent.
 - **Real-conductor evidence:** `REAL-CONDUCTOR-RESULTS.md` (RC-1..RC-11 passed or recorded expected exposures at `b237c49`). Do not claim invitation privacy.
