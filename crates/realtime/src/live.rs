@@ -32,7 +32,9 @@
 //!   objects are dropped, not queued (order stays monotonic, gaps are
 //!   possible);
 //! * the publisher never waits on any subscriber, and holds one object of
-//!   history however long the publication lives.
+//!   history however long the publication lives, plus what the limits in
+//!   `viewer_track` allow each slow viewer. A viewer that takes
+//!   nothing, or far too little, is disconnected (retryable).
 //!
 //! (`MoqPublishNode`, by contrast, puts every object in one subgroup that
 //! moq-transport caches in full - the Phase 1 hello-stream ordering model.)
@@ -45,6 +47,7 @@ use crate::{
     recovery::{decode_request, KeyframeRequests, CONTROL_NAMESPACE, CONTROL_TRACK},
     stats::{PublicationStats, PublishCounters},
     transport::Publication,
+    viewer_track::{self, ViewerCounters, ViewerLimits},
 };
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -104,6 +107,7 @@ pub struct MoqLivePublication {
     accepted_total: Arc<AtomicU64>,
     transport: TransportCountersHandle,
     counters: Arc<PublishCounters>,
+    viewers: Arc<ViewerCounters>,
     keyframe_requests: KeyframeRequests,
     access: Option<AccessControl>,
     accept_task: JoinHandle<()>,
@@ -249,7 +253,12 @@ impl MoqLivePublication {
         let scope = NEXT_SCOPE.fetch_add(1, Ordering::SeqCst);
         let transport = server.counters_handle();
         let (control, mut control_rx) = oneshot::channel::<oneshot::Sender<()>>();
-        let accept_reader = tracks_reader.clone();
+        let live_track = tracks_reader
+            .clone()
+            .get_track_reader(&TrackNamespace::from_utf8_path(namespace), track)
+            .context("the new track is missing")?;
+        let viewers = Arc::new(ViewerCounters::default());
+        let task_viewers = viewers.clone();
         let hub = keyframe_requests.clone();
         let accept_sessions = sessions.clone();
         let task_accepted = accepted_total.clone();
@@ -304,7 +313,8 @@ impl MoqLivePublication {
                             deadline,
                             closer,
                             permit,
-                            reader: accept_reader.clone(),
+                            live_track: live_track.clone(),
+                            viewers: task_viewers.clone(),
                             hub: hub.clone(),
                             access: task_access.clone(),
                         };
@@ -342,6 +352,7 @@ impl MoqLivePublication {
             accepted_total,
             transport,
             counters: Arc::new(PublishCounters::default()),
+            viewers,
             keyframe_requests,
             access,
             accept_task,
@@ -373,6 +384,7 @@ impl MoqLivePublication {
             accepted_total: self.accepted_total.clone(),
             transport: self.transport.clone(),
             counters: self.counters.clone(),
+            viewers: self.viewers.clone(),
         }
     }
 
@@ -415,6 +427,7 @@ impl MoqLivePublication {
             accepted_total: _,
             transport: _,
             counters: _,
+            viewers: _,
             keyframe_requests: _,
             access: _,
             accept_task,
@@ -471,6 +484,7 @@ pub struct LiveStats {
     accepted_total: Arc<AtomicU64>,
     transport: TransportCountersHandle,
     counters: Arc<PublishCounters>,
+    viewers: Arc<ViewerCounters>,
 }
 
 impl LiveStats {
@@ -500,6 +514,17 @@ impl LiveStats {
     /// Bytes of those objects as written to MoQ (cumulative).
     pub fn bytes_published(&self) -> u64 {
         self.counters.bytes()
+    }
+
+    /// Groups that were not handed to a viewer because too much was already waiting for it, summed
+    /// over all viewers (cumulative).
+    pub fn groups_skipped(&self) -> u64 {
+        self.viewers.groups_skipped.load(Ordering::Relaxed)
+    }
+
+    /// Connections closed because the viewer did not take the stream (cumulative).
+    pub fn stalled_viewers(&self) -> u64 {
+        self.viewers.stalled.load(Ordering::Relaxed)
     }
 
     /// All publication statistics together.
@@ -602,7 +627,8 @@ struct SessionCtx {
     deadline: tokio::time::Instant,
     closer: quic_transport::SessionCloser,
     permit: quic_transport::PreAdmissionPermit,
-    reader: TracksReader,
+    live_track: TrackReader,
+    viewers: Arc<ViewerCounters>,
     hub: KeyframeRequests,
     access: Option<AccessControl>,
 }
@@ -637,7 +663,8 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
         deadline,
         closer,
         permit,
-        reader,
+        live_track,
+        viewers,
         hub,
         access,
     } = ctx;
@@ -803,6 +830,30 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
         );
         closer.raise_receive_limits();
 
+        // This viewer's own track, so that it cannot make the publisher keep more than its limits.
+        let (mut viewer_tracks, _, reader) = serve::Tracks {
+            namespace: live_track.namespace.clone(),
+        }
+        .produce();
+        let viewer_track = viewer_tracks
+            .create(live_track.name.clone())
+            .context("failed to create the viewer's track")?
+            .subgroups()
+            .context("the viewer's track is already claimed")?;
+        let copy_to_viewer = async move {
+            let TrackReaderMode::Subgroups(source) = live_track.mode().await? else {
+                bail!("the live track has no groups");
+            };
+            let ended =
+                viewer_track::run(source, viewer_track, ViewerLimits::default(), &viewers).await?;
+            if ended == viewer_track::Ended::Source {
+                // The viewer is told by the end of its track.
+                drop(viewer_tracks);
+                std::future::pending::<()>().await;
+            }
+            Ok(ended)
+        };
+
         let expiry = async {
             match admission_age {
                 Some(age) => tokio::time::sleep(age).await,
@@ -816,6 +867,16 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
             _ = expiry => {
                 refuse(&closer, &waiter, Refusal::Expired).await;
                 bail!("maximum admission age elapsed");
+            }
+            // Must stay `biased` and ahead of `publish_namespace`: when the copy yields after a
+            // hand-over, that branch picks the group up before the copy can replace it.
+            res = copy_to_viewer => {
+                if res? == viewer_track::Ended::Stalled {
+                    // Retryable: the viewer may come back, but not with what it left waiting.
+                    refuse(&closer, &waiter, Refusal::Overload).await;
+                    bail!("the viewer did not take the stream");
+                }
+                unreachable!("only a stall ends the copy");
             }
             res = publisher.publish_namespace(reader) => res.context("failed to serve namespace"),
             // Never ends the session: a subscriber without recovery is fine.

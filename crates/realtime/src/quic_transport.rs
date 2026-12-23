@@ -1332,14 +1332,19 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Server transport config: pre-admission stream limits and EXPLICIT receive windows (quinn's
-/// defaults are 1.25 MB per stream and an unbounded connection window).
+/// Bytes one connection may have written but not yet acknowledged. quinn keeps a copy of them for
+/// EACH viewer, and its default allows 10 MB. 1 MiB still carries 80 Mbit/s at 100 ms round trip.
+pub const SERVER_SEND_WINDOW: u64 = 1024 * 1024;
+
+/// Server transport config: pre-admission stream limits, EXPLICIT receive windows (quinn's
+/// defaults are 1.25 MB per stream and an unbounded connection window) and send window.
 pub(crate) fn server_transport_config(limits: &PreAdmissionLimits) -> quinn::TransportConfig {
     let mut t = transport_config();
     t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(limits.preadmission_bidi_streams));
     t.max_concurrent_uni_streams(quinn::VarInt::from_u32(limits.preadmission_uni_streams));
     t.stream_receive_window(quinn::VarInt::from_u32(limits.stream_receive_window));
     t.receive_window(quinn::VarInt::from_u32(limits.receive_window));
+    t.send_window(SERVER_SEND_WINDOW);
     t
 }
 
@@ -2645,6 +2650,68 @@ mod tests {
         // The client keeps quinn's media-friendly defaults (it receives the media).
         let cdbg = format!("{:?}", transport_config());
         assert!(!cdbg.contains(" receive_window: 262144,"), "{cdbg}");
+    }
+
+    /// A viewer that offers huge windows and then stops acknowledging: what the publisher copies
+    /// into the send buffer for it stays within [`SERVER_SEND_WINDOW`].
+    #[tokio::test]
+    async fn a_silent_viewer_cannot_fill_more_than_the_send_window() {
+        let (c, k, _id) = fixture("swnd");
+        let mut server =
+            ServerEndpoint::bind(loopback(), &c, &k, PreAdmissionLimits::default()).unwrap();
+        // UDP forwarder that can stop carrying the client's packets.
+        let front = Arc::new(tokio::net::UdpSocket::bind(loopback()).await.unwrap());
+        let back = Arc::new(tokio::net::UdpSocket::bind(loopback()).await.unwrap());
+        back.connect(server.local_addr()).await.unwrap();
+        let via = front.local_addr().unwrap();
+        let mute = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let m = mute.clone();
+        tokio::spawn(async move {
+            let (mut up, mut down) = (vec![0u8; 65536], vec![0u8; 65536]);
+            let mut client = None;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = front.recv_from(&mut up) => {
+                        client = Some(from);
+                        if !m.load(Ordering::SeqCst) {
+                            let _ = back.send(&up[..n]).await;
+                        }
+                    }
+                    Ok(n) = back.recv(&mut down) => {
+                        if let Some(to) = client {
+                            let _ = front.send_to(&down[..n], to).await;
+                        }
+                    }
+                }
+            }
+        });
+        let mut cfg = raw_cfg(
+            Arc::new(insecure::AcceptAnyCert(provider())),
+            moq_transport::setup::ALPN,
+        );
+        let mut t = transport_config();
+        t.stream_receive_window(quinn::VarInt::from_u32(1 << 28));
+        t.receive_window(quinn::VarInt::from_u32(1 << 28));
+        cfg.transport_config(Arc::new(t));
+        let ep = quinn::Endpoint::client(loopback()).unwrap();
+        let (conn, acc) = tokio::join!(
+            ep.connect_with(cfg, via, "127.0.0.1").unwrap(),
+            server.accept()
+        );
+        let (_conn, acc) = (conn.unwrap(), acc.unwrap());
+
+        let session = acc.session.clone();
+        let mut stream = session.open_uni().await.unwrap();
+        mute.store(true, Ordering::SeqCst);
+        let chunk = [0u8; 16 * 1024];
+        let mut written = 0u64;
+        while let Ok(res) =
+            tokio::time::timeout(Duration::from_millis(500), stream.write(&chunk)).await
+        {
+            written += res.unwrap() as u64;
+            assert!(written <= 2 * SERVER_SEND_WINDOW, "{written} bytes buffered");
+        }
+        assert!(written >= SERVER_SEND_WINDOW / 2, "{written} bytes buffered");
     }
 
     #[tokio::test]

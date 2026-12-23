@@ -19,6 +19,7 @@ pub mod renewal;
 pub mod stats;
 pub mod subscribe;
 pub mod transport;
+mod viewer_track;
 
 pub use access::{
     AccessControl, AccessPolicy, Closer, RegisteredSession, SessionKind, DEFAULT_MAX_ADMISSION_AGE,
