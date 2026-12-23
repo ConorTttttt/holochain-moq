@@ -194,12 +194,27 @@ impl<D: PeerDirectory> RealtimeNode<D> {
         namespace: &str,
         proof: AdmissionProof,
     ) -> Result<MoqSubscribeNode, NodeError> {
+        self.connect_to_path_as(agent, path, namespace, proof, false)
+            .await
+    }
+
+    async fn connect_to_path_as(
+        &self,
+        agent: &AgentPubKeyB64,
+        path: &TransportPath,
+        namespace: &str,
+        proof: AdmissionProof,
+        relay_fallback: bool,
+    ) -> Result<MoqSubscribeNode, NodeError> {
         let mut subscriber = MoqSubscribeNode::for_path(path, namespace).map_err(|source| {
             NodeError::ConnectionFailed {
                 agent: agent.clone(),
                 source,
             }
         })?;
+        if relay_fallback {
+            subscriber = subscriber.as_relay_fallback();
+        }
         if let Some((session_id, identity)) = proof {
             subscriber = subscriber.with_admission_proof(session_id, identity);
         }
@@ -215,13 +230,15 @@ impl<D: PeerDirectory> RealtimeNode<D> {
 
     /// Dial one advertised endpoint. Every failure to establish the connection -
     /// including an undialable address and a certificate that does not match the
-    /// pinned identity - is `NodeError::ConnectionFailed`.
+    /// pinned identity - is `NodeError::ConnectionFailed`. `relay_fallback`: a relay standing in
+    /// for a direct path that just failed (it gets only part of the signer budget).
     async fn dial(
         &self,
         agent: &AgentPubKeyB64,
         endpoint: &Endpoint,
         namespace: &str,
         proof: AdmissionProof,
+        relay_fallback: bool,
     ) -> Result<(MoqSubscribeNode, TransportPath), NodeError> {
         let path = transport_path(endpoint).map_err(|e| match e {
             SelectError::InvalidAddress { source, .. } => NodeError::ConnectionFailed {
@@ -231,7 +248,7 @@ impl<D: PeerDirectory> RealtimeNode<D> {
             other => NodeError::EndpointSelection(other),
         })?;
         let node = self
-            .connect_to_path_with_proof(agent, &path, namespace, proof)
+            .connect_to_path_as(agent, &path, namespace, proof, relay_fallback)
             .await?;
         Ok((node, path))
     }
@@ -303,7 +320,10 @@ impl<D: PeerDirectory> RealtimeNode<D> {
 
         if let Ok(direct) = select_endpoint(&endpoints, EndpointKind::Direct) {
             attempted.push(PathKind::Direct);
-            match self.dial(agent, direct, namespace, proof.clone()).await {
+            match self
+                .dial(agent, direct, namespace, proof.clone(), false)
+                .await
+            {
                 Ok((node, path)) => {
                     return Ok(PathConnection {
                         node,
@@ -330,7 +350,8 @@ impl<D: PeerDirectory> RealtimeNode<D> {
         match select_endpoint(&endpoints, EndpointKind::Relay) {
             Ok(relay) => {
                 attempted.push(PathKind::Relay);
-                let (node, path) = match self.dial(agent, relay, namespace, proof).await {
+                let fallback = direct_failure.is_some();
+                let (node, path) = match self.dial(agent, relay, namespace, proof, fallback).await {
                     Ok(connected) => connected,
                     Err(relay_error) => {
                         return Err(prefer_direct_error(direct_failure, relay_error));

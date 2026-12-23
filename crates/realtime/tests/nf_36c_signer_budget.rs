@@ -1,5 +1,5 @@
 //! Enforced signer bounds. This binary runs with the PRODUCTION signer budget (per session 8 per
-//! 60 s and 120 per hour, per (pin, session) 8 and 60, process-wide 64 and 600): it never calls
+//! 60 s and 240 per hour, per (pin, session) 8 and 120, process-wide 64 and 960): it never calls
 //! `support::keypair` (which lifts the budget for the other suites). The tests are SERIALISED by
 //! `LOCK` and each starts from a clean budget history, so they cannot clobber each other.
 //!
@@ -160,6 +160,43 @@ async fn a_publisher_rotating_its_certificate_per_connection_gets_no_fresh_budge
         "at most the session budget, despite 30 pins"
     );
     assert_eq!(throttled, 22);
+}
+
+/// M2: a hostile relay dialled as the fallback for a failed direct path gets at most half of the
+/// session's signatures, so the direct path can still be admitted within the same minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_fallback_relay_cannot_block_the_direct_path() {
+    let _g = LOCK.lock().await;
+    reset_signer_budget_for_tests();
+    let (_ak, alice) = keypair_strict(1);
+    let (bk, bob) = keypair_strict(2);
+    let session = sid();
+    let (id, calls) = counting_identity(bk, bob.clone());
+    let relay = HostilePublisher::spawn(HostileEnd::Close(0, ""));
+    for _ in 0..12 {
+        let mut node = viewer(relay.addr, relay.identity, session, id.clone()).as_relay_fallback();
+        node.connect().await.unwrap();
+        let mut sub = node.subscribe("t").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), sub.recv())
+            .await
+            .unwrap()
+            .expect_err("never serves media");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        holochain_moq_realtime::admission::SIGNER_FALLBACK_SHORT_CAP
+    );
+
+    let direct = publisher(session, &alice, &bob, Duration::from_secs(60));
+    let mut node = viewer(direct.addr, direct.pin, session, id);
+    node.connect().await.unwrap();
+    let mut sub = node.subscribe("t").await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(8), sub.recv())
+        .await
+        .unwrap()
+        .expect("the direct path is admitted");
+    assert!(first.is_some());
+    direct.task.abort();
 }
 
 /// L4: cancellation really wins over a WAIT. Two connections of one (pin, session): the second's
