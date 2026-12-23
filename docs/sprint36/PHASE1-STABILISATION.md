@@ -44,7 +44,7 @@ and `0x4144` is terminal.
 | Several hostile sessions starve a good one | Between watched sessions | Fixed guarantee per session | More than 8 sessions; budget per process | Accept, revisit before many-session viewers |
 | Hostile relay drains the direct path | Between paths of one session | Fallback share | The relay may still cost 6 signatures a minute | Accept |
 | Proof forwarded or replayed to another publisher | TLS channel | Exporter and certificate binding, role, session id | None known | Keep tests |
-| Local process uses the conductor admin port to sign | Host user account | Loopback bind, origin check, domain-separated context | Full impersonation of that agent on a shared host | Owner decision: limit the app credential to the functions it uses (helps against a stolen credential only), dedicated OS user |
+| Local process uses the conductor admin port to sign | Host user account | Loopback bind, origin check, domain-separated context | Full impersonation of that agent on a shared host | Owner decision: split the app credential (helps against a stolen credential only), dedicated OS user |
 | Passive network member reads the allowlist | DHT | None. **Private means access-controlled, not hidden** | Invitees, publisher, times, addresses and certificate fingerprints are visible and permanent | Owner decision |
 | Web page drives the local control page | Browser origin | Host and Origin guard, no framing, per-watch bearer token | A browser extension or local process | Accept |
 | Revoked or expired viewer keeps receiving | Publisher registry | Policy re-check under lock at registration, close on revocation, maximum admission age (15 min) | Objects already queued, for up to 50 ms | Accept |
@@ -89,18 +89,71 @@ Local host: 4 cores, no IPv6. "Load N" means N busy loops beside the test. Count
 | Failure | Class | Evidence | Result |
 |---|---|---|---|
 | Publisher process aborts when a viewer redials during shutdown | **Production defect**, not a regression of #27 | 2/111 runs of the screenshare suite ended in SIGABRT; a deterministic test aborts on the old code every time | Fixed; 0/147 afterwards |
-| Audio quality below target under load (`audio_transport`) | Test defect plus host overload | Load 8: 15/15 before. The score counted concealment frames as received audio. Received audio alone was 20 to 24 dB | Score uses received frames, same thresholds, minimum of received frames added. Idle 0/10, load 4 0/8, load 8 1/8 (62 of 700 packets really skipped). **Not immune to overload** |
+| Audio quality below target under load (`audio_transport`) | Test defect plus host overload | Load 8: 15/15 before. The score counted concealment frames as received audio | Score uses received frames, same thresholds. At least 600 of 700 must be received and 300 scored. Final test: idle 0/10, load 4 0/8, load 8 0/8. An earlier version failed 1/8 at load 8 (62 packets really skipped), so it is **not immune to overload** |
 | Audio concealment-cap case ends in a lost transport | **Unresolved** | Not reproduced in any of the runs above | Watch. Likely the fixed 300 ms linger plus 500 ms drain under starvation |
-| Fast viewer asks for a keyframe during slow-viewer overload (`recovery_transport`) | **Unresolved** | Not reproduced: idle 0/25, load 4 0/8, load 8 0/8 | Watch |
-| Publisher memory grows over 400 000 objects (`retention`) | **Unresolved** | Not reproduced: idle 0/20, load 4 0/4, load 8 0/4, original 20 MiB limit | Watch |
+| Fast viewer asks for a keyframe during slow-viewer overload (`recovery_transport`) | **Unresolved** | Not reproduced: idle 0/25, load 4 0/8, load 8 0/8. The fast viewer has the same 256-object queue as the slow one, so a starved host can overflow it too; then asking for a keyframe is correct behaviour. Whether that happened is not recorded | Watch |
+| Publisher memory grows over 400 000 objects (`retention`, once by 249 MiB) | **Production defect confirmed** (existed before); that it caused this failure is likely, not shown | The test itself: idle 0/20, load 4 0/4, load 8 0/4. See "Publisher memory" below | **Open**, owner decision |
 | SVT packet handoff took 630 ms | **Not tested** | These tests skip here: `libSvtAv1Enc.so.2` is missing | Needs a host with the library |
 | Sharer restart test cannot rebind its address (hosted run 51213411252) | Test defect | The port is held for QUIC's closing period: 3090 ms measured once, about 110 ms otherwise. The test allowed 2 s | The test waits up to 6 s and reports the bind error. A real user who restarts a share on the same fixed port at once can meet the same delay |
 | `an_abandoned_watch_records_why` | Test defect (existed before) | 1/25 idle. Fails every time when the gap between two log events is widened | Waits for the second event; 0/60 |
 | `nf_h35_fixes`: two cases fail locally | Environment | They bind `[::]:0`; this host has no IPv6 | Unchanged; evidence comes from hosted CI |
-| `dna_sweettest` process ends in SIGSEGV after its 12 tests passed (hosted run 51222584271, `ad4f173`) | **Unresolved** | Happens at process exit, after conductor shutdown. The same workflow passed on `bc7a25a` and `a6ddaf6`; its DNA tests do not use the changed QUIC or signer code. The eight binaries after it did not run | Open, not claimed as environmental |
-| `social_dna_persists_across_conductor_restart`: `get_links response channel dropped` (same run) | **Unresolved** | A Holochain host-call timeout inside the test conductor; five other tests in the file passed | Open; matches the known social restart timeout |
-| `v2_viewer_vs_v1_publisher_shows_upgrade_hint`: proof not seen by the fake publisher | **Unresolved** | One failure in a full local workspace run. Then 0/140 alone and 0/5 in the full file on this branch, and the same on `a6ddaf6`, idle and at load 8 | Watch |
-| Social restart timeout, directory discovery, screenshare E2E crash | **Unresolved** | Not reproduced or not run locally | Watch. The crash above ends in SIGABRT; no link to the earlier SIGSEGV is shown |
+| `dna_sweettest` process ends in SIGSEGV after its tests passed (hosted 47581674345 on `a1c50dc`, 51222584271 on `ad4f173`) | **Unresolved**; unsafe exit of the test conductor suspected | See "Crash at exit" below | Open |
+| `social_dna_persists_across_conductor_restart`: `get_links response channel dropped` (hosted 47670469629, 51222584271) | **Root cause found**: defect in kitsune2, set off by the test helper | See "Restart failure" below | Test fixed, 5/5 locally (2/2 complete runs failed before). **The kitsune2 defect remains** |
+| `v2_viewer_vs_v1_publisher_shows_upgrade_hint`: proof not seen by the fake publisher | **Unresolved** | One failure in a full local workspace run, then 0/140 alone. The refusal itself was right; the fake publisher read no proof and hid the reason. Whole file again: idle 0/4, load 4 0/6, load 8 0/6 | Watch. The fake publisher now prints the reason |
+| Directory discovery, screenshare E2E crash | **Unresolved** | Not reproduced. The SIGABRT above shows no link to the SIGSEGV at exit | Watch |
+
+### Restart failure
+
+A traced local failure shows the chain. The request of the restarted node arrives at its peer. The peer has no access decision for the
+node's new address, treats it as blocked, drops the request, and the caller gives up after the 60 s request timeout.
+
+The decision is missing because kitsune2 0.5.1 keeps an index of agents by address and overwrites it with **whichever record is written
+last, not the newest** (`core_known_peers.rs`). `exchange_peer_info` in Holochain's test kit inserts the records from before and after the
+restart together, in random order. A small program against the locked version confirms it: order old, new is granted; new, old is not.
+That explains why it failed at random. The hosted logs have the same error and duration but not the trace, so the match there is inferred.
+
+The test now hands over only the current records; its checks and time limits are unchanged. **Product risk:** the same could happen if a
+stale and a current record of one agent arrive together or at the same time from the network. That was not observed. Such a peer stays
+blocked until a newer record arrives. kitsune2 0.5.4 has the same code, so an upgrade does not help; it should be reported upstream.
+
+### Publisher memory
+
+`moq-transport` 0.16.2 starts one task for every group a session sees and puts no limit on them (`serve_subgroups`). A task that cannot open
+a stream keeps its group. A viewer that gives the publisher no new streams therefore makes it hold the whole stream from then on.
+Live objects were counted exactly with a temporary test; process memory hides part of it. One object of 4,000 bytes per group, evenly
+paced at about 300 groups per second:
+
+| Viewer | Groups sent | Objects still held |
+|---|---|---|
+| Reads normally | 4,000 | 1 |
+| Connected, accepts no more streams | 8,000 | **7,901** |
+
+That is the full media rate: a 5 Mbit/s stream would cost about 2 GB an hour for each such viewer (calculated, not measured). When groups
+are sent in bursts, as the `retention` test does, a session skips most of them: 1 held for a normal viewer, 4,791 and 28,125 of 100,000
+for a frozen one in two runs. That test can therefore fail when its viewer is starved, but only sometimes.
+
+- The memory is released when the connection closes. By configuration a frozen viewer is closed after 10 s without a sign of life.
+- A connected one is not closed on a public stream. A private session ends at its admission age (15 minutes by default).
+- By reading, an honest viewer on a link slower than the stream takes the same path. This was not measured.
+- By reading, unsubscribing without closing the connection does not release what is already waiting.
+
+**High** for streams that untrusted viewers can reach and a release blocker there; Medium for isolated tests. It existed before this branch.
+Not fixed here: the publisher needs a limit and a policy for viewers that fall behind, or a changed `moq-transport` (protected lock
+file). See decision 8.
+
+### Crash at exit
+
+Both crashes came after `test result: ok`, on the two slowest of 11 compared hosted runs (`dna_sweettest` took 1276 s and 1314 s, 613 to
+929 s elsewhere) with identical test programs. One is from 5 December, so this kind of crash existed before this branch.
+
+By reading: dropping a `SweetConductor` only starts its shutdown and nobody waits for it, and the SQLite worker threads are never joined.
+A process can therefore exit while they still work, and OpenSSL, which SQLCipher uses, frees its state at exit. That would fit a slow
+host. It is **not proven**: there is no core file. An experiment kept
+`dna_sweettest` alive for 8 s after its exit handlers, where OpenSSL cleans up. All 12 tests passed and it did not crash, but **392 SQLite
+threads were still alive** then, all idle. A crash would need one of them to be working at that moment, which was not reproduced. The production conductor is a separate process, so
+this path is only in the tests; whether a real conductor can crash the same way at shutdown was not examined.
+
+### Notes
 
 The abort needs a dial that quinn has received but the accept loop has not taken at the moment the server stops. Sessions that finished
 their handshake but were never taken can also keep the port open for up to 5 s after a stop. That is unchanged. A dial caught in quinn's
@@ -112,11 +165,12 @@ directory mismatch errors can still reach local diagnostics; only the errors for
 | Gate | Status |
 |---|---|
 | Protected paths, DNA hashes, supply-chain pins, workflow policy | PASS |
-| Independent reviews A to D: no open Critical or High finding | PASS (code reading by separate review agents, not by people) |
-| Linux workspace and frontend in hosted CI (`ad4f173`, run 51222587395) | PASS |
-| Browser QA in hosted CI (`ad4f173`, run 51222580662) | PASS |
-| Holochain E2E in hosted CI | **FAIL** on `ad4f173` (run 51222584271, two unresolved failures above); passed on `bc7a25a` (run 51213407780) |
-| Windows native build and tests | **BLOCKED**: upstream replaced `libsodium-1.0.22-stable-msvc.zip` (signed 2026-12-21). The signature verifies, the reviewed SHA-256 pin does not match. The owner must review the new archive and update the pin |
+| Independent reviews: no open Critical or High finding | PASS. Code reading by separate review agents, not by people. The last one covered everything after the earlier reviews, in two passes. Its Medium findings (a credential plan that could have cut off a second instance, and a memory measurement that understated the growth) and Low findings were corrected; those last text corrections were not reviewed again |
+| Linux workspace and frontend in hosted CI | PASS (`4863505`, run 51373843452) |
+| Browser QA in hosted CI | PASS (`4863505`, run 51373843538) |
+| Holochain E2E in hosted CI | The result for the final revision is in the pull request. Failed on `ad4f173` (run 51222584271, both failures explained in section 5 as far as known); passed on `bc7a25a` and `de1b472` (run 51230961147). A pass does not close either finding |
+| Windows native build and tests | **BLOCKED**, waiting for the owner. Upstream replaced the pinned archive. Verification and a proposed pin: [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) |
+| Publisher memory limit per viewer | **OPEN DEFECT**, see section 5 |
 | Physical camera, microphone, hardware codecs, A/V skew | NOT RUN |
 | Real networks between machines, relays, IPv6 outside hosted CI | NOT RUN |
 | Private-session metadata confidentiality | NOT PROVIDED by design; owner decision |
@@ -124,9 +178,14 @@ directory mismatch errors can still reach local diagnostics; only the errors for
 
 ## 7. Decisions for the owner
 
-1. Review the new libsodium archive and update the Windows pin, or move to an immutable copy.
-2. Accept the signer guarantee (4 per minute, 60 per hour for up to 8 sessions) and the relay fallback share. The caps are unchanged.
-3. Approve or reject one endpoint with video and `<track>.audio` (section 3).
-4. Keep private allowlists public in the DHT, or start a design for local lists and invitations.
-5. Limit the conductor credential of the app to the functions it uses.
-6. Accept that a viewer of an ended session can be shown a later public session of the same publisher, or approve a per-session namespace.
+The options, recommendations and compatibility are in [OWNER-DECISIONS.md](OWNER-DECISIONS.md), with the same numbers. None is
+implemented beyond the signer model already on this branch, and none is approved.
+
+1. Accept the signer fair-share model for isolated testing. It protects eight sessions; a ninth can be starved.
+2. Approve one endpoint with separate video and audio tracks, after decision 5.
+3. Keep the allowlist disclosure and approve a separate design for private lists.
+4. Approve splitting the app credential. Listing the functions in one credential gains almost nothing, because the app uses all of them.
+5. Approve one namespace per session.
+6. Authorise the proposed Windows libsodium pin.
+7. Approve an assessment of a Holochain upgrade (0.7.0 lacks later security fixes).
+8. Approve a limit for viewers that fall too far behind.
