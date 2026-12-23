@@ -26,11 +26,13 @@ pub async fn get_sessions<D: SessionDirectory + Send + Sync + 'static>(
     State(handle): State<AppHandle<D>>,
 ) -> Result<Json<Vec<SessionView>>, ApiError> {
     handle.liveness.touch();
-    let app = handle.app.lock().await;
-    let sessions = app
-        .discover_sessions()
-        .await
-        .map_err(|e| ApiError::internal(format!("discovering live sessions: {e}")))?;
+    // A viewer's page polls this WHILE it watches, and the video and audio sockets take the app
+    // lock on every tick: never hold it across the conductor call.
+    let node = handle.app.lock().await.shared_node();
+    let sessions =
+        holochain_moq_screenshare::joinable_sessions(&node, holochain_moq_screenshare::now_ms())
+            .await
+            .map_err(|e| ApiError::internal(format!("discovering live sessions: {e}")))?;
     Ok(Json(sessions_view(&sessions)))
 }
 
@@ -157,6 +159,15 @@ pub(crate) fn end_current_watch<D: SessionDirectory + Send + Sync + 'static>(
             .with_last_error(format!("{e:#}"))
             .with_error_kind(error_kind(&e)),
     };
+    retire_watch(handle, &view);
+    view
+}
+
+/// Release everything browser-visible that belongs to the current watch.
+fn retire_watch<D: SessionDirectory + Send + Sync + 'static>(
+    handle: &AppHandle<D>,
+    view: &AppStateView,
+) {
     handle.telemetry().clear();
     handle.clear_audio_bridge();
     {
@@ -164,10 +175,9 @@ pub(crate) fn end_current_watch<D: SessionDirectory + Send + Sync + 'static>(
         // checks the same registry while holding this lock, so a late upgrade cannot slip
         // between retirement and cancellation.
         let mut registry = handle.registry();
-        registry.end_current(serde_json::to_value(&view).unwrap_or(serde_json::Value::Null));
+        registry.end_current(serde_json::to_value(view).unwrap_or(serde_json::Value::Null));
         handle.liveness.cancel_watch_sockets();
     }
-    view
 }
 
 /// `POST /api/watch/{watch_id}/stop` with `Authorization: Bearer <watch_token>`.
@@ -247,9 +257,7 @@ async fn watch_stop_inner<D: SessionDirectory + Send + Sync + 'static>(
         // This owner's watch is gone from the app already (nothing left to stop): settle the
         // grant so repeats are idempotent, and report the app as it is.
         let view = AppStateView::from_app(&app);
-        handle
-            .registry()
-            .end_current(serde_json::to_value(&view).unwrap_or(serde_json::Value::Null));
+        retire_watch(&handle, &view);
         return Ok(Json(serde_json::to_value(view).unwrap_or_default()));
     }
 

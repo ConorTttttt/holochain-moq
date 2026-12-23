@@ -1780,6 +1780,12 @@ mod private_sessions {
             assert_eq!(res.status(), StatusCode::BAD_REQUEST);
             let msg = json_body(res).await["error"].as_str().unwrap().to_string();
             assert!(msg.contains(needle), "{msg}");
+            // The quoted input (an agent key) goes to the caller only, not into diagnostics.
+            let diagnostics = json_body(get(&r, "/api/diagnostics").await)
+                .await
+                .to_string();
+            assert!(diagnostics.contains("invalid_input"), "{diagnostics}");
+            assert!(!diagnostics.contains(&other), "{diagnostics}");
             // ...and the app was never disturbed.
             assert_eq!(
                 json_body(get(&r, "/api/state").await).await["state"],
@@ -3367,7 +3373,10 @@ mod observability {
         .await;
         let watch_id = newest(&v, OpKind::Watch).id;
 
-        let end = wait_terminal(&v, watch_id).await; // no page polls, no socket: abandoned
+        wait_terminal(&v, watch_id.clone()).await; // no page polls, no socket: abandoned
+        // The request to leave is recorded right after the terminal event, not with it.
+        poll_event(&v, &watch_id, "watch.leave_requested").await;
+        let end = v.handle.lifecycle.snapshot(&watch_id).unwrap();
         assert_eq!(end.terminal, Some("watch.abandoned"));
         assert_eq!(end.failure_kind, Some("abandoned"));
         let why = detail_of(&end, "watch.abandoned").join(" ");
@@ -6322,3 +6331,123 @@ mod diagnostics_sprint2 {
 
 #[path = "tests_sprint2_integration.rs"]
 mod tests_sprint2_integration;
+
+/// A directory whose session listing never answers, like a conductor stuck in a slow DHT read.
+/// (`async_trait` is not a dependency here, so the futures are passed through by hand.)
+mod stalled_conductor {
+    use super::*;
+    use holochain_moq_node::{DirectoryError, PeerDirectory, SessionDirectory};
+    use holochain_moq_protocol::{AgentPubKeyB64, Peer, PeerEndpoint, Stream, StreamId};
+    use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+    type Fut<'t, T> = Pin<Box<dyn Future<Output = Result<T, DirectoryError>> + Send + 't>>;
+
+    struct Stalled {
+        inner: InMemoryPeerDirectory,
+        listing: Arc<tokio::sync::Notify>,
+    }
+
+    impl PeerDirectory for Stalled {
+        fn local_identity<'a, 't>(&'a self) -> Fut<'t, AgentPubKeyB64>
+        where
+            'a: 't,
+        {
+            self.inner.local_identity()
+        }
+        fn find_peer<'a, 'b, 't>(&'a self, agent: &'b AgentPubKeyB64) -> Fut<'t, Option<Peer>>
+        where
+            'a: 't,
+            'b: 't,
+        {
+            self.inner.find_peer(agent)
+        }
+        fn find_stream<'a, 'b, 't>(&'a self, id: &'b StreamId) -> Fut<'t, Option<Stream>>
+        where
+            'a: 't,
+            'b: 't,
+        {
+            self.inner.find_stream(id)
+        }
+        fn list_streams<'a, 't>(&'a self) -> Fut<'t, Vec<Stream>>
+        where
+            'a: 't,
+        {
+            self.inner.list_streams()
+        }
+        fn publish_endpoint<'a, 't>(&'a self, endpoint: PeerEndpoint) -> Fut<'t, ()>
+        where
+            'a: 't,
+        {
+            self.inner.publish_endpoint(endpoint)
+        }
+        fn publish_stream<'a, 't>(&'a self, stream: Stream) -> Fut<'t, ()>
+        where
+            'a: 't,
+        {
+            self.inner.publish_stream(stream)
+        }
+    }
+
+    impl SessionDirectory for Stalled {
+        fn publish_session<'a, 't>(&'a self, session: Session) -> Fut<'t, ()>
+        where
+            'a: 't,
+        {
+            self.inner.publish_session(session)
+        }
+        fn find_session<'a, 'b, 't>(&'a self, id: &'b SessionId) -> Fut<'t, Option<Session>>
+        where
+            'a: 't,
+            'b: 't,
+        {
+            self.inner.find_session(id)
+        }
+        fn list_live_sessions<'a, 't>(&'a self) -> Fut<'t, Vec<Session>>
+        where
+            'a: 't,
+        {
+            Box::pin(async move {
+                self.listing.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    /// The page polls the session list while it watches, and both media sockets take the app lock
+    /// on every tick: a listing that is waiting for the conductor must not hold it.
+    #[tokio::test]
+    async fn a_slow_session_listing_does_not_hold_the_app_lock() {
+        let listing = Arc::new(tokio::sync::Notify::new());
+        let mut app = App::starting(RealtimeNode::new(Stalled {
+            inner: InMemoryPeerDirectory::new("alice"),
+            listing: listing.clone(),
+        }));
+        app.connect().await.unwrap();
+        let handle = AppHandle::new(app);
+        let r = router(handle.clone());
+        let poll = tokio::spawn(async move { get(&r, "/api/sessions").await });
+        tokio::time::timeout(Duration::from_secs(5), listing.notified())
+            .await
+            .expect("the listing reached the directory");
+        assert!(
+            handle.app.try_lock().is_ok(),
+            "media delivery would wait for the conductor"
+        );
+        poll.abort();
+    }
+}
+
+/// No other page may put the control page in a frame, on success and on error answers alike.
+#[tokio::test]
+async fn every_response_forbids_framing() {
+    let r = router(AppHandle::new(ready_app().await));
+    for path in ["/", "/api/state", "/no-such-page"] {
+        let res = get(&r, path).await;
+        assert_eq!(res.headers()["x-frame-options"], "DENY", "{path}");
+        assert_eq!(
+            res.headers()["content-security-policy"],
+            "frame-ancestors 'none'",
+            "{path}"
+        );
+    }
+}

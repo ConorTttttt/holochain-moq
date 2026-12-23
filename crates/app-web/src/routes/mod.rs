@@ -559,7 +559,10 @@ where
                 } else {
                     "invalid_input"
                 };
-                lc.terminal(&op_task, failed, Some(kind), Some(e.message.clone()));
+                // Invalid input is quoted back to the caller (an agent key, for example); the
+                // diagnostics record and its log line only keep the kind.
+                let detail = (kind != "invalid_input").then(|| e.message.clone());
+                lc.terminal(&op_task, failed, Some(kind), detail);
             }
         }
         result
@@ -789,4 +792,20 @@ pub fn router_with_policy<D: SessionDirectory + Send + Sync + 'static>(
             policy,
             crate::guard::guard,
         ))
+        .layer(axum::middleware::map_response(deny_framing))
+}
+
+/// The page controls sharing and watching, so no other page may frame it and steer clicks onto it.
+/// (Requests made inside a frame are same-origin, so the Origin guard cannot see the difference.)
+async fn deny_framing(mut response: axum::response::Response) -> axum::response::Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    response
 }
