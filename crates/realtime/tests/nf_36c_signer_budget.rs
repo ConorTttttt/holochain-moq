@@ -216,17 +216,18 @@ async fn cancellation_wins_over_the_signing_wait() {
     a.connect().await.unwrap();
     b.connect().await.unwrap();
     let mut sa = a.subscribe("t").await.unwrap();
-    let a_calls = calls_a.clone();
+    // A signs first. Only then may B start: without this B sometimes got the first slot.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while calls_a.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("A signs");
+    // B's slot is 100 ms after A's. NOT asserted (no hook exists): that B had already ENTERED its
+    // wait when the cancel fires; either way B must never sign and must end inside the spacing.
     let mut sb = b
-        // The cancel fires only once A's signer has actually run (A holds the signing slot).
-        // NOT asserted (no hook exists): that B had already ENTERED its own slot at that moment;
-        // B's connection is set up concurrently, so it normally queues behind A's 100 ms spacing,
-        // but the test only proves B never signed and ended well inside the spacing.
-        .subscribe_with_cancel("t", async move {
-            while a_calls.load(Ordering::SeqCst) < 1 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
+        .subscribe_with_cancel("t", tokio::time::sleep(Duration::from_millis(30)))
         .await
         .unwrap();
     let t0 = Instant::now();
