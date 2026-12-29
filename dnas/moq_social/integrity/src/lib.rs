@@ -131,7 +131,7 @@ pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
                 Ok(ValidateCallbackResult::Valid)
             }
             OpEntry::CreateCapGrant { entry, .. } | OpEntry::UpdateCapGrant { entry, .. } => {
-                if matches!(entry.access, CapAccess::Unrestricted) {
+                if matches!(entry.constraint, GrantConstraint::Unrestricted) {
                     return Ok(ValidateCallbackResult::Invalid(
                         "Unrestricted capability grants are not permitted in moq_social".into(),
                     ));

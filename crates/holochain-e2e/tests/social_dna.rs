@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 /// Exact baseline DNA hash captured from `dna/workdir/moq_directory.dna` at commit
 /// `fba4ccf0e11b9840d1f0fa6636d5450fe56fb1e5`.
-const BASELINE_DIRECTORY_DNA_HASH: &str = "uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY";
+const BASELINE_DIRECTORY_DNA_HASH: &str = "uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS";
 
 const COORD_ZOME: &str = "moq_social_coordinator";
 const ADV_ZOME: &str = "moq_social_adversarial_coordinator";

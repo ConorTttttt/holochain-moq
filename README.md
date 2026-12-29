@@ -110,8 +110,8 @@ From the manifests, `Cargo.lock` and CI workflows on `main` (2026-12-29):
 | `quinn` | 0.11.9 | QUIC implementation |
 | `rcgen` | 0.14.10 | self-signed certificate generation |
 | `sha2` | 0.10.9 | transport-identity fingerprint (SHA-256) |
-| `hdk` / `hdi` | 0.7.0 / 0.8.0 | both DNAs |
-| `holochain` / `holochain_client` | 0.7.0 / 0.9.0 | conductor tests / `crates/hdk-bridge` |
+| `hdk` / `hdi` | 0.7.3 / 0.8.3 | both DNAs |
+| `holochain` / `holochain_client` | 0.7.3 / 0.9.3 | conductor tests / `crates/hdk-bridge` |
 
 Source for the MoQ API shape: [cloudflare/moq-rs](https://github.com/cloudflare/moq-rs)
 (`main` branch), specifically `moq-clock-ietf`, which is upstream's own
@@ -121,7 +121,7 @@ analogue to milestone 10 ("hello-stream").
 ### Toolchain note
 
 Requirements for the DNAs and conductor tests: `wasm32-unknown-unknown` target and the
-`hc` 0.7.0 CLI on `PATH` (the tests build the zomes and run
+`hc` 0.7.3 CLI on `PATH` (the tests build the zomes and run
 `hc dna pack` themselves). Practical note: the Holochain dependency tree is
 large - keep several GB of disk free (dependency debuginfo is disabled in
 the root `Cargo.toml` for this reason).

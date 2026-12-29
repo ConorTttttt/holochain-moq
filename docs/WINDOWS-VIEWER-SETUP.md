@@ -6,13 +6,13 @@ Use this procedure on computer B. The Windows browser talks to its own local Vit
 
 | Component | Native Windows x64 | WSL2 |
 | --- | --- | --- |
-| Holochain 0.7.0 | Official MSVC `holochain.exe` and `hc.exe`, including the conductor and sandbox tooling. Run the preflight below on the actual machine. | Official Linux GNU executables inside Ubuntu. |
+| Holochain 0.7.3 | Official MSVC `holochain.exe` and `hc.exe`, including the conductor and sandbox tooling. Run the preflight below on the actual machine. | Official Linux GNU executables inside Ubuntu. |
 | `holochain-moq-app-web` viewer | Build this package and binary with MSVC. The Holochain client pulls in libsodium and SQLite/SQLCipher with vendored OpenSSL. QUIC/TLS also uses native crypto build dependencies. The watch path neither spawns capture tools nor links against GStreamer. | Build the same package and use the same pinned dependencies. Vite and app-web are Linux processes. |
 | Capture and workspace extras | The workspace contains Linux-only V4L2 with target-gated `v4l`/bindgen and requires Linux video devices for real camera capture. ALSA mic uses `arecord`. Screen capture uses GStreamer `ximagesrc` on X11. File video uses `gst-discoverer-1.0` and `gst-launch-1.0`; the native CLI display uses GStreamer too. Their presence in the source tree does not require them at viewer runtime. Whole-workspace tests include Linux shell and platform assumptions. | The viewer requires no capture packages, graphics forwarding or capture device access. |
 | AV1 | The default native publisher encoder is rav1e. The optional SVT-AV1 experiment uses dynamic loading of a Linux shared library. Neither is used for decoding in the browser watch path. | The Windows host browser performs decoding in this mode as well. |
 | React toolchain | The npm lockfile includes Windows x64 binaries for the Vite bundler and Tailwind's native dependencies. | `npm ci` selects the Linux binaries in Ubuntu. |
 
-Native Holochain support was verified by checking the official x64 release artifacts and published hashes. End-to-end native Windows and WSL2 execution require computer B. A viewer pass requires its own real conductor, independent agent, Holochain discovery and live playback. Keep Windows capture out of the acceptance run. [Holochain 0.7.0 release assets](https://github.com/holochain/holochain/releases/expanded_assets/holochain-0.7.0)
+Native Holochain support was verified by checking the official x64 release artifacts and published hashes. End-to-end native Windows and WSL2 execution require computer B. A viewer pass requires its own real conductor, independent agent, Holochain discovery and live playback. Keep Windows capture out of the acceptance run. [Holochain 0.7.3 release assets](https://github.com/holochain/holochain/releases/expanded_assets/holochain-0.7.3)
 
 The Linux `/proc` process metrics can be absent in native Windows diagnostics. Use the media counters and browser evidence for playback measurements.
 
@@ -42,12 +42,12 @@ rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
 node --version
 npm.cmd --version
 
-$HcBin = Join-Path $env:LOCALAPPDATA 'moq-qa\hc-0.7.0'
+$HcBin = Join-Path $env:LOCALAPPDATA 'moq-qa\hc-0.7.3'
 New-Item -Force -ItemType Directory $HcBin | Out-Null
-$Release = 'https://github.com/holochain/holochain/releases/download/holochain-0.7.0'
+$Release = 'https://github.com/holochain/holochain/releases/download/holochain-0.7.3'
 $Tools = @{
-  'hc' = '643ed26e84a7ae72a454bd78b9427b50883fb1306406ba7b5fa4857c61c6b322'
-  'holochain' = '5d9bd8cf28c45645158d56198cfec38d04ac4cf620ba89ca37db2f7c46d7b3d2'
+  'hc' = 'f414078055cef24df1ce2648a9d9af14dfaf0be33a7265cf6dbbf249fc9bf2c6'
+  'holochain' = 'b47cb75c92a51e0d0187e5ce69991a60451ab7937ceaa78df27f28d8466a2f0f'
 }
 foreach ($Name in $Tools.Keys) {
   $Exe = Join-Path $HcBin "$Name.exe"
@@ -98,9 +98,9 @@ $State = Join-Path $env:LOCALAPPDATA 'moq-qa\physical-native'
 $Bundle = Join-Path $State 'bundle'
 if (Test-Path (Join-Path $State '.hc')) { throw 'Already provisioned. Use the run command below.' }
 $BundleHashes = @{
-  'dna/workdir/moq_directory.dna' = '531b5aa2ccdbaea64d384616e56fd37f3701fed0a0a4d70942d7730b07ac8f71'
-  'dna/workdir/moq_directory.happ' = 'b0def8ef1f143d437d482fce97b14bd57148565a46bd9b900fb6bb229ba99197'
-  'dnas/moq_social/workdir/moq_social.dna' = '7231164e2d7ba64e2284ae6a91b9fc7601bb6fcfd25c5efa409ade216cad728d'
+  'dna/workdir/moq_directory.dna' = '5686fd6ac5698d2020bdcf49522e3b63b645c73e1eec16fa4f04cb4ffe8c9208'
+  'dna/workdir/moq_directory.happ' = '420280c8b486f9481c1bd2a1cb6710115badc0be3c69f00abfcd6c290594f282'
+  'dnas/moq_social/workdir/moq_social.dna' = '94f17b941a900b7e3ac56e745c2694f0dd9cd126cb700f0bbb3b6e22b26a491e'
 }
 foreach ($File in $BundleHashes.Keys) {
   if ((Get-FileHash -Algorithm SHA256 $File).Hash -ne $BundleHashes[$File]) {
@@ -127,7 +127,7 @@ try {
 Run the conductor in its own terminal and leave it open. Reuse this same directory and passphrase on restart.
 
 ```powershell
-$env:Path = "$(Join-Path $env:LOCALAPPDATA 'moq-qa\hc-0.7.0');$env:Path"
+$env:Path = "$(Join-Path $env:LOCALAPPDATA 'moq-qa\hc-0.7.3');$env:Path"
 Set-Location (Join-Path $env:LOCALAPPDATA 'moq-qa\physical-native')
 hc sandbox -f 4444 run --all
 ```

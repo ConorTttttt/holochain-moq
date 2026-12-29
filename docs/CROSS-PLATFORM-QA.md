@@ -65,14 +65,14 @@ sudo apt-get update
 sudo apt-get install -y ca-certificates curl git build-essential clang cmake pkg-config perl xz-utils jq iproute2
 mkdir -p "$HOME/.local/bin" "$HOME/.local/opt"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-hc_release=https://github.com/holochain/holochain/releases/download/holochain-0.7.0
+hc_release=https://github.com/holochain/holochain/releases/download/holochain-0.7.3
 curl -fsSL "$hc_release/hc-x86_64-unknown-linux-gnu" -o "$HOME/.local/bin/hc"
 curl -fsSL "$hc_release/holochain-x86_64-unknown-linux-gnu" -o "$HOME/.local/bin/holochain"
 (
   cd "$HOME/.local/bin"
   sha256sum -c <<'SHA'
-f1eca56b97bc2261324e00e0e86a274f7dc8363f73264e697fd0c0216b2aac23  hc
-ffa40a0c6fab5ce062c4af76328dfe2de143256ddf791a504d72bca698a9ba20  holochain
+cc093421f8f24046ed12a0181d739adb95fa62d4d9d674a9cb567561683b57b6  hc
+1221b0c240ae305f64fa34cc75abbbeb07d2a91e54b031ceb29ec0c3ee63f30a  holochain
 SHA
 )
 chmod +x "$HOME/.local/bin/hc" "$HOME/.local/bin/holochain"
@@ -97,7 +97,7 @@ node --version
 npm --version
 ```
 
-Add those PATH exports to your shell profile or repeat them in each new terminal. The release executables require a compatible glibc. If the loader reports a missing GLIBC symbol, use a supported Ubuntu release or build the same Holochain version from source. [Official release assets and checksums](https://github.com/holochain/holochain/releases/expanded_assets/holochain-0.7.0)
+Add those PATH exports to your shell profile or repeat them in each new terminal. The release executables require a compatible glibc. If the loader reports a missing GLIBC symbol, use a supported Ubuntu release or build the same Holochain version from source. [Official release assets and checksums](https://github.com/holochain/holochain/releases/expanded_assets/holochain-0.7.3)
 
 From the checkout root, build app-web and provision **once per machine**. `hc sandbox generate` packs the installation into a dedicated local state directory and creates a fresh key in its embedded lair. The hApp is packed from the two committed DNA bundles. Use the same URLs and no network seed override. A seed override would change the original directory DNA identity.
 
@@ -116,9 +116,9 @@ MOQ_RELAY=$MOQ_BOOTSTRAP
 install -d -m 700 "$MOQ_STATE" "$MOQ_STATE/bundle"
 test ! -e "$MOQ_STATE/.hc"
 sha256sum -c <<'SHA'
-531b5aa2ccdbaea64d384616e56fd37f3701fed0a0a4d70942d7730b07ac8f71  dna/workdir/moq_directory.dna
-b0def8ef1f143d437d482fce97b14bd57148565a46bd9b900fb6bb229ba99197  dna/workdir/moq_directory.happ
-7231164e2d7ba64e2284ae6a91b9fc7601bb6fcfd25c5efa409ade216cad728d  dnas/moq_social/workdir/moq_social.dna
+5686fd6ac5698d2020bdcf49522e3b63b645c73e1eec16fa4f04cb4ffe8c9208  dna/workdir/moq_directory.dna
+420280c8b486f9481c1bd2a1cb6710115badc0be3c69f00abfcd6c290594f282  dna/workdir/moq_directory.happ
+94f17b941a900b7e3ac56e745c2694f0dd9cd126cb700f0bbb3b6e22b26a491e  dnas/moq_social/workdir/moq_social.dna
 SHA
 cp dna/workdir/moq_directory.dna dnas/moq_social/workdir/moq_social.dna "$MOQ_STATE/bundle/"
 sed 's|../../../dna/workdir/moq_directory.dna|./moq_directory.dna|' \
@@ -180,7 +180,7 @@ Mark each item **Pass**, **Fail**, or **Not run** and attach evidence. All physi
 | 12 | Stop the invited share. Start another invite-only share with an empty allowlist. Attempt to join from the same B identity. | The session is discoverable, B reports `unauthorized` and the browser receives zero media messages. A connectivity or TLS error fails this check. |
 | 13 | Stop the denied broadcast from A. Use B's local session endpoint and refresh Browse. | The matching session ID disappears before its lease expires. Record stop-to-removal time and verify the publisher's UDP socket closes. |
 | 14 | Follow A from B and verify it. Stop app-web and conductors cleanly, restart both with their original state, then re-read the profile and follow from B. | Same agent keys and durable profile/follow records after restart. |
-| 15 | Repeat `hc client call -p 4444 list-dnas` on both and compare with `hc dna hash dna/workdir/moq_directory.dna`. | Both installed directory hashes equal `uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`. The installed social DNA is `uhC0kvGzdqQD0-sn5KkbXuUa38ZQ7FxnHEgvLzts9xM98AlW9V4YQ`. |
+| 15 | Repeat `hc client call -p 4444 list-dnas` on both and compare with `hc dna hash dna/workdir/moq_directory.dna`. | Both installed directory hashes equal `uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS`. The installed social DNA is `uhC0kojUVxiDJyHTRHz-qEqdpPlwQcIpA2zlgyO9-voUeamabpAYC`. |
 
 Local API examples for host A, with an optional API share if a control is missing from the React UI:
 

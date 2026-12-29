@@ -1,6 +1,6 @@
 # Phase 1: owner decision record
 
-Status: **5, 6 and 9 are approved and done. 2 is approved; its transport part is implemented, and the applications do not use it yet. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **5, 6, 7 and 9 are approved and done. 2 is approved; its transport part is implemented, and the applications do not use it yet. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
@@ -12,7 +12,7 @@ convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STAB
 | 4 | App credential | Split into three credentials and revoke them on exit | No | No |
 | 5 | Session namespaces | **APPROVED 2026-12-29, implemented.** One namespace per session, published in the existing record; viewers check it | No | New namespace value |
 | 6 | Windows pin | **APPROVED 2026-12-23, applied.** Point release 1.0.22: see [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) | No | No |
-| 7 | Holochain upgrade | Approve an assessment only | To be assessed | To be assessed |
+| 7 | Holochain upgrade | **APPROVED 2026-12-29, applied.** 0.7.3 with rebuilt DNAs, so a new network | Yes | Yes, in Holochain itself |
 | 8 | Viewer that is too far behind | **Implemented as requested; confirm the limits** | No | No |
 | 9 | Packet loss ends subscriptions | **Option A APPROVED 2026-12-29, applied.** Patched `moq-transport` 0.16.2 in `vendor/` | No | No for a patch, unknown for an upgrade |
 
@@ -108,8 +108,8 @@ that includes an instance id, and revoke them on a clean exit. The helper used t
 the client library the same tag, so "revoke older grants" would cut off a second running instance. Leftovers of a crashed instance may
 only be revoked when that instance is known to be gone.
 (3) Test on a real conductor that a read credential cannot sign or publish, that revocation works, and that a restart leaves one set.
-(4) Holochain 0.7.0 has a defect here: `ListCapabilityGrants` with `include_revoked: false` always returns nothing (fixed upstream in
-0.7.1), and revoking one grant also invalidates others with identical content (fixed in 0.7.2). Ask with `true` and filter. (5) Before (2), check how `ClientAgentSigner` picks a credential: it stores one per cell, so three credentials need three signers
+(4) Holochain 0.7.0 had two defects here, both gone since the upgrade to 0.7.3: `ListCapabilityGrants` with `include_revoked: false` always returned nothing (fixed upstream in
+0.7.1), and revoking one grant also invalidated others with identical content (fixed in 0.7.2). (5) Before (2), check how `ClientAgentSigner` picks a credential: it stores one per cell, so three credentials need three signers
 or a small signer of our own.
 
 **What it does not solve.** Whoever reaches the conductor's admin port can grant themselves everything. Against that only host isolation
@@ -155,9 +155,16 @@ not use it.
 Approved by the owner on 2026-12-23 and applied to the Windows workflow only. Evidence and the Windows result are in
 [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md).
 
-## 7. New: a Holochain upgrade assessment
+## 7. New: a Holochain upgrade
 
-Not one of the six, but found while explaining the E2E failures. The workspace pins Holochain 0.7.0; 0.7.3 is current. Upstream's change
+**Outcome (2026-12-29).** The owner approved the upgrade to 0.7.3, because nobody uses the app yet. The old DNAs do not work on 0.7.3:
+0.7.1 changed the format of capability grants, and validation in the old wasm cannot decode the new one, so the app gets no credentials.
+Both DNAs were rebuilt and have new hashes. Every installation must be made again, and old data stays on the old network.
+The committed `moq_directory.happ` had bundled another directory DNA than `moq_directory.dna`; CI now compares them.
+
+The assessment before the decision:
+
+Not one of the six, but found while explaining the E2E failures. The workspace pinned Holochain 0.7.0; 0.7.3 was current. Upstream's change
 log lists fixes after 0.7.0 that matter here: forged chain-closing actions, entries from the network not checked against their hash,
 validation receipts not verified, and, from reading its source, messages lost when two nodes connect to each other at once (kitsune2 0.5.4). 0.7.1 also has
 breaking changes: grants already on a source chain can no longer be read and must be issued again, which affects decision 4. An upgrade changes the protected `Cargo.lock` and may affect DNA compatibility, so it is not started.

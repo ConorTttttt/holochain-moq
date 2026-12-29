@@ -4,7 +4,7 @@ Run from the integration checkout. The runner builds a disposable two-conductor 
 
 ## Requirements
 
-Linux, Node 22.12+ (as required by Vite), npm, Rust/Cargo, Holochain and `hc` 0.7.0 on PATH, and a compatible `kitsune2-bootstrap-srv` with embedded relay support. Prepare the production social bundle with the repository build script and retain the committed directory bundle.
+Linux, Node 22.12+ (as required by Vite), npm, Rust/Cargo, Holochain and `hc` 0.7.3 on PATH, and a compatible `kitsune2-bootstrap-srv` with embedded relay support. Prepare the production social bundle with the repository build script and retain the committed directory bundle.
 
 ```bash
 ./scripts/build-social-dna.sh

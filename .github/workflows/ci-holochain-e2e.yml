@@ -1,4 +1,4 @@
-name: CI — Holochain 0.7.0 DNA & E2E
+name: CI — Holochain 0.7.3 DNA & E2E
 
 on:
   push:
@@ -40,7 +40,7 @@ env:
 
 jobs:
   holochain-e2e:
-    name: Holochain 0.7.0 E2E (${{ matrix.suite }})
+    name: Holochain 0.7.3 E2E (${{ matrix.suite }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Two halves of about equal length, each on its own runner. Hosted runner
@@ -82,7 +82,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Install SHA-256-verified Holochain 0.7.0 binaries
+      - name: Install SHA-256-verified Holochain 0.7.3 binaries
         run: bash scripts/ci/install-holochain-linux.sh
 
       - name: Verify DNA/hApp SHA-256 checksums and exact DnaHash values
@@ -98,9 +98,9 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: linux-hc070-e2e-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          key: linux-hc073-e2e-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            linux-hc070-e2e-${{ env.RUST_TOOLCHAIN }}-
+            linux-hc073-e2e-${{ env.RUST_TOOLCHAIN }}-
 
       - name: Run non-social_dna Holochain E2E binaries serially
         env:

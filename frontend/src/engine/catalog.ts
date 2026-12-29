@@ -45,7 +45,7 @@ export const PHASES: PhaseRecord[] = [
     summary:
       'Pinned compatible stable crate versions across MoQ Transport draft-14 and Holochain 0.7 rather than volatile -dev prereleases.',
     measuredResult:
-      'moq-transport 0.16.2, quinn 0.11.12, hdk 0.7.0, hdi 0.8.0, holochain_client 0.9.0, rav1e 0.8.1, rav1d 1.1.0.',
+      'moq-transport 0.16.2, quinn 0.11.12, hdk 0.7.3, hdi 0.8.3, holochain_client 0.9.3, rav1e 0.8.1, rav1d 1.1.0.',
     testCommand: 'cargo build --workspace',
     limitations: ['Holochain dependency tree requires several GB of disk; dependency debuginfo disabled in root Cargo.toml.'],
   },
@@ -226,7 +226,7 @@ export const CRATE_BOUNDARIES: CrateBoundary[] = [
     plane: 'Control Plane',
     responsibility:
       'Holochain 0.7 integrity & coordinator zomes for durable peer/endpoint/stream discovery, author validation, and CapGrant/CapClaim stream access control.',
-    allowedDeps: ['hdi 0.8.0', 'hdk 0.7.0', 'crates/protocol'],
+    allowedDeps: ['hdi 0.8.3', 'hdk 0.7.3', 'crates/protocol'],
     forbiddenDeps: [
       'crates/realtime',
       'crates/relay',
@@ -270,7 +270,7 @@ export const CRATE_BOUNDARIES: CrateBoundary[] = [
     plane: 'Control Plane',
     responsibility:
       'Only host crate that speaks to Holochain conductors over WebSockets; implements PeerDirectory and CapClaim remote calls.',
-    allowedDeps: ['holochain_client 0.9.0', 'holo_hash 0.7.0', 'crates/protocol', 'crates/node'],
+    allowedDeps: ['holochain_client 0.9.3', 'holo_hash 0.7.3', 'crates/protocol', 'crates/node'],
     forbiddenDeps: [
       'crates/realtime',
       'crates/relay',
@@ -385,7 +385,7 @@ export const CRATE_BOUNDARIES: CrateBoundary[] = [
     responsibility:
       'Two-conductor sweettest E2E tests proving discovery, CapGrant authorization, TLS pinning, boundary isolation, live fan-out, Opus+AV1 sync, keyframe recovery, and hostile hardening.',
     allowedDeps: [
-      'holochain 0.7.0 (sweettest)',
+      'holochain 0.7.3 (sweettest)',
       'crates/hdk-bridge',
       'crates/node',
       'crates/realtime',
@@ -408,8 +408,8 @@ export const CRATE_BOUNDARIES: CrateBoundary[] = [
 export const HOLOCHAIN_SKILL_PATTERNS: HolochainSkillPattern[] = [
   {
     id: 'remote_signals',
-    title: 'Ephemeral P2P Chat Signals & Channel Moderation (HDK 0.7.0)',
-    crateVersion: 'hdk = "0.7.0" / hdi = "0.8.0"',
+    title: 'Ephemeral P2P Chat Signals & Channel Moderation (HDK 0.7.3)',
+    crateVersion: 'hdk = "0.7.3" / hdi = "0.8.3"',
     summary:
       'Grants GrantConstraint::Unrestricted on recv_remote_signal so viewers deliver ephemeral chat peer-to-peer with 0 DHT writes, while deterministic ChannelBan/ModeratorGrant entries drop banned peers.',
     snippet: `#[hdk_extern]
@@ -438,8 +438,8 @@ pub fn recv_remote_signal(signal: ExternIO) -> ExternResult<()> {
   },
   {
     id: 'capgrant',
-    title: 'Capability Grants & Claims for Gated Streams (HDK 0.7.0)',
-    crateVersion: 'hdk = "0.7.0" / hdi = "0.8.0"',
+    title: 'Capability Grants & Claims for Gated Streams (HDK 0.7.3)',
+    crateVersion: 'hdk = "0.7.3" / hdi = "0.8.3"',
     summary:
       'Enforces Invite-Only stream access strictly on the Holochain control plane via Assigned or Transferable CapGrants. Unauthorized callers receive ZomeCallResponse::Unauthorized before learning any MoQ endpoint.',
     snippet: `#[hdk_extern]
@@ -472,8 +472,8 @@ pub fn grant_stream_access(input: GrantInput) -> ExternResult<ActionHash> {
   },
   {
     id: 'integrity',
-    title: 'Integrity Zome Entry & Author Validation (HDI 0.8.0)',
-    crateVersion: 'hdi = "0.8.0"',
+    title: 'Integrity Zome Entry & Author Validation (HDI 0.8.3)',
+    crateVersion: 'hdi = "0.8.3"',
     summary:
       'Separates deterministic validation from host IO. Enforces that an agent can only publish endpoints and streams bound to their own AgentPubKey, plus valid AccessPolicy metadata.',
     snippet: `#[hdk_entry_types]
@@ -509,8 +509,8 @@ fn validate_create_peer_endpoint(
   },
   {
     id: 'coordinator',
-    title: 'Coordinator Zome Discovery Functions (HDK 0.7.0)',
-    crateVersion: 'hdk = "0.7.0"',
+    title: 'Coordinator Zome Discovery Functions (HDK 0.7.3)',
+    crateVersion: 'hdk = "0.7.3"',
     summary:
       'Exposes append-only discovery functions for direct QUIC, NAT punch, or MoQ relay endpoints. Media payloads never touch create_entry or create_link.',
     snippet: `#[hdk_extern]
@@ -531,8 +531,8 @@ pub fn publish_endpoint(input: PeerEndpointInput) -> ExternResult<ActionHash> {
   },
   {
     id: 'sweettest',
-    title: 'Two-Conductor Sweettest Harness (Holochain 0.7.0)',
-    crateVersion: 'holochain = "0.7.0" / holochain_client = "0.9.0"',
+    title: 'Two-Conductor Sweettest Harness (Holochain 0.7.3)',
+    crateVersion: 'holochain = "0.7.3" / holochain_client = "0.9.3"',
     summary:
       'Spins up real in-process conductors with real gossip, WebSocket app interfaces, tests CapGrant authorization, and asserts 0 Holochain calls occur during MoQ A/V delivery.',
     snippet: `#[tokio::test(flavor = "multi_thread")]
