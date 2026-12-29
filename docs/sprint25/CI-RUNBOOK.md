@@ -26,7 +26,7 @@ All workflows enforce the following security baseline (verified automatically by
    - All Rust `check`/`build`/`test` commands pass `--locked`.
    - All Node installs use `npm ci`.
    - `hc` and `holochain` 0.7.0 Linux binaries are verified against exact SHA-256 digests before `chmod +x`.
-   - `Cargo.toml` is checked for zero `[patch.crates-io]` overrides and exact pins (`moq-transport = "=0.16.2"`, `moq-native-ietf = "=0.10.0"`, `web-transport = "=0.10.9"`).
+   - `Cargo.toml` is checked for exactly one `[patch.crates-io]` override (`vendor/moq-transport`, compared with the checksummed release plus the reviewed patch) and exact pins (`moq-transport = "=0.16.2"`, `moq-native-ietf = "=0.10.0"`, `web-transport = "=0.10.9"`).
 5. **Resource & abuse limits:** Every job defines an explicit `timeout-minutes`; every workflow defines `concurrency:` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`.
 6. **Sanitized artifacts only:** Browser Live QA uploads an explicit allowlist of redacted evidence files (`results.json`, `browser-version.txt`, `browser-capabilities.json`, `browser-console.json`, `browser-video-recovery.json`, `browser-refresh.json`, `synthetic-profile.txt`, `*.log`) with `retention-days: 14`. Conductor `.hc` state directories, lair keystores, and raw environment dumps are never uploaded.
 7. **GitHub-hosted runners only:** No self-hosted runners and no production deployment automation.

@@ -194,6 +194,55 @@ async fn packet_loss_delivers_media_with_bounded_queue_and_verified_loss() {
     let _ = p.task.await;
 }
 
+/// One group per object, like audio. A lost packet then lets its group arrive after a newer one.
+/// Only that group may be missing: unpatched `moq-transport` 0.16.2 ended the whole subscription
+/// (`patches/moq-transport-0.16.2-subgroup-cancellation.patch`).
+#[tokio::test]
+async fn a_group_that_arrives_late_does_not_end_the_subscription() {
+    let p = start_publisher("late-group", Duration::from_millis(20), 1).await;
+    let proxy = ImpairedUdpProxy::start(
+        p.addr,
+        ImpairmentConfig {
+            // Well above the 20 ms between groups, so that newer groups overtake a resent one.
+            latency: Duration::from_millis(50),
+            loss_every: Some(50), // 2% deterministic downstream loss
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let (_node, mut sub) = connect_via(proxy.addr, p.identity).await;
+    let mut got = Vec::new();
+    // At least 10 s of stream (500 groups), on this one subscription: no reconnect.
+    while got.last().map_or(true, |o: &MediaObject| o.sequence < 500) {
+        let bytes = timeout(Duration::from_secs(10), sub.recv())
+            .await
+            .expect("the stream stalled")
+            .unwrap_or_else(|e| panic!("ended after {} objects: {e:#}", got.len()))
+            .expect("the track ended");
+        got.push(MediaObject::decode(&bytes).unwrap());
+    }
+
+    let stats = proxy.stats();
+    assert!(
+        stats.packets_dropped_loss >= 5,
+        "too little loss to prove anything: {stats:?}"
+    );
+    assert!(
+        got.windows(2).all(|w| w[0].sequence < w[1].sequence),
+        "objects must stay in order"
+    );
+    let span = got.last().unwrap().sequence - got[0].sequence + 1;
+    assert!(
+        got.len() as u64 * 10 >= span * 8,
+        "received only {} of {span} objects",
+        got.len()
+    );
+    drop(sub);
+    let _ = p.stop.send(());
+    let _ = p.task.await;
+}
+
 #[tokio::test]
 async fn five_second_interruption_recovers_automatically() {
     let p = start_publisher("blackout-5s", Duration::from_millis(25), 5).await;
@@ -412,13 +461,11 @@ async fn multiple_subscribers_with_impaired_slow_viewer_stay_isolated_and_bounde
     let _ = p.task.await;
 }
 
-/// Documents the pinned `moq-transport = 0.16.2` `ServeError::Cancel` behavior
-/// (Gate A.1 Decision #3 — Option 2): abandoning a `SubgroupReader` early causes
-/// `subgroup_writer.write()` to return `ServeError::Cancel`, which in
-/// `moq-transport 0.16.2` propagates as a session-level error on the subscriber
-/// stream task. Keeping sequential subgroup reads in `forward_subgroups` avoids
-/// triggering spurious session teardowns while `ReconnectingSubscriber` handles
-/// sustained transport outages.
+/// Documents the `ServeError::Cancel` behavior of `moq-transport` 0.16.2: abandoning a
+/// `SubgroupReader` early causes `subgroup_writer.write()` to return `ServeError::Cancel`.
+/// The vendored copy keeps this, but its receive loop now abandons only that one stream;
+/// the registry release ended the subscription. See
+/// `a_group_that_arrives_late_does_not_end_the_subscription`.
 #[tokio::test]
 async fn pinned_moq_transport_subgroup_cancel_behavior_is_documented() {
     use moq_transport::{coding::TrackNamespace, serve};

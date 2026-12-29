@@ -5210,8 +5210,6 @@ dependencies = [
 [[package]]
 name = "moq-transport"
 version = "0.16.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdf953e64f2ce8750365d291ec50e738f0b6745f7dcb8fa9c6b862a03687dcad"
 dependencies = [
  "bytes",
  "futures",

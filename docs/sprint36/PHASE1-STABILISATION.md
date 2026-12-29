@@ -169,6 +169,8 @@ open streams in turn and the receiver only takes the latest group. A viewer rece
 
 ### Packet loss ends the subscription
 
+**Fixed after this report**, see decision 9 in [OWNER-DECISIONS.md](OWNER-DECISIONS.md). The text below describes the state before the fix.
+
 **High, existed before, not fixed.** When a lost packet lets a group arrive after a newer one, the receiving `moq-transport` 0.16.2 cancels the
 whole subscription (`serve/subgroup.rs`: the writer for an older group has no reader, so the first write fails). The viewer sees a lost
 connection and has to reconnect. Measured with a temporary test that is not in the
@@ -215,7 +217,7 @@ directory mismatch errors can still reach local diagnostics; only the errors for
 | Holochain E2E in hosted CI | The result for the final revision is in the pull request. Failed on `ad4f173` (run 51222584271, both failures explained in section 5 as far as known); passed on `bc7a25a` and `de1b472` (run 51230961147). A pass does not close either finding |
 | Windows native build and tests | PASS with the approved pin (`1a608ff`, run 51384923882). Details: [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) |
 | Publisher memory limit per viewer | Implemented and tested; **the owner has to confirm the limits** (decision 8) |
-| Viewers stay connected when packets are lost | **OPEN DEFECT**, High, in `moq-transport`; see "Packet loss" and decision 9 |
+| Viewers stay connected when packets are lost | Fixed after this report with a patched `moq-transport`; see decision 9. Tested with simulated loss only |
 | Physical camera, microphone, hardware codecs, A/V skew | NOT RUN |
 | Real networks between machines, relays, IPv6 outside hosted CI | NOT RUN |
 | Private-session metadata confidentiality | NOT PROVIDED by design; owner decision |

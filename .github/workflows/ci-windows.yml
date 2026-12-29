@@ -13,6 +13,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/**"
+      - "vendor/**"
       - "frontend/**"
       - "scripts/ci/**"
       - ".github/workflows/ci-windows.yml"
