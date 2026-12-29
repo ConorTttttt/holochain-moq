@@ -96,7 +96,7 @@ between the two checks, see "Known gap"):
 | Tool / crate | Version | Notes |
 |---|---|---|
 | `rustc` / `cargo` | 1.95.0 | via `rustup`, unchanged |
-| `moq-transport` | 0.16.2 (crates.io) | Cloudflare's moq-rs, targets **MoQT draft-14** |
+| `moq-transport` | 0.16.2 (crates.io, plus one patch: `vendor/`, `patches/`) | Cloudflare's moq-rs, targets **MoQT draft-14** |
 | `moq-native-ietf` | 0.10.0 (crates.io) | QUIC/TLS helper crate from the same repo |
 | `quinn` | 0.11.12 | QUIC implementation moq-native-ietf is built on |
 | `rcgen` | 0.14 | self-signed dev certificate generation (also used for Phase 2 fingerprinting) |

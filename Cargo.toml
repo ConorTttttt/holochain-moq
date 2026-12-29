@@ -31,7 +31,8 @@ members = [
 ]
 
 # The DNAs (wasm32 zomes) are their own Cargo workspaces; see dna/ and dnas/moq_social/.
-exclude = ["dna", "dnas/moq_social"]
+# vendor/ holds a patched third-party crate, see [patch.crates-io] below.
+exclude = ["dna", "dnas/moq_social", "vendor/moq-transport"]
 
 [workspace.package]
 edition = "2021"
@@ -95,6 +96,13 @@ holochain-moq-app = { path = "crates/app" }
 holochain-moq-av-sync = { path = "crates/av-sync" }
 holochain-moq-video-adapt = { path = "crates/video-adapt" }
 holochain-moq-audio-adapt = { path = "crates/audio-adapt" }
+
+# moq-transport 0.16.2 plus patches/moq-transport-0.16.2-subgroup-cancellation.patch: without it, one
+# group that arrives after a newer one (ordinary packet loss) ends the whole subscription.
+# scripts/ci/verify-supply-chain-pins.sh proves that the copy is the crates.io release plus that patch
+# and allows no other override. Remove both when an upstream release that we can use has the fix.
+[patch.crates-io]
+moq-transport = { path = "vendor/moq-transport" }
 
 # Keep debug symbols even in release while the project is young.
 [profile.release]

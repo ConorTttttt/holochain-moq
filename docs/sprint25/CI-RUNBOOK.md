@@ -10,7 +10,7 @@ This runbook documents the GitHub Actions CI suite, helper verification scripts,
 | --- | --- | --- | --- | --- |
 | **Fast PR Checks** | `.github/workflows/ci-pr-fast.yml` | `ubuntu-24.04` | `pull_request`, `push` (`main`), `workflow_dispatch` | Workflow policy lint, supply-chain & DNA SHA-256 checks, static JS (101 tests), React/TS frontend (`typecheck`, `tsx --test`, `vite build`), Rust workspace `--locked` check & non-E2E tests, read-only WASM zome check (`dna/`, `dnas/moq_social/`) |
 | **Native Windows x64 MSVC** | `.github/workflows/ci-windows.yml` | `windows-2022` | `pull_request` (Rust/frontend/CI paths), `push` (`main`), `workflow_dispatch` | Native MSVC `x86_64-pc-windows-msvc` build of `holochain-moq-app-web` (+ `--release` on `main`/dispatch), Win32 `kernel32.dll` `procstat::` diagnostics tests (`holochain-moq-codec-av1`), `screen-linux` stub/config tests, `app-web` security/config/integration tests, Windows frontend & static JS |
-| **Holochain 0.7.0 DNA & E2E** | `.github/workflows/ci-holochain-e2e.yml` | `ubuntu-24.04` | `push` (`main`), `pull_request` (control-plane paths), nightly `schedule`, `workflow_dispatch` | SHA-256-verified `hc` & `holochain` 0.7.0, exact `DnaHash` verification (`REQUIRE_HC=1`), serial (`--test-threads=1`) execution of all 10 non-`social_dna` E2E binaries + dedicated `social_dna` step |
+| **Holochain 0.7.0 DNA & E2E** | `.github/workflows/ci-holochain-e2e.yml` | `ubuntu-24.04` | `push` (`main`), `pull_request` (control-plane paths), nightly `schedule`, `workflow_dispatch` | SHA-256-verified `hc` & `holochain` 0.7.0, exact `DnaHash` verification (`REQUIRE_HC=1`), serial (`--test-threads=1`) execution of all 11 E2E binaries, split across two parallel jobs: `dna` (`dna_sweettest` + dedicated `social_dna` step) and `media` (the other 9) |
 | **Browser Live QA** | `.github/workflows/ci-browser-live-qa.yml` | `ubuntu-24.04` | `push` (`main`), nightly `schedule`, `workflow_dispatch` | Builds `holochain-moq-app-web` once, then runs `scripts/live-qa/run.mjs` in **two separate independent jobs**: `browser-qa-chromium` (`QA_BROWSER=chromium`) and `browser-qa-firefox` (`QA_BROWSER=firefox`), uploading sanitized evidence |
 
 ---
@@ -26,7 +26,7 @@ All workflows enforce the following security baseline (verified automatically by
    - All Rust `check`/`build`/`test` commands pass `--locked`.
    - All Node installs use `npm ci`.
    - `hc` and `holochain` 0.7.0 Linux binaries are verified against exact SHA-256 digests before `chmod +x`.
-   - `Cargo.toml` is checked for zero `[patch.crates-io]` overrides and exact pins (`moq-transport = "=0.16.2"`, `moq-native-ietf = "=0.10.0"`, `web-transport = "=0.10.9"`).
+   - `Cargo.toml` is checked for exactly one `[patch.crates-io]` override (`vendor/moq-transport`, compared with the checksummed release plus the reviewed patch) and exact pins (`moq-transport = "=0.16.2"`, `moq-native-ietf = "=0.10.0"`, `web-transport = "=0.10.9"`).
 5. **Resource & abuse limits:** Every job defines an explicit `timeout-minutes`; every workflow defines `concurrency:` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`.
 6. **Sanitized artifacts only:** Browser Live QA uploads an explicit allowlist of redacted evidence files (`results.json`, `browser-version.txt`, `browser-capabilities.json`, `browser-console.json`, `browser-video-recovery.json`, `browser-refresh.json`, `synthetic-profile.txt`, `*.log`) with `retention-days: 14`. Conductor `.hc` state directories, lair keystores, and raw environment dumps are never uploaded.
 7. **GitHub-hosted runners only:** No self-hosted runners and no production deployment automation.
@@ -68,6 +68,7 @@ REQUIRE_HC=1 ./scripts/ci/verify-dna-artifacts.sh
 - Linux-only crates (`camera-v4l`, `screen-linux`) target-gate Linux dependencies under `[target.'cfg(target_os = "linux")'.dependencies]`, so `holochain-moq-app-web` compiles cleanly on Windows without GStreamer or V4L2.
 
 ### Holochain 0.7.0 E2E (`ci-holochain-e2e.yml`)
+- Splits the binaries into a `dna` and a `media` job of about equal length, because the full suite took 40 to 86 minutes in one job depending on the hosted runner's speed. A new test binary must be added to one of the two lists in the workflow.
 - Unsets `CARGO_TARGET_DIR` and passes `--target-dir target-e2e` explicitly so nested WASM builds inside `holochain-moq-e2e` never collide with the outer target directory (see `docs/sprint2/DECISIONS.md`).
 - Uses a disk-backed `TMPDIR` under `${RUNNER_TEMP}` to prevent tmpfs `SQLITE_IOERR_WRITE` (code 778) failures during conductor restart tests.
 - Runs `social_dna` in its own dedicated step without silent retries so any restart/timing regression is immediately visible.

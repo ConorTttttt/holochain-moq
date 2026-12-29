@@ -1,6 +1,6 @@
 # Phase 1: owner decision record
 
-Status: **6 is approved and done. 5 is approved and implemented. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **5, 6 and 9 are approved and done. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
@@ -14,7 +14,7 @@ convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STAB
 | 6 | Windows pin | **APPROVED 2026-12-23, applied.** Point release 1.0.22: see [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) | No | No |
 | 7 | Holochain upgrade | Approve an assessment only | To be assessed | To be assessed |
 | 8 | Viewer that is too far behind | **Implemented as requested; confirm the limits** | No | No |
-| 9 | Packet loss ends subscriptions | Patch or upgrade `moq-transport`; needed before use on real networks | No | No for a patch, unknown for an upgrade |
+| 9 | Packet loss ends subscriptions | **Option A APPROVED 2026-12-29, applied.** Patched `moq-transport` 0.16.2 in `vendor/` | No | No for a patch, unknown for an upgrade |
 
 ## 1. Signer budget
 
@@ -191,3 +191,9 @@ of `moq-transport` 0.16.2, which treats a late group as a cancelled subscription
 | C. Put several audio packets into one group | Makes it rarer, does not fix it | More delay after a loss; changes how audio is sent |
 
 **Recommendation:** report it upstream and approve A, unless B turns out to be possible. Every viewer needs the new build.
+
+**Outcome (2026-12-29).** The owner approved A. Option B was checked by reading the source: 0.16.5, the last 0.16 release, still has the
+defect, and 0.17 is a breaking release that brings draft-18 changes. `vendor/moq-transport` is the crates.io release plus
+`patches/moq-transport-0.16.2-subgroup-cancellation.patch`; CI proves this and allows no other override. A late group is now skipped, so
+the viewer has a gap of one group instead of a lost connection. Regression test:
+`a_group_that_arrives_late_does_not_end_the_subscription` in `crates/realtime/tests/network_impairment.rs`. Not reported upstream yet.
