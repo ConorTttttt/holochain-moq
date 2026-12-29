@@ -36,8 +36,10 @@ benchmark scoring and recommendations for adaptive streaming.
 
 Known open defect: a lost packet can end a viewer's subscription, which then
 has to reconnect (`moq-transport` 0.16.2 cancels it when a group arrives late).
-Real networks between machines, physical camera capture and measured A/V skew on
-hardware have no recorded results. Decisions waiting for the owner are in
+Physical camera capture and A/V skew on hardware have no recorded results. Runs
+from a Linux publisher to a Windows viewer on 5 December 2026 are recorded in
+[INTEGRATION-PROGRESS.md](docs/INTEGRATION-PROGRESS.md); the code merged with
+PR #29 has not been re-tested between machines. Decisions waiting for the owner are in
 [OWNER-DECISIONS.md](docs/sprint36/OWNER-DECISIONS.md).
 
 Phase 2.5 was built while no wasm toolchain was available: it proved the
