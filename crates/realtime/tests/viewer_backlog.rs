@@ -224,7 +224,7 @@ async fn a_viewer_that_takes_no_streams_is_bounded_and_then_closed() {
 
 /// Forward UDP between one client and `to`, at most `rate` bytes a second towards the client: a link
 /// slower than the stream. It delays and does not drop: when loss lets a group arrive after a newer
-/// one, `moq-transport` 0.16.2 ends the viewer's subscription, which is a different matter.
+/// one, that group is skipped, which is a different matter (see `network_impairment.rs`).
 async fn slow_link(to: SocketAddr, rate: usize) -> SocketAddr {
     const QUEUE: usize = 65536;
     let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());

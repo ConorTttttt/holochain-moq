@@ -34,8 +34,6 @@ benchmark scoring and recommendations for adaptive streaming.
 | 8+ | Social DNA: profiles, follows, categories, moderation | **done, tested** - `dnas/moq_social`, `crates/holochain-e2e/tests/social_dna.rs` |
 | 8+ | Hardening | **partial** - admission, receive and backlog limits are in; see [PHASE1-STABILISATION.md](docs/sprint36/PHASE1-STABILISATION.md) |
 
-Known open defect: a lost packet can end a viewer's subscription, which then
-has to reconnect (`moq-transport` 0.16.2 cancels it when a group arrives late).
 Physical camera capture and A/V skew on hardware have no recorded results. Runs
 from a Linux publisher to a Windows viewer on 5 December 2026 are recorded in
 [INTEGRATION-PROGRESS.md](docs/INTEGRATION-PROGRESS.md); the code merged with
@@ -106,7 +104,7 @@ From the manifests, `Cargo.lock` and CI workflows on `main` (2026-12-29):
 | Tool / crate | Version | Notes |
 |---|---|---|
 | `rustc` / `cargo` | 1.99.0 in CI | via `rustup`; the repository has no `rust-toolchain` file |
-| `moq-transport` | 0.16.2 (crates.io) | Cloudflare's moq-rs, wire version **`moqt-16`** (see PROTOCOL.md) |
+| `moq-transport` | 0.16.2 (crates.io, plus one patch: `vendor/`, `patches/`) | Cloudflare's moq-rs, wire version **`moqt-16`** (see PROTOCOL.md) |
 | `moq-native-ietf` | 0.10.0 (crates.io) | used by one test only, as the evidence baseline |
 | `web-transport-quinn` | 0.11.12 | WebTransport over QUIC |
 | `quinn` | 0.11.9 | QUIC implementation |

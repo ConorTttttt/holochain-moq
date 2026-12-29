@@ -1,6 +1,9 @@
 --- a/src/session/subscriber.rs
 +++ b/src/session/subscriber.rs
-@@ -1374 +1374,9 @@
+@@ -1371,7 +1371,15 @@
+             // Write the object payload.
+             // TODO SLG - object_id_delta and object status are still being ignored
+             let subgroup_writer = subgroup_writer.as_mut().ok_or(SessionError::Internal)?;
 -            let mut object_writer = subgroup_writer.create(remaining_bytes, extension_headers)?;
 +            // An older subgroup can lose its local reader when a newer one
 +            // arrives first. Abandon only that stream. The owning track can
@@ -11,10 +14,19 @@
 +                Err(ServeError::Cancel) => return Ok(()),
 +                Err(err) => return Err(err.into()),
 +            };
-@@ -1386 +1394,5 @@
+ 
+             while remaining_bytes > 0 {
+                 let chunk = reader.read_chunk(remaining_bytes).await?.ok_or_else(|| {
+@@ -1383,7 +1391,11 @@
+                     SessionError::WrongSize
+                 })?;
+                 remaining_bytes -= chunk.len();
 -                object_writer.write(chunk)?;
 +                match object_writer.write(chunk) {
 +                    Ok(()) => {}
 +                    Err(ServeError::Cancel) => return Ok(()),
 +                    Err(err) => return Err(err.into()),
 +                }
+             }
+ 
+             object_count += 1;

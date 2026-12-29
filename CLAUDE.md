@@ -103,7 +103,7 @@ The realtime layer should remain usable without Holochain.
 ### Complete
 
 * real QUIC transport
-* MoQ transport (`moq-transport` 0.16.2, wire version `moqt-16`)
+* MoQ transport (`moq-transport` 0.16.2 with one patch in `vendor/`, wire version `moqt-16`)
 * direct peer-to-peer operation
 * TLS transport identity
 * pinned transport identity verification
@@ -294,7 +294,6 @@ These are known and should not be accidentally reimplemented as part of unrelate
 
 * recovery requests/keyframes are not retried
 * encoder pipeline introduces recovery latency
-* a lost packet can end a subscription: `moq-transport` 0.16.2 cancels it when a group arrives late, and the viewer has to reconnect
 * hostile-peer hardening is partial; `moq-transport` has no byte cap of its own
 * V4L2 currently targets YUYV
 * no relay server and no NAT traversal; the applications advertise direct endpoints only
