@@ -1,13 +1,13 @@
 # Phase 1: owner decision record
 
-Status: **5, 6 and 9 are approved and done. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **5, 6 and 9 are approved and done. 2 is approved and not implemented yet. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
 | # | Decision | Recommendation | Needs a DNA change | Needs a wire change |
 |---|---|---|---|---|
 | 1 | Signer budget | Keep the fair-share model for isolated testing only | No | No |
-| 2 | Audio and video | One endpoint, one admission, two tracks; implement after 5 | No | New track name |
+| 2 | Audio and video | **APPROVED 2026-12-29, not implemented yet.** One endpoint, one admission, separate tracks; implement after 5. Two separate connections remain an option | No | New track names |
 | 3 | Allowlists | Keep the disclosure; design private lists before internet-wide use | Yes, for the private design | Yes |
 | 4 | App credential | Split into three credentials and revoke them on exit | No | No |
 | 5 | Session namespaces | **APPROVED 2026-12-29, implemented.** One namespace per session, published in the existing record; viewers check it | No | New namespace value |
@@ -46,8 +46,23 @@ approved budget.
 
 ## 2. One authenticated endpoint, separate tracks
 
-**Proposal.** Option B of [the architecture note](../network-foundations/AUDIOVISUAL-PUBLICATION-ARCHITECTURE.md): video on
-`Session.track`, audio on `<Session.track>.audio`, in the same namespace, under one admission.
+**Decision (owner, 2026-12-29).** Start with one shared connection: option B of
+[the architecture note](../network-foundations/AUDIOVISUAL-PUBLICATION-ARCHITECTURE.md). Video stays on `Session.track` and audio goes on
+`<Session.track>.audio`, in the same namespace, under one admission. `<Session.track>.audio-info` carries the audio format and the
+audio/video sync point. Not implemented yet.
+
+**Why.** Viewers find both at the address they already have, one admission check and one revocation cover both, and both tracks reconnect
+together. The cost is new multi-track code in `crates/realtime`, and that sound and picture both stop if the connection drops. They also
+share one sending limit, so audio needs priority over video.
+
+**Still an option: two separate connections** (option A of the note). Not rejected, only not first. Consider it again if sound must
+continue when the video connection fails, or if tests show that video delays the sound on a shared connection. It would need:
+
+- a way to tell a viewer which address carries the audio: a new convention or a DNA change;
+- two admissions and two signatures for each viewer of a private session, both ended on revocation;
+- matching the sound to the picture again whenever one of the two reconnects alone.
+
+The comparison comes from reading the code. Neither option has been tested.
 
 **Order.** Decide 5 first. With today's constant namespace an audio track would inherit the "session B shown as session A" problem.
 

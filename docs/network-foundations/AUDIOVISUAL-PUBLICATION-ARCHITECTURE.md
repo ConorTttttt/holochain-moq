@@ -1,5 +1,8 @@
 # Audio and video publication architecture (Sprint 3.6 Task 6)
 
+Decision: the owner chose option B (one shared connection) on 2026-12-29. Option A (two connections) remains a possible later choice. See
+decision 2 in [OWNER-DECISIONS.md](../sprint36/OWNER-DECISIONS.md).
+
 Status: EVALUATION AND INTERFACE PROPOSAL. Nothing in this document is implemented. Code facts were read from commit
 `5139eb4` (PR #16); statements marked INFERRED were not confirmed by a test. No DNA, `crates/protocol` or dependency change
 is proposed. Codex owns the browser and application audio code; this document only defines what the networking layer
