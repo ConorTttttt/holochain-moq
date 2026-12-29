@@ -40,7 +40,9 @@ pub use identity::{
     fingerprint_of_der_cert, short_fingerprint, transport_identity_from_hex,
     PinnedFingerprintVerifier,
 };
-pub use live::{LiveStats, MoqLivePublication, MAX_SUBSCRIBER_SESSIONS};
+pub use live::{
+    LiveStats, MoqLivePublication, TrackHandle, TrackSpec, MAX_SUBSCRIBER_SESSIONS, MAX_TRACKS,
+};
 pub use media::{
     expected_object, next_media, publish_media, GroupedSyntheticSource, MediaObject,
     MediaObjectSource, MediaPublication, MediaReport,
@@ -54,9 +56,9 @@ pub use recovery::{
 pub use renewal::{AdmissionRenewalFailed, RenewalPolicy, RenewingSubscription};
 pub use stats::{PublicationStats, QuicPathStats, Stat, SubscriptionStats};
 pub use subscribe::{
-    is_namespace_not_offered, is_transport_lost, AdmissionSigner, MoqKeyframeRequester,
-    MoqSubscribeNode, MoqSubscription, NamespaceNotOffered, ReceiveLimitExceeded, ReceiveLimits,
-    TransportLost, SUBSCRIPTION_QUEUE_AGE, SUBSCRIPTION_QUEUE_CAPACITY,
-    SUBSCRIPTION_QUEUE_MAX_BYTES,
+    is_namespace_not_offered, is_track_absent, is_transport_lost, AdmissionSigner,
+    MoqKeyframeRequester, MoqSubscribeNode, MoqSubscription, NamespaceNotOffered,
+    ReceiveLimitExceeded, ReceiveLimits, TrackAbsent, TransportLost, SUBSCRIPTION_QUEUE_AGE,
+    SUBSCRIPTION_QUEUE_CAPACITY, SUBSCRIPTION_QUEUE_MAX_BYTES,
 };
 pub use transport::{Publication, PublishTransport, SubscribeTransport, Subscription};

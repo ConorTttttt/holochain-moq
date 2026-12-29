@@ -36,6 +36,13 @@
 //!   `viewer_track` allow each slow viewer. A viewer that takes
 //!   nothing, or far too little, is disconnected (retryable).
 //!
+//! # Several tracks
+//!
+//! [`MoqLivePublication::bind_with_tracks`] adds tracks to the same connection, e.g. sound beside
+//! video. The publication itself writes the primary track, and each added track has a
+//! [`TrackHandle`], so that different tasks can write them. Admission, expiry and revocation belong
+//! to the connection and therefore cover every track. Only the primary track has keyframe recovery.
+//!
 //! (`MoqPublishNode`, by contrast, puts every object in one subgroup that
 //! moq-transport caches in full - the Phase 1 hello-stream ordering model.)
 
@@ -65,7 +72,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 use tokio::{sync::oneshot, task::JoinHandle, task::JoinSet};
@@ -92,12 +99,136 @@ use tokio::{sync::oneshot, task::JoinHandle, task::JoinSet};
 // reaches `publish_namespace` exactly as before: no proof, no extra latency, and no control-track
 // read before it.
 
-pub struct MoqLivePublication {
-    local_addr: SocketAddr,
+/// The most tracks one connection carries, the primary one included.
+pub const MAX_TRACKS: usize = 4;
+
+/// A track published beside the primary one (see [`MoqLivePublication::bind_with_tracks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackSpec {
+    pub name: String,
+    /// When the link cannot carry everything, tracks with a higher value are sent first. The
+    /// primary track has 0.
+    pub priority: u8,
+}
+
+/// The writing half of one track.
+struct LiveTrack {
     subgroups: SubgroupsWriter,
     // The open group for `send_object` (dropped, i.e. closed, when the next
     // group begins): (group number, its writer).
     current: Option<(u64, SubgroupWriter)>,
+    priority: u8,
+    counters: Arc<PublishCounters>,
+}
+
+impl LiveTrack {
+    fn send(&mut self, payload: Bytes) -> Result<()> {
+        self.current = None;
+        let mut subgroup = self
+            .subgroups
+            .append(self.priority)
+            .context("failed to open a MoQ subgroup")?;
+        let len = payload.len();
+        subgroup.write(payload).context("failed to write object")?;
+        self.counters.record(len);
+        Ok(())
+    }
+
+    fn send_object(&mut self, object: &MediaObject) -> Result<()> {
+        match &self.current {
+            Some((group, _)) if object.group < *group => {
+                anyhow::bail!(
+                    "group {} is older than the open group {group}",
+                    object.group
+                )
+            }
+            Some((group, _)) if object.group == *group => {}
+            _ => {
+                // Close the previous group first, then open the new one.
+                self.current = None;
+                let writer = self
+                    .subgroups
+                    .create(Subgroup {
+                        group_id: object.group,
+                        subgroup_id: 0,
+                        priority: self.priority,
+                    })
+                    .context("failed to open a MoQ group")?;
+                self.current = Some((object.group, writer));
+            }
+        }
+        let (_, writer) = self.current.as_mut().expect("group open");
+        let encoded = object.encode();
+        let len = encoded.len();
+        writer.write(encoded).context("failed to write object")?;
+        self.counters.record(len);
+        Ok(())
+    }
+}
+
+/// An added track, shared by its [`TrackHandle`] and the publication, which ends it with itself.
+type SharedTrack = Arc<Mutex<Option<LiveTrack>>>;
+
+/// Writes one track added with [`MoqLivePublication::bind_with_tracks`]. The same rules as for the
+/// primary track apply: sending never waits for a viewer, and only the newest group is kept, so
+/// objects sent in a burst can be lost.
+///
+/// Dropping it ends this track alone (viewers see a clean end). When the publication ends, so does
+/// the track, and sending fails.
+pub struct TrackHandle(SharedTrack);
+
+impl TrackHandle {
+    fn with<T>(&self, f: impl FnOnce(&mut LiveTrack) -> Result<T>) -> Result<T> {
+        f(self
+            .0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .context("the publication has ended")?)
+    }
+}
+
+impl Drop for TrackHandle {
+    fn drop(&mut self) {
+        if let Ok(mut track) = self.0.lock() {
+            *track = None;
+        }
+    }
+}
+
+#[async_trait]
+impl Publication for TrackHandle {
+    /// See [`MoqLivePublication::send`](Publication::send).
+    async fn send(&mut self, payload: Bytes) -> Result<()> {
+        self.with(|track| track.send(payload))
+    }
+}
+
+#[async_trait]
+impl MediaPublication for TrackHandle {
+    /// See [`MoqLivePublication::send_object`](MediaPublication::send_object).
+    async fn send_object(&mut self, object: &MediaObject) -> Result<()> {
+        self.with(|track| track.send_object(object))
+    }
+}
+
+/// The publication's side of the added tracks: ends them when it is dropped.
+struct AddedTracks(Vec<SharedTrack>);
+
+impl Drop for AddedTracks {
+    fn drop(&mut self) {
+        for track in &self.0 {
+            if let Ok(mut track) = track.lock() {
+                *track = None;
+            }
+        }
+    }
+}
+
+pub struct MoqLivePublication {
+    local_addr: SocketAddr,
+    primary: LiveTrack,
+    added: AddedTracks,
     // Kept alive for the life of the handle: dropping the writer closes the
     // track for every subscriber, and a reader clone keeps the track open
     // while there are zero subscribers.
@@ -106,7 +237,6 @@ pub struct MoqLivePublication {
     sessions: Arc<AtomicUsize>,
     accepted_total: Arc<AtomicU64>,
     transport: TransportCountersHandle,
-    counters: Arc<PublishCounters>,
     viewers: Arc<ViewerCounters>,
     keyframe_requests: KeyframeRequests,
     access: Option<AccessControl>,
@@ -232,6 +362,41 @@ impl MoqLivePublication {
         access: Option<AccessControl>,
         limits: PreAdmissionLimits,
     ) -> Result<Self> {
+        let (publication, _) = Self::bind_with_tracks(
+            addr,
+            cert_path,
+            key_path,
+            namespace,
+            track,
+            &[],
+            keyframe_requests,
+            access,
+            limits,
+        )?;
+        Ok(publication)
+    }
+
+    /// Like [`bind_configured`](Self::bind_configured), with tracks beside the primary one on the
+    /// same connections. Returns one [`TrackHandle`] for each entry of `added`, in that order. All
+    /// names must differ, and there can be at most [`MAX_TRACKS`] in total. Every track exists
+    /// before the first viewer is accepted; none can be added later. The limits on what a slow
+    /// viewer can make the publisher keep (`viewer_track`) apply to each track.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_with_tracks(
+        addr: SocketAddr,
+        cert_path: &Path,
+        key_path: &Path,
+        namespace: &str,
+        track: &str,
+        added: &[TrackSpec],
+        keyframe_requests: KeyframeRequests,
+        access: Option<AccessControl>,
+        limits: PreAdmissionLimits,
+    ) -> Result<(Self, Vec<TrackHandle>)> {
+        let names: Vec<&str> = std::iter::once(track)
+            .chain(added.iter().map(|t| t.name.as_str()))
+            .collect();
+        check_track_names(&names)?;
         let max_sessions = limits.max_admitted_sessions;
         let mut server = ServerEndpoint::bind(addr, cert_path, key_path, limits)
             .context("creating QUIC endpoint")?;
@@ -241,10 +406,32 @@ impl MoqLivePublication {
             namespace: TrackNamespace::from_utf8_path(namespace),
         }
         .produce();
-        let track_writer = tracks_writer
-            .create(track)
-            .context("failed to create the track")?;
-        let subgroups = track_writer.subgroups().context("track already claimed")?;
+        let mut live_tracks = Vec::with_capacity(names.len());
+        let mut create = |name: &str, priority: u8| -> Result<LiveTrack> {
+            let subgroups = tracks_writer
+                .create(name)
+                .context("failed to create the track")?
+                .subgroups()
+                .context("track already claimed")?;
+            live_tracks.push(
+                tracks_reader
+                    .clone()
+                    .get_track_reader(&TrackNamespace::from_utf8_path(namespace), name)
+                    .context("the new track is missing")?,
+            );
+            Ok(LiveTrack {
+                subgroups,
+                current: None,
+                priority,
+                counters: Arc::new(PublishCounters::default()),
+            })
+        };
+        let primary = create(track, 0)?;
+        let added = added
+            .iter()
+            .map(|t| Ok(Arc::new(Mutex::new(Some(create(&t.name, t.priority)?)))))
+            .collect::<Result<Vec<SharedTrack>>>()?;
+        let handles = added.iter().cloned().map(TrackHandle).collect();
 
         let sessions = Arc::new(AtomicUsize::new(0));
         let accepted_total = Arc::new(AtomicU64::new(0));
@@ -253,10 +440,6 @@ impl MoqLivePublication {
         let scope = NEXT_SCOPE.fetch_add(1, Ordering::SeqCst);
         let transport = server.counters_handle();
         let (control, mut control_rx) = oneshot::channel::<oneshot::Sender<()>>();
-        let live_track = tracks_reader
-            .clone()
-            .get_track_reader(&TrackNamespace::from_utf8_path(namespace), track)
-            .context("the new track is missing")?;
         let viewers = Arc::new(ViewerCounters::default());
         let task_viewers = viewers.clone();
         let hub = keyframe_requests.clone();
@@ -313,7 +496,7 @@ impl MoqLivePublication {
                             deadline,
                             closer,
                             permit,
-                            live_track: live_track.clone(),
+                            live_tracks: live_tracks.clone(),
                             viewers: task_viewers.clone(),
                             hub: hub.clone(),
                             access: task_access.clone(),
@@ -342,22 +525,22 @@ impl MoqLivePublication {
             while tasks.join_next().await.is_some() {}
         });
 
-        Ok(Self {
+        let publication = Self {
             local_addr,
-            subgroups,
-            current: None,
+            primary,
+            added: AddedTracks(added),
             _tracks_writer: tracks_writer,
             _tracks_reader: tracks_reader,
             sessions,
             accepted_total,
             transport,
-            counters: Arc::new(PublishCounters::default()),
             viewers,
             keyframe_requests,
             access,
             accept_task,
             control,
-        })
+        };
+        Ok((publication, handles))
     }
 
     /// The access registry this publication enforces, if it was bound with one.
@@ -383,7 +566,7 @@ impl MoqLivePublication {
             sessions: self.sessions.clone(),
             accepted_total: self.accepted_total.clone(),
             transport: self.transport.clone(),
-            counters: self.counters.clone(),
+            counters: self.primary.counters.clone(),
             viewers: self.viewers.clone(),
         }
     }
@@ -419,21 +602,20 @@ impl MoqLivePublication {
         // dropping `_tracks_writer` ends the track.
         let Self {
             local_addr: _,
-            subgroups,
-            current,
+            primary,
+            added,
             _tracks_writer,
             _tracks_reader,
             sessions: _,
             accepted_total: _,
             transport: _,
-            counters: _,
             viewers: _,
             keyframe_requests: _,
             access: _,
             accept_task,
             control,
         } = self;
-        drop((control, current, subgroups, _tracks_writer, _tracks_reader));
+        drop((control, primary, added, _tracks_writer, _tracks_reader));
         // The task already self-bounds its wind-down with `SESSION_DRAIN` and
         // `abort_all`, so awaiting it here adds no new timeout of its own - it
         // turns "the drain runs eventually, detached" into "the drain has run
@@ -447,8 +629,8 @@ impl MoqLivePublication {
     /// dropped only afterwards, so no end-of-track signal can race the abort).
     pub async fn abort(self) {
         let Self {
-            subgroups,
-            current,
+            primary,
+            added,
             _tracks_writer,
             _tracks_reader,
             control,
@@ -460,8 +642,24 @@ impl MoqLivePublication {
             let _ = ack_rx.await;
         }
         accept_task.abort();
-        drop((current, subgroups, _tracks_writer, _tracks_reader));
+        drop((primary, added, _tracks_writer, _tracks_reader));
     }
+}
+
+/// One to [`MAX_TRACKS`] different names, for either side of a connection.
+pub(crate) fn check_track_names(names: &[&str]) -> Result<()> {
+    if names.is_empty() || names.len() > MAX_TRACKS {
+        bail!(
+            "a connection carries 1 to {MAX_TRACKS} tracks, not {}",
+            names.len()
+        );
+    }
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].contains(name) {
+            bail!("track '{name}' is listed twice");
+        }
+    }
+    Ok(())
 }
 
 /// Process-wide source of publication scope ids (see `AccessControl::register_admitted`).
@@ -505,7 +703,7 @@ impl LiveStats {
         self.sessions.load(Ordering::SeqCst)
     }
 
-    /// Objects handed to the publication so far (cumulative; see
+    /// Objects handed to the primary track so far (cumulative; see
     /// [`crate::stats::PublicationStats`]).
     pub fn objects_published(&self) -> u64 {
         self.counters.objects()
@@ -556,15 +754,7 @@ impl Publication for MoqLivePublication {
     /// subscriber. Each object is its own group, so the publication retains
     /// only the latest one (see the module docs).
     async fn send(&mut self, payload: Bytes) -> Result<()> {
-        self.current = None;
-        let mut subgroup = self
-            .subgroups
-            .append(0)
-            .context("failed to open a MoQ subgroup")?;
-        let len = payload.len();
-        subgroup.write(payload).context("failed to write object")?;
-        self.counters.record(len);
-        Ok(())
+        self.primary.send(payload)
     }
 }
 
@@ -577,34 +767,7 @@ impl MediaPublication for MoqLivePublication {
     /// subscriber is served that group from its first object. Don't mix with
     /// [`Publication::send`] (which makes every object its own group).
     async fn send_object(&mut self, object: &MediaObject) -> Result<()> {
-        match &self.current {
-            Some((group, _)) if object.group < *group => {
-                anyhow::bail!(
-                    "group {} is older than the open group {group}",
-                    object.group
-                )
-            }
-            Some((group, _)) if object.group == *group => {}
-            _ => {
-                // Close the previous group first, then open the new one.
-                self.current = None;
-                let writer = self
-                    .subgroups
-                    .create(Subgroup {
-                        group_id: object.group,
-                        subgroup_id: 0,
-                        priority: 0,
-                    })
-                    .context("failed to open a MoQ group")?;
-                self.current = Some((object.group, writer));
-            }
-        }
-        let (_, writer) = self.current.as_mut().expect("group open");
-        let encoded = object.encode();
-        let len = encoded.len();
-        writer.write(encoded).context("failed to write object")?;
-        self.counters.record(len);
-        Ok(())
+        self.primary.send_object(object)
     }
 }
 
@@ -627,11 +790,16 @@ struct SessionCtx {
     deadline: tokio::time::Instant,
     closer: quic_transport::SessionCloser,
     permit: quic_transport::PreAdmissionPermit,
-    live_track: TrackReader,
+    live_tracks: Vec<TrackReader>,
     viewers: Arc<ViewerCounters>,
     hub: KeyframeRequests,
     access: Option<AccessControl>,
 }
+
+/// The viewer left a group of some track waiting for too long.
+#[derive(Debug, thiserror::Error)]
+#[error("the viewer did not take the stream")]
+struct ViewerStalled;
 
 /// Close the session with a fixed code/reason and give the close a moment to reach the peer.
 async fn refuse(
@@ -663,7 +831,7 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
         deadline,
         closer,
         permit,
-        live_track,
+        live_tracks,
         viewers,
         hub,
         access,
@@ -830,28 +998,41 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
         );
         closer.raise_receive_limits();
 
-        // This viewer's own track, so that it cannot make the publisher keep more than its limits.
+        // This viewer's own tracks, so that it cannot make the publisher keep more than its limits.
         let (mut viewer_tracks, _, reader) = serve::Tracks {
-            namespace: live_track.namespace.clone(),
+            namespace: live_tracks[0].namespace.clone(),
         }
         .produce();
-        let viewer_track = viewer_tracks
-            .create(live_track.name.clone())
-            .context("failed to create the viewer's track")?
-            .subgroups()
-            .context("the viewer's track is already claimed")?;
+        let viewers = &viewers;
+        let mut copies = Vec::with_capacity(live_tracks.len());
+        for live_track in live_tracks {
+            let viewer_track = viewer_tracks
+                .create(live_track.name.clone())
+                .context("failed to create the viewer's track")?
+                .subgroups()
+                .context("the viewer's track is already claimed")?;
+            copies.push(async move {
+                let TrackReaderMode::Subgroups(source) = live_track.mode().await? else {
+                    bail!("the live track has no groups");
+                };
+                match viewer_track::run(source, viewer_track, ViewerLimits::default(), viewers)
+                    .await?
+                {
+                    // The viewer is told by the end of its track.
+                    viewer_track::Ended::Source => Ok(()),
+                    viewer_track::Ended::Stalled => Err(ViewerStalled.into()),
+                }
+            });
+        }
+        // Resolves only with the reason to end the session.
         let copy_to_viewer = async move {
-            let TrackReaderMode::Subgroups(source) = live_track.mode().await? else {
-                bail!("the live track has no groups");
-            };
-            let ended =
-                viewer_track::run(source, viewer_track, ViewerLimits::default(), &viewers).await?;
-            if ended == viewer_track::Ended::Source {
-                // The viewer is told by the end of its track.
-                drop(viewer_tracks);
-                std::future::pending::<()>().await;
+            match futures::future::try_join_all(copies).await {
+                Err(err) => err,
+                Ok(_) => {
+                    drop(viewer_tracks);
+                    std::future::pending::<anyhow::Error>().await
+                }
             }
-            Ok(ended)
         };
 
         let expiry = async {
@@ -870,13 +1051,12 @@ async fn serve_session(ctx: SessionCtx) -> Result<()> {
             }
             // Must stay `biased` and ahead of `publish_namespace`: when the copy yields after a
             // hand-over, that branch picks the group up before the copy can replace it.
-            res = copy_to_viewer => {
-                if res? == viewer_track::Ended::Stalled {
+            err = copy_to_viewer => {
+                if err.is::<ViewerStalled>() {
                     // Retryable: the viewer may come back, but not with what it left waiting.
                     refuse(&closer, &waiter, Refusal::Overload).await;
-                    bail!("the viewer did not take the stream");
                 }
-                unreachable!("only a stall ends the copy");
+                return Err(err);
             }
             res = publisher.publish_namespace(reader) => res.context("failed to serve namespace"),
             // Never ends the session: a subscriber without recovery is fine.

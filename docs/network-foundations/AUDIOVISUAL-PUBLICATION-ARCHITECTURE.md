@@ -3,7 +3,14 @@
 Decision: the owner chose option B (one shared connection) on 2026-12-29. Option A (two connections) remains a possible later choice. See
 decision 2 in [OWNER-DECISIONS.md](../sprint36/OWNER-DECISIONS.md).
 
-Status: EVALUATION AND INTERFACE PROPOSAL. Nothing in this document is implemented. Code facts were read from commit
+Implemented in `crates/realtime` (tests: `tests/shared_tracks.rs`), with these differences from section 3:
+- `bind_with_tracks` takes the primary track by name and the others as `TrackSpec { name, priority }`. The publication keeps writing the
+  primary track itself and returns a `TrackHandle` for each other one. There is no `recovery` flag: recovery is always the primary track's.
+- `subscribe_tracks_with_cancel` returns one `MoqSubscription` for each track. As with admission, `TrackAbsent` is reported by the first
+  `recv()`, because the subscribe call returns before the publisher answers.
+- `RenewingSubscription` still renews a single track. No application uses it.
+
+Status of the rest: EVALUATION AND INTERFACE PROPOSAL. Code facts were read from commit
 `5139eb4` (PR #16); statements marked INFERRED were not confirmed by a test. No DNA, `crates/protocol` or dependency change
 is proposed. Codex owns the browser and application audio code; this document only defines what the networking layer
 must provide.
