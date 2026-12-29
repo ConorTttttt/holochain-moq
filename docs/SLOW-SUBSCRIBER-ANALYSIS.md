@@ -39,7 +39,7 @@ Without weakening any `live_fanout.rs` assertion or changing the media wire form
    - Early `SubgroupReader` abandonment (tried on `fix/realtime-bounded-staleness` with a 100 ms stall grace) triggers `Err(ServeError::Cancel)` in `moq-transport 0.16.2` (`src/session/subscriber.rs:1374,1386`) when a delayed or retransmitted packet for an abandoned subgroup arrives over a lossy/delayed link.
    - `moq-transport 0.16.2` (and `0.16.4`) propagates that subgroup-local cancellation as a terminal session error, killing the entire subscription (`0/4` impaired-path passes on locked `0.16.2` vs `4/4` with the local backport patch).
    - Per Sprint 2.5 Gate B decision, `forward_subgroups` remains sequential while `moq-transport 0.16.2` is pinned in `Cargo.lock`, preserving impaired-path resilience (`network_impairment.rs`) alongside `ObjectQueue` age bounding.
-   - The unapplied upstream reference backport is preserved at [patches/moq-transport-0.16.2-subgroup-cancellation.patch](../patches/moq-transport-0.16.2-subgroup-cancellation.patch), and full Sprint 2.5 verification results are recorded in [docs/sprint25/TRANSPORT-CONVERGENCE.md](sprint25/TRANSPORT-CONVERGENCE.md).
+   - The backport, applied to `vendor/moq-transport` since 2026-12-29, is at [patches/moq-transport-0.16.2-subgroup-cancellation.patch](../patches/moq-transport-0.16.2-subgroup-cancellation.patch), and full Sprint 2.5 verification results are recorded in [docs/sprint25/TRANSPORT-CONVERGENCE.md](sprint25/TRANSPORT-CONVERGENCE.md).
 
 ## 4. Reproducing Diagnostic Runs
 
