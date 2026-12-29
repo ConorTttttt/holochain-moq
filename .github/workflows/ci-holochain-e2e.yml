@@ -39,9 +39,29 @@ env:
 
 jobs:
   holochain-e2e:
-    name: Holochain 0.7.0 DNA Verification & Two-Conductor E2E
+    name: Holochain 0.7.0 E2E (${{ matrix.suite }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    # Two halves of about equal length, each on its own runner. Hosted runner
+    # speed varies about 2x, and the whole suite in one job came within 4 minutes
+    # of the limit on a slow one. Tests still run serially within each runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: dna
+            binaries: dna_sweettest # social_dna has its own step below
+          - suite: media
+            binaries: >-
+              audio_stream
+              boundaries
+              encoded_media
+              generated_stream
+              grouped_media
+              holochain_to_moq
+              keyframe_recovery
+              live_fanout
+              screenshare
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -83,22 +103,13 @@ jobs:
 
       - name: Run non-social_dna Holochain E2E binaries serially
         env:
+          E2E_BINARIES: ${{ matrix.binaries }}
           MOQ_SCREENSHARE_CORE_CAPTURE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           unset CARGO_TARGET_DIR
           mkdir -p "${RUNNER_TEMP}/moq-e2e-tmp"
           export TMPDIR="${RUNNER_TEMP}/moq-e2e-tmp"
-          for bin in \
-            audio_stream \
-            boundaries \
-            dna_sweettest \
-            encoded_media \
-            generated_stream \
-            grouped_media \
-            holochain_to_moq \
-            keyframe_recovery \
-            live_fanout \
-            screenshare; do
+          for bin in ${E2E_BINARIES}; do
             echo "==> Running holochain-moq-e2e binary: ${bin}"
             if [[ "${bin}" == screenshare && "${MOQ_SCREENSHARE_CORE_CAPTURE}" == true ]]; then
               export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="bash ${GITHUB_WORKSPACE}/scripts/ci/run-screenshare-with-backtrace.sh"
@@ -107,7 +118,7 @@ jobs:
           done
 
       - name: Run social_dna Holochain E2E binary serially (transparent reporting)
-        if: ${{ !cancelled() && steps.verify-dna.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.suite == 'dna' && steps.verify-dna.outcome == 'success' }}
         run: |
           unset CARGO_TARGET_DIR
           mkdir -p "${RUNNER_TEMP}/moq-e2e-social-tmp"
