@@ -11,6 +11,7 @@ use crate::{
         SigningRoute, ACCESS_POLICY_CHANGED_CODE, ADMISSION_EXPIRED_CODE, ADMISSION_REFUSED_CODE,
         PREADMISSION_OVERLOAD_CODE,
     },
+    live::check_track_names,
     recovery::{
         encode_request, KeyframeRequester, RecoveryError, CONTROL_NAMESPACE, CONTROL_TRACK,
     },
@@ -26,9 +27,10 @@ use holochain_moq_protocol::{
 };
 use moq_transport::{
     coding::TrackNamespace,
+    message::RequestErrorCode,
     serve::{
-        self, StreamReader, SubgroupsReader, SubgroupsWriter, TrackReader, TrackReaderMode,
-        TracksReader, TracksWriter,
+        self, ServeError, StreamReader, SubgroupsReader, SubgroupsWriter, TrackReader,
+        TrackReaderMode, TrackWriter, TracksReader, TracksWriter,
     },
     session::{Publisher, Session, Subscriber},
 };
@@ -209,7 +211,8 @@ impl SubscribeTransport for MoqSubscribeNode {
     /// afterwards, in the background, and a refusal (or an admission timeout) surfaces at the first
     /// `recv()`. Use [`MoqSubscribeNode::subscribe_with_cancel`] to be able to abort that phase.
     async fn subscribe(&mut self, track: &str) -> Result<MoqSubscription> {
-        self.subscribe_inner(track, std::future::pending()).await
+        self.subscribe_with_cancel(track, std::future::pending())
+            .await
     }
 
     async fn disconnect(mut self) -> Result<()> {
@@ -234,14 +237,30 @@ impl MoqSubscribeNode {
         track: &str,
         cancel: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<MoqSubscription> {
-        self.subscribe_inner(track, cancel).await
+        let mut subscriptions = self.subscribe_tracks_with_cancel(&[track], cancel).await?;
+        Ok(subscriptions.pop().expect("one for each track"))
     }
 
-    async fn subscribe_inner(
+    /// [`subscribe_with_cancel`](Self::subscribe_with_cancel) for up to
+    /// [`MAX_TRACKS`](crate::MAX_TRACKS) different tracks of the namespace over ONE connection.
+    /// Returns one subscription for each name, in the same order; they can be read by different
+    /// tasks.
+    ///
+    /// * Admission, `cancel`, refusal, expiry and a lost connection apply to the connection, so
+    ///   they end every track with the same error.
+    /// * The first track is the primary one: without it the whole subscription fails. Each other
+    ///   track is optional. If the publisher does not have it, its `recv()` returns [`TrackAbsent`]
+    ///   and the rest continues.
+    /// * A track that ends, or whose subscription is dropped, leaves the others running. The
+    ///   connection is closed when all have ended or been dropped.
+    /// * [`ReceiveLimits`] count what all tracks buffer together, and exceeding them ends every
+    ///   track.
+    pub async fn subscribe_tracks_with_cancel(
         &mut self,
-        track: &str,
+        tracks: &[&str],
         cancel: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Result<MoqSubscription> {
+    ) -> Result<Vec<MoqSubscription>> {
+        check_track_names(tracks)?;
         let (session, mut publisher, mut subscriber) = self
             .active
             .take()
@@ -270,12 +289,23 @@ impl MoqSubscribeNode {
 
         let track_namespace = TrackNamespace::from_utf8_path(&self.namespace);
         let expected_namespace = track_namespace.clone();
-        let (track_writer, track_reader) = serve::Track::new(track_namespace, track).produce();
+        let mut writers = Vec::with_capacity(tracks.len());
+        let mut readers = Vec::with_capacity(tracks.len());
+        let mut feeds = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            let (writer, reader) = serve::Track::new(track_namespace.clone(), *track).produce();
+            // The tracks share the byte budget of one subscription.
+            let queue = Arc::new(ObjectQueue::with_budget(
+                SUBSCRIPTION_QUEUE_CAPACITY,
+                SUBSCRIPTION_QUEUE_MAX_BYTES / tracks.len(),
+            ));
+            let (end, end_rx) = tokio::sync::watch::channel(None);
+            writers.push(writer);
+            readers.push((reader, queue.clone(), end_rx));
+            feeds.push(TrackFeed { queue, end });
+        }
 
-        let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
-        let forward_queue = queue.clone();
-
-        // Two independent tasks, not one `select!`: `session.run()` and
+        // Independent tasks, not one `select!`: `session.run()` and
         // `subscriber.subscribe(track_writer)` can both legitimately
         // resolve (e.g. once the subscription handshake settles) well
         // before every object has been read out of `track_reader`. Racing
@@ -283,16 +313,15 @@ impl MoqSubscribeNode {
         // it - and silently truncate the stream - the instant either of
         // the other two finished first.
         //
-        // This task's result is how the end of the stream is classified:
-        // `Ok(())` means the publisher itself signalled the end of the track
-        // (MoQT PUBLISH_DONE / TrackEnded, which `subscribe()` reports as
-        // success); anything else - the session dying, or the publisher
+        // This task classifies how each track ended: `End::Clean` means the
+        // publisher itself signalled the end of that track (MoQT PUBLISH_DONE /
+        // TrackEnded, see `run_track`); anything else - the session dying, or the publisher
         // ending the subscription with an error - is a failure. `biased`
         // so a clean end always wins over the session closing right after it.
         let (control, control_reader) = ControlWriter::new()?;
         let control_for_task = control.clone();
-        let session_queue = queue.clone();
-        let session_task: JoinHandle<Result<()>> = tokio::spawn(async move {
+        let session_task = tokio::spawn(async move {
+            let feeds = &feeds;
             let res: Result<()> = async move {
             let mut outer_cancel = cancel_rx.clone();
             let mut cancel_rx = cancel_rx;
@@ -377,10 +406,7 @@ impl MoqSubscribeNode {
                     announced_keepalive = Some(announced);
                 }
                 let result = if presenting_proof {
-                    subscriber
-                        .subscribe(track_writer)
-                        .await
-                        .context("subscription ended with an error")
+                    run_tracks(subscriber.clone(), writers, feeds).await
                 } else {
                     // A public session has no proof to wait behind, so `subscribe` starts
                     // straight away - but the publisher's `PUBLISH_NAMESPACE` still has to be
@@ -419,9 +445,7 @@ impl MoqSubscribeNode {
                         std::future::pending::<Result<()>>().await
                     };
                     tokio::select! {
-                        res = subscriber.subscribe(track_writer) => {
-                            res.context("subscription ended with an error")
-                        }
+                        res = run_tracks(subscriber.clone(), writers, feeds) => res,
                         res = acknowledge => res,
                     }
                 };
@@ -486,7 +510,7 @@ impl MoqSubscribeNode {
                     // refusal close arrives. Give the session a moment to say why it
                     // ended, so a refusal is not misreported as a lost transport.
                     Err(e) if presenting_proof => {
-                        match tokio::time::timeout(std::time::Duration::from_millis(500), &mut run).await {
+                        match tokio::time::timeout(SESSION_REASON_WAIT, &mut run).await {
                             Ok(res) => match classify_run(res) {
                                 Err(typed)
                                     if refusal_reason(&typed).is_some()
@@ -505,43 +529,133 @@ impl MoqSubscribeNode {
             }
             }
             .await;
-            // A FAILED session ends the subscription even if the track never produced an object
-            // (so `forward_objects` is still waiting for its mode): without this `recv()` would
-            // wait forever on a silent publisher that expired or refused us. A clean end is left to
-            // `forward_objects`, which delivers every remaining object first.
-            if res.is_err() {
-                session_queue.close();
+            // A FAILED session ends every track that has not ended yet, even one that never
+            // produced an object (so `forward_objects` is still waiting for its mode): without
+            // this `recv()` would wait forever on a silent publisher that expired or refused us.
+            // A clean end is left to `forward_objects`, which delivers every remaining object
+            // first.
+            if let Err(err) = res {
+                let end = End::from_error(&err);
+                for feed in feeds {
+                    feed.fail(end.clone());
+                }
             }
-            res
         });
+        let session_task = Arc::new(AbortOnDrop(session_task));
         let limits = self.receive_limits;
+        let budget = Arc::new(Budget::default());
         let breach: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
-        let forward_breach = breach.clone();
-        let forward_task: JoinHandle<Result<()>> = tokio::spawn(async move {
-            let _close = CloseOnDrop(forward_queue.clone());
-            let res = forward_objects(
-                track_reader,
-                forward_queue,
-                limits,
-                limit_closer,
-                forward_breach,
-            )
-            .await;
-            if let Err(err) = &res {
-                tracing::warn!(?err, "forwarding objects from track ended with an error");
-            }
-            res
-        });
-
-        Ok(MoqSubscription {
-            queue,
-            control,
-            end: None,
-            breach,
-            _session_task: session_task,
-            _forward_task: forward_task,
-        })
+        Ok(readers
+            .into_iter()
+            .map(|(track_reader, queue, end_rx)| {
+                let forward = forward_objects(
+                    track_reader,
+                    queue.clone(),
+                    limits,
+                    budget.clone(),
+                    limit_closer.clone(),
+                    breach.clone(),
+                );
+                let close = CloseOnDrop(queue.clone());
+                let forward_task = tokio::spawn(async move {
+                    let _close = close;
+                    if let Err(err) = forward.await {
+                        tracing::warn!(?err, "forwarding objects from track ended with an error");
+                    }
+                });
+                MoqSubscription {
+                    queue,
+                    control: control.clone(),
+                    end: None,
+                    end_rx,
+                    breach: breach.clone(),
+                    _session_task: session_task.clone(),
+                    _forward_task: AbortOnDrop(forward_task),
+                }
+            })
+            .collect())
     }
+}
+
+/// The session task's side of one subscribed track.
+struct TrackFeed {
+    queue: Arc<ObjectQueue>,
+    end: tokio::sync::watch::Sender<Option<End>>,
+}
+
+impl TrackFeed {
+    /// Record how the track ended. The first reason stays.
+    fn ended(&self, end: End) {
+        self.end.send_if_modified(|current| {
+            let first = current.is_none();
+            if first {
+                *current = Some(end);
+            }
+            first
+        });
+    }
+
+    /// The track failed: wake its reader even if no object ever came.
+    fn fail(&self, end: End) {
+        self.ended(end);
+        self.queue.close();
+    }
+}
+
+/// How long the session is given to say why it ended before a failure is reported without a reason.
+const SESSION_REASON_WAIT: Duration = Duration::from_millis(500);
+
+/// Subscribe to every track and wait until all have ended. An error is a failure of the session or
+/// of the primary (first) track; the other tracks fail on their own.
+async fn run_tracks(
+    subscriber: Subscriber,
+    writers: Vec<TrackWriter>,
+    feeds: &[TrackFeed],
+) -> Result<()> {
+    let tracks = writers.into_iter().zip(feeds).enumerate();
+    let running = futures::future::try_join_all(
+        tracks.map(|(i, (writer, feed))| run_track(subscriber.clone(), writer, feed, i == 0)),
+    );
+    running.await?;
+    Ok(())
+}
+
+async fn run_track(
+    mut subscriber: Subscriber,
+    writer: TrackWriter,
+    feed: &TrackFeed,
+    primary: bool,
+) -> Result<()> {
+    let mut accepted = false;
+    let subscribe = async {
+        let subscription = subscriber.subscribe_open(writer).await?;
+        accepted = true;
+        subscription.closed().await
+    };
+    let res = tokio::select! {
+        res = subscribe => res,
+        // The application dropped this track; leaving here unsubscribes from it.
+        _ = feed.end.closed() => return Ok(()),
+    };
+    match res {
+        Ok(()) => feed.ended(End::Clean),
+        // Dropped at this very moment: not a failure of the connection.
+        Err(_) if feed.end.is_closed() => {}
+        Err(err) if primary => {
+            return Err(anyhow::Error::new(err).context("subscription ended with an error"));
+        }
+        Err(ServeError::Closed(code))
+            if !accepted && code == RequestErrorCode::DoesNotExist as u64 =>
+        {
+            feed.fail(End::Absent);
+        }
+        Err(err) => {
+            // When the whole session is ending, it reports the reason for every track.
+            tokio::time::sleep(SESSION_REASON_WAIT).await;
+            feed.fail(End::Failed(format!("subscription ended with an error: {err}")));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves once the caller's cancel future has fired.
@@ -556,6 +670,7 @@ async fn forward_objects(
     track_reader: TrackReader,
     queue: Arc<ObjectQueue>,
     limits: ReceiveLimits,
+    budget: Arc<Budget>,
     closer: Option<crate::quic_transport::SessionCloser>,
     breach: Arc<Mutex<Option<&'static str>>>,
 ) -> Result<()> {
@@ -564,8 +679,10 @@ async fn forward_objects(
         .await
         .context("failed to get track mode")?
     {
-        TrackReaderMode::Stream(stream) => forward_stream(stream, queue, limits).await,
-        TrackReaderMode::Subgroups(subgroups) => forward_subgroups(subgroups, queue, limits).await,
+        TrackReaderMode::Stream(stream) => forward_stream(stream, queue, limits, budget).await,
+        TrackReaderMode::Subgroups(subgroups) => {
+            forward_subgroups_with(subgroups, queue, limits, budget).await
+        }
         TrackReaderMode::Datagrams(mut datagrams) => {
             while let Some(datagram) = datagrams.read().await? {
                 queue.push(datagram.payload);
@@ -603,7 +720,9 @@ async fn forward_objects(
 ///
 /// Scope. Subgroup tracks (what `MoqLivePublication` produces) are read by one task PER subgroup
 /// and accounted across ALL subgroups of the subscription (`max_subscription_*`), so a stalled
-/// subgroup cannot hide a flood on the next ones. A stream-mode track delivers its groups in
+/// subgroup cannot hide a flood on the next ones. Tracks subscribed together
+/// ([`MoqSubscribeNode::subscribe_tracks_with_cancel`]) share the byte and object counts; only
+/// `max_subscription_subgroups` applies to each. A stream-mode track delivers its groups in
 /// order on one QUIC stream, so only the current group can grow (per-group limits apply).
 /// Datagram tracks are not accounted (a datagram is at most one QUIC packet).
 ///
@@ -688,8 +807,11 @@ async fn forward_stream(
     mut stream_reader: StreamReader,
     queue: Arc<ObjectQueue>,
     limits: ReceiveLimits,
+    budget: Arc<Budget>,
 ) -> Result<()> {
     while let Some(mut group) = stream_reader.next().await? {
+        // `moq-transport` keeps the whole group until it ends, so it counts until then.
+        let acct = FeedAcct::new(budget.clone());
         let mut group_bytes = 0usize;
         let mut group_objects = 0usize;
         while let Some(mut object) = group.next().await? {
@@ -706,6 +828,7 @@ async fn forward_stream(
                 }
                 .into());
             }
+            acct.add(0, 1, &limits)?;
             let mut buf = Vec::new();
             while let Some(chunk) = object.read().await? {
                 group_bytes = group_bytes.saturating_add(chunk.len());
@@ -721,6 +844,7 @@ async fn forward_stream(
                     }
                     .into());
                 }
+                acct.add(chunk.len(), 0, &limits)?;
                 buf.extend_from_slice(&chunk);
             }
             queue.push(Bytes::from(buf));
@@ -729,7 +853,8 @@ async fn forward_stream(
     Ok(())
 }
 
-/// Bytes/objects buffered across all subgroups of one subscription.
+/// Bytes/objects buffered across all subgroups of one subscription, or of all tracks subscribed
+/// together.
 #[derive(Default)]
 struct Budget {
     bytes: std::sync::atomic::AtomicUsize,
@@ -917,6 +1042,7 @@ async fn read_subgroup(
     }
 }
 
+#[cfg(test)]
 async fn forward_subgroups(
     subgroups_reader: SubgroupsReader,
     queue: Arc<ObjectQueue>,
@@ -1148,6 +1274,7 @@ impl Drop for CloseOnDrop {
 /// report how the subscription ended.
 const END_SIGNAL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[derive(Clone)]
 enum End {
     Clean,
     Failed(String),
@@ -1165,6 +1292,8 @@ enum End {
     SignerBudget(Duration),
     /// The publisher announced another namespace than the one asked for.
     NamespaceNotOffered,
+    /// The publisher does not have this optional track.
+    Absent,
 }
 
 impl End {
@@ -1180,6 +1309,7 @@ impl End {
             End::ReceiveLimit(what) => Err(anyhow::Error::new(ReceiveLimitExceeded { what })),
             End::SignerBudget(wait) => Err(anyhow::Error::new(SignerBudgetExhausted::new(*wait))),
             End::NamespaceNotOffered => Err(anyhow::Error::new(NamespaceNotOffered)),
+            End::Absent => Err(anyhow::Error::new(TrackAbsent)),
             End::Failed(msg) => Err(anyhow::Error::new(TransportLost(msg.clone()))),
         }
     }
@@ -1298,21 +1428,46 @@ pub fn is_namespace_not_offered(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.is::<NamespaceNotOffered>())
 }
 
+/// The publisher does not have this optional track, e.g. a share without sound. Reported by
+/// `recv()` of a track other than the first in [`MoqSubscribeNode::subscribe_tracks_with_cancel`];
+/// the other tracks continue. Not a [`TransportLost`]: trying again would not help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the publisher does not have this track")]
+pub struct TrackAbsent;
+
+/// Is this (or any error it wraps) a [`TrackAbsent`]?
+pub fn is_track_absent(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| e.is::<TrackAbsent>())
+}
+
 /// A single subscribed track, yielding ephemeral objects as they arrive.
+///
+/// Dropping a subscription is an intentional disconnect: it aborts its reader task and, with the
+/// last subscription of the connection, the session task (no background work is spawned, it
+/// cannot block, and it is idempotent - the tasks are simply cancelled). The
+/// publisher observes that connection go away and releases only this
+/// subscriber's session; other subscribers and the source are unaffected.
+/// There is no graceful UNSUBSCRIBE for the last one: from the publisher's side it
+/// looks like a peer that closed its connection. Rejoining is a
+/// new subscription.
 pub struct MoqSubscription {
     queue: Arc<ObjectQueue>,
     control: Arc<Mutex<ControlWriter>>,
     end: Option<End>,
+    /// How the track ended, from the session task.
+    end_rx: tokio::sync::watch::Receiver<Option<End>>,
     /// Set by the forwarder when the publisher exceeded the receive limits.
     breach: Arc<Mutex<Option<&'static str>>>,
-    _session_task: JoinHandle<Result<()>>,
-    _forward_task: JoinHandle<Result<()>>,
+    // Shared by the tracks of one connection.
+    _session_task: Arc<AbortOnDrop>,
+    _forward_task: AbortOnDrop,
 }
 
 impl MoqSubscription {
     /// A handle for asking the publisher for a new keyframe. Cloneable; usable
     /// from the decoder without knowing about MoQ. Requests are sent on the
-    /// reverse control track (see the `recovery` module).
+    /// reverse control track (see the `recovery` module) and concern the publication's primary
+    /// track, whichever track this subscription reads.
     pub fn keyframe_requester(&self) -> MoqKeyframeRequester {
         MoqKeyframeRequester(self.control.clone())
     }
@@ -1355,21 +1510,6 @@ impl MoqSubscription {
     }
 }
 
-/// Dropping a subscription is an intentional disconnect: it aborts this
-/// subscription's session and reader tasks (no background work is spawned, it
-/// cannot block, and it is idempotent - the tasks are simply cancelled). The
-/// publisher observes that connection go away and releases only this
-/// subscriber's session; other subscribers and the source are unaffected.
-/// There is no graceful UNSUBSCRIBE: from the publisher's side a dropped
-/// subscription looks like a peer that closed its connection. Rejoining is a
-/// new subscription.
-impl Drop for MoqSubscription {
-    fn drop(&mut self) {
-        self._session_task.abort();
-        self._forward_task.abort();
-    }
-}
-
 #[async_trait]
 impl Subscription for MoqSubscription {
     /// Next object, `Ok(None)` once the publisher has *cleanly* ended the
@@ -1391,10 +1531,13 @@ impl Subscription for MoqSubscription {
         let end = if let Some(what) = breached {
             End::ReceiveLimit(what)
         } else {
-            match tokio::time::timeout(END_SIGNAL_WAIT, &mut self._session_task).await {
-                Ok(Ok(Ok(()))) => End::Clean,
-                Ok(Ok(Err(err))) => End::from_error(&err),
-                Ok(Err(join_err)) => End::Failed(format!("subscription task failed: {join_err}")),
+            let signalled = async {
+                let end = self.end_rx.wait_for(|end| end.is_some()).await;
+                end.map(|end| end.clone())
+            };
+            match tokio::time::timeout(END_SIGNAL_WAIT, signalled).await {
+                Ok(Ok(end)) => end.expect("waited for"),
+                Ok(Err(_)) => End::Failed("subscription task failed".to_string()),
                 Err(_) => End::Failed(
                     "the track closed but the publisher never signalled a clean end".to_string(),
                 ),
@@ -1749,6 +1892,51 @@ mod budget_tests {
             res.unwrap_err().to_string().contains("still running"),
             "no budget: nothing stops the buffering"
         );
+    }
+
+    /// Two tracks of one connection: each stays inside the budget on its own, and together they
+    /// exceed it, so a publisher cannot multiply the budget with more tracks.
+    #[tokio::test]
+    async fn tracks_of_one_connection_share_one_budget() {
+        let limits = ReceiveLimits {
+            max_subscription_objects: 1_500,
+            ..Default::default()
+        };
+        let budget = Arc::new(Budget::default());
+        let mut forwards = Vec::new();
+        let mut keep = Vec::new();
+        for track in 0..2 {
+            let (mut writer, reader) = produce();
+            let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
+            forwards.push(tokio::spawn(forward_subgroups_with(
+                reader,
+                queue,
+                limits,
+                budget.clone(),
+            )));
+            // A stalled group, and 1000 objects waiting behind it.
+            let stalled = writer.create(sg(0)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut waiting = writer.create(sg(1)).unwrap();
+            for _ in 0..1_000 {
+                let _ = waiting.write(Bytes::from_static(b"x"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            keep.push((writer, stalled, waiting));
+            if track == 0 {
+                assert!(!forwards[0].is_finished(), "1000 of 1500 objects");
+            }
+        }
+        let second = forwards.pop().unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(3), second)
+            .await
+            .expect("the shared budget must trip")
+            .unwrap()
+            .expect_err("a breach");
+        let breach = err.downcast_ref::<ReceiveLimitExceeded>().unwrap();
+        assert_eq!(breach.what, "subscription objects");
+        assert!(!forwards[0].is_finished(), "the first track did not grow");
+        forwards[0].abort();
     }
 
     /// M-1 (hostile): a stalled front subgroup plus an endless supply of NEW subgroups with no

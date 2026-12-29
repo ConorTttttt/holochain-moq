@@ -53,7 +53,7 @@ and `0x4144` is terminal.
 
 ## 3. Architectural decision: audio and video publication
 
-Status: **Approved by the owner on 2026-12-29. Not implemented yet.** Two separate connections remain an option: see decision 2 in
+Status: **Approved by the owner on 2026-12-29. Implemented in `crates/realtime` only; no application uses it yet.** Two separate connections remain an option: see decision 2 in
 [OWNER-DECISIONS.md](OWNER-DECISIONS.md).
 
 Decision: one publication and one QUIC endpoint carry video on `Session.track` and audio on `<Session.track>.audio`, under a single
