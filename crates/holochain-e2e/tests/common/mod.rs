@@ -9,8 +9,11 @@
 //! nothing is left behind on success or failure.
 #![allow(dead_code)]
 
+pub mod conductors;
+
 use async_trait::async_trait;
 use bytes::Bytes;
+use conductors::standard_conductors;
 use holochain::sweettest::*;
 use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory};
 use holochain_moq_node::{DirectoryError, PeerDirectory, RealtimeNode};
@@ -122,7 +125,7 @@ pub async fn network(n: usize) -> Network {
         )
         .try_init();
     let dna = build_test_dna().await.clone();
-    let mut conductors = SweetConductorBatch::standard(n).await;
+    let mut conductors = standard_conductors(n).await;
     let apps = conductors.setup_app(APP_ID, &[dna]).await.unwrap();
     let cells: Vec<SweetCell> = apps
         .into_inner()

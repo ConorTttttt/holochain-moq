@@ -100,7 +100,7 @@ Local host: 4 cores, no IPv6. "Load N" means N busy loops beside the test. Count
 | `p1_distinct_source_pool_pressure_and_recovery`: 42 refusals counted instead of 40 | **Unresolved**, existed before | Alone on an idle host: 4 of 14 runs on `1a608ff`, 1 of 14 with the memory fix. The count of refusals, or of connections the clients saw, is one or two above the expected number. A repeated first packet of a refused client may be counted twice; not proven | Open. The test's figures were not relaxed |
 | `cancellation_wins_over_the_signing_wait` (hosted 51384923940 on `1a608ff`) | Test defect (existed before) | The test assumed that viewer A signs before viewer B. Forcing B first gives the same error every time: B had signed and was closed by the publisher before the cancel came | B now starts after A has signed; same checks |
 | `nf_h35_fixes`: two cases fail locally | Environment | They bind `[::]:0`; this host has no IPv6 | Unchanged; evidence comes from hosted CI |
-| `dna_sweettest` process ends in SIGSEGV after its tests passed (hosted 47581674345 on `a1c50dc`, 51222584271 on `ad4f173`) | **Unresolved**; unsafe exit of the test conductor suspected | See "Crash at exit" below | Open |
+| A Holochain test program dies after its tests passed: `screenshare` (hosted 47581674345 on `a1c50dc`), `dna_sweettest` (51222584271 on `ad4f173`), later `holochain_to_moq` and `screenshare` again | Test-only exit race between OpenSSL and SQLCipher worker threads; reproduced outside the test programs | See "Crash at exit" below | Exit cleanup turned off in the test programs |
 | `social_dna_persists_across_conductor_restart`: `get_links response channel dropped` (hosted 47670469629, 51222584271) | **Root cause found**: defect in kitsune2, set off by the test helper | See "Restart failure" below | Test fixed, 5/5 locally (2/2 complete runs failed before). **The kitsune2 defect remains** |
 | `v2_viewer_vs_v1_publisher_shows_upgrade_hint`: proof not seen by the fake publisher | **Unresolved** | One failure in a full local workspace run, then 0/140 alone. The refusal itself was right; the fake publisher read no proof and hid the reason. Whole file again: idle 0/4, load 4 0/6, load 8 0/6 | Watch. The fake publisher now prints the reason |
 | Directory discovery, screenshare E2E crash | **Unresolved** | Not reproduced. The SIGABRT above shows no link to the SIGSEGV at exit | Watch |
@@ -190,15 +190,18 @@ The publisher cannot fully prevent it: the receiver has to ignore a late group i
 
 ### Crash at exit
 
-Both crashes came after `test result: ok`, on the two slowest of 11 compared hosted runs (`dna_sweettest` took 1276 s and 1314 s, 613 to
-929 s elsewhere) with identical test programs. One is from 5 December, so this kind of crash existed before this branch.
+Four hosted runs from 5 to 29 December ended with SIGSEGV or a glibc heap error ("double free or corruption", "munmap_chunk(): invalid
+pointer") after `test result: ok`, in three different test programs.
 
-By reading: dropping a `SweetConductor` only starts its shutdown and nobody waits for it, and the SQLite worker threads are never joined.
-A process can therefore exit while they still work, and OpenSSL, which SQLCipher uses, frees its state at exit. That would fit a slow
-host. It is **not proven**: there is no core file. An experiment kept
-`dna_sweettest` alive for 8 s after its exit handlers, where OpenSSL cleans up. All 12 tests passed and it did not crash, but **392 SQLite
-threads were still alive** then, all idle. A crash would need one of them to be working at that moment, which was not reproduced. The production conductor is a separate process, so
-this path is only in the tests; whether a real conductor can crash the same way at shutdown was not examined.
+Dropping a `SweetConductor` only starts its shutdown and nobody waits for it, and the SQLite worker threads are never joined. The program
+can therefore exit while they still close their databases. OpenSSL, which SQLCipher uses, then frees its per-thread state in an exit
+handler while those threads use or free the same state.
+
+A C program with the locked OpenSSL and SQLCipher versions and the same thread pattern crashed in 33 of 250 runs, with the same messages.
+Joining the threads first, or `OPENSSL_INIT_NO_ATEXIT`, gave 0 of 250 each. 13 of 14 core files had the crashing thread in OpenSSL's exit
+or thread cleanup. The crash itself was not captured in a hosted test program: no core file was kept.
+
+The test programs now create conductors through `tests/common/conductors.rs`, which sets that option first.
 
 ### Notes
 
