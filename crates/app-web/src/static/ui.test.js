@@ -43,7 +43,7 @@ test("remaining time formats across seconds, minutes, hours and expiry", () => {
 });
 
 test("every typed error kind has its own message; unknown kinds keep the server's text", () => {
-  const kinds = ["unauthorized", "expired", "ended", "not_found", "publisher_unavailable", "connection_failed"];
+  const kinds = ["unauthorized", "expired", "ended", "not_found", "no_longer_shared", "publisher_unavailable", "connection_failed"];
   const texts = kinds.map((k) => ui.describeError(k, "raw"));
   assert.equal(new Set(texts).size, kinds.length, "each kind is worded differently");
   for (const t of texts) assert.notEqual(t, "raw");

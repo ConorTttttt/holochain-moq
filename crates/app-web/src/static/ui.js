@@ -117,6 +117,8 @@
         return "This session has already ended.";
       case "not_found":
         return "That session could not be found. It may have ended - refresh the list.";
+      case "no_longer_shared":
+        return "This session is no longer being shared.";
       case "publisher_unavailable":
         return "The publisher could not be reached. It may have gone offline.";
       case "connection_failed":
@@ -274,6 +276,8 @@
         return headline("expired", describeError("expired", ctx.lastError));
       case "ended":
         return headline("ended", describeError("ended", ctx.lastError));
+      case "no_longer_shared":
+        return headline("ended", describeError("no_longer_shared", ctx.lastError));
       default:
         if (ctx.lastError) return headline("error", describeError(ctx.lastErrorKind, ctx.lastError));
     }

@@ -1,6 +1,6 @@
 # Phase 1: owner decision record
 
-Status: **6 is approved and done. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **6 is approved and done. 5 is approved and implemented. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
@@ -10,7 +10,7 @@ convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STAB
 | 2 | Audio and video | One endpoint, one admission, two tracks; implement after 5 | No | New track name |
 | 3 | Allowlists | Keep the disclosure; design private lists before internet-wide use | Yes, for the private design | Yes |
 | 4 | App credential | Split into three credentials and revoke them on exit | No | No |
-| 5 | Session namespaces | One namespace per session, published in the existing record | No | New namespace value |
+| 5 | Session namespaces | **APPROVED 2026-12-29, implemented.** One namespace per session, published in the existing record; viewers check it | No | New namespace value |
 | 6 | Windows pin | **APPROVED 2026-12-23, applied.** Point release 1.0.22: see [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) | No | No |
 | 7 | Holochain upgrade | Approve an assessment only | To be assessed | To be assessed |
 | 8 | Viewer that is too far behind | **Implemented as requested; confirm the limits** | No | No |
@@ -106,22 +106,31 @@ Steps (1) and (3) need no DNA change and can be one small pull request.
 served the publisher's next public session B, and the UI still says A. Admission stops this for private B (the proof names the session)
 but not for public B, which asks for no proof.
 
-**Finding.** `Session` already carries `namespace` and `track`, viewers already subscribe to the values in the record
-(`session_stream` in `crates/screenshare`), and validation only requires them to be non-empty. So no DNA or record change is needed:
-only the publisher chooses another value, `screenshare/<session id>`.
+**When it happens.** A viewer reads A's record again before every connection attempt, so this needs a record that still says live after A
+stopped: the publisher crashed (until the lease ends, 30 minutes by default), the end could not be written, or it has not arrived yet.
+A first join is then affected too, not only a reconnect.
+
+**Decision (owner, 2026-12-29).** The publisher uses `screenshare/<session id>` (`session_namespace` in `crates/screenshare`) and states it
+in the session record as before. Viewers take it from the record, as they always did. No DNA, record or message change.
+
+**The viewer's check.** The new name alone would not refuse a viewer of A: `moq-transport` parks a request for an unknown namespace, so
+the viewer would wait 30 s, reconnect and wait again. The viewer therefore compares the namespace the publisher announces with the one
+in the record. If they differ (`NamespaceNotOffered`) it looks up the endpoint once more, one second later, and then ends the watch with
+"session ... is no longer being shared" (`WatchError::NoLongerShared`).
 
 | Publisher | Viewer | Result |
 |---|---|---|
-| Old | Old or new | As today. The mix-up remains until the publisher upgrades |
-| New | Old | Works: the viewer uses the value in the record. **To be confirmed by a test with an old build** |
-| New | New | A viewer of A asks for `screenshare/A`, which B does not offer, and is refused |
+| Old | Old or new | As before. The mix-up remains until the publisher upgrades |
+| New | Old | Works: the viewer uses the value in the record. **To be confirmed by a test with an old build.** A viewer of a stale A never gets B, but waits in 30 s rounds until A's record ends or expires |
+| New | New | Works. A viewer of a stale A is told that A is no longer shared |
 
-**Migration.** None for stored data. Sessions already published keep their old value until they end; the record's namespace may not
-change during a session. Roll out publisher first; no flag day.
+**Consequence.** A publisher that restarts sharing gets a new session id, so viewers of the earlier session no longer follow it by
+accident: they must join the new session. `Sharer::bind_session` exists for a server that comes back as the same session; the app does
+not use it.
 
-**To settle before implementation.** The viewer must treat "namespace not offered" as "this session has ended" and not retry until its
-deadline. Code and tests that use the constants must read the record instead. The namespace is a label, not authentication: a dishonest
-publisher can still serve anything it likes under its own identity.
+**Migration.** None for stored data. A published session keeps its value until it ends. Upgrade publishers first; no flag day.
+
+**Limit.** The namespace is a label, not authentication: a dishonest publisher can still serve anything it likes under its own identity.
 
 **Alternative rejected.** Sending the session id in a public admission message: that is a new wire message and breaks old viewers.
 

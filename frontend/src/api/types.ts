@@ -24,6 +24,7 @@ export type WatchErrorKind =
   | 'expired'
   | 'ended'
   | 'not_found'
+  | 'no_longer_shared'
   | 'publisher_unavailable'
   | 'connection_failed';
 

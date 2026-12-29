@@ -71,9 +71,17 @@ pub fn no_probe() -> WatchProbe {
     Arc::new(|_, _| {})
 }
 
-/// MoQ namespace and track a shared screen is published under.
+/// First part of the MoQ namespace of every shared screen; see [`session_namespace`].
 pub const NAMESPACE: &str = "screenshare";
+/// The track a shared screen is published under.
 pub const TRACK: &str = "screen";
+
+/// The MoQ namespace session `id` is published under: `screenshare/<session id>`. One per session,
+/// so a viewer of an ended session is never served the same publisher's next one. Viewers take the
+/// value from the session record and never derive it. A label, not authentication.
+pub fn session_namespace(id: &SessionId) -> String {
+    format!("{NAMESPACE}/{id}")
+}
 
 /// How long a session stays joinable by default (see `ShareConfig::session_ttl`).
 pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
@@ -165,9 +173,17 @@ impl Sharer {
     /// transport identity. Nothing is announced yet. The session is public: any
     /// viewer that discovers it can join, exactly as before Stage 14F.
     pub fn bind(cfg: &ShareConfig) -> anyhow::Result<Self> {
+        Self::bind_session(cfg, SessionId(uuid::Uuid::new_v4()))
+    }
+
+    /// Like [`Self::bind`], for a session id the caller already has: a server that comes back as
+    /// the *same* session (with a new certificate) keeps its viewers, who reconnect to it. One
+    /// that comes back with [`Self::bind`] is a new session, which they do not follow.
+    pub fn bind_session(cfg: &ShareConfig, session_id: SessionId) -> anyhow::Result<Self> {
         let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&cfg.cert_dir)
             .context("creating the transport certificate")?;
-        let publication = MoqLivePublication::bind(cfg.bind, &cert, &key, NAMESPACE, TRACK)
+        let namespace = session_namespace(&session_id);
+        let publication = MoqLivePublication::bind(cfg.bind, &cert, &key, &namespace, TRACK)
             .context("binding the MoQ server")?;
         let endpoint = Endpoint {
             kind: EndpointKind::Direct,
@@ -179,7 +195,7 @@ impl Sharer {
             endpoint,
             av1: cfg.av1.clone(),
             session_ttl: cfg.session_ttl,
-            session_id: SessionId(uuid::Uuid::new_v4()),
+            session_id,
             allowed: None,
             access: None,
             stream_kind: StreamKind::Screen,
@@ -215,7 +231,7 @@ impl Sharer {
             cfg.bind,
             &cert,
             &key,
-            NAMESPACE,
+            &session_namespace(&session_id),
             TRACK,
             Default::default(),
             access.clone(),
@@ -314,7 +330,7 @@ impl Sharer {
             self.stream_kind,
             created_at,
             created_at.saturating_add(ttl_ms),
-            NAMESPACE,
+            session_namespace(&self.session_id),
             TRACK,
             title,
         )
@@ -524,6 +540,10 @@ pub enum WatchError {
     /// dialled, because the publisher would only close the connection at its admission deadline.
     #[error("session {0} is private: this viewer has no admission identity (Holochain agent signer) to present, so it cannot join")]
     IdentityRequired(SessionId),
+    /// The publisher is reachable but offers another session, although the record of this one
+    /// still says it is live (e.g. the publisher crashed and shares something new). Terminal.
+    #[error("session {0} is no longer being shared")]
+    NoLongerShared(SessionId),
     #[error(transparent)]
     Session(#[from] AvReconnectError),
 }
@@ -542,6 +562,7 @@ impl WatchError {
             | WatchError::SessionExpired { .. }
             | WatchError::Unauthorized
             | WatchError::IdentityRequired(_)
+            | WatchError::NoLongerShared(_)
             | WatchError::Session(_) => false,
         }
     }
@@ -840,6 +861,7 @@ fn build_watch_plan<D: SessionDirectory + 'static>(
 /// `watch*` variant so the reclassification rule can't drift between them.
 fn classify_watch_result(
     result: Result<PlayEnd, AvReconnectError>,
+    id: &SessionId,
     session_ended: &AtomicBool,
 ) -> Result<PlayEnd, WatchError> {
     match result {
@@ -855,6 +877,11 @@ fn classify_watch_result(
             if holochain_moq_realtime::is_admission_refused(&e) =>
         {
             Err(WatchError::Unauthorized)
+        }
+        Err(AvReconnectError::Session(ReconnectError::Subscription(e)))
+            if holochain_moq_realtime::is_namespace_not_offered(&e) =>
+        {
+            Err(WatchError::NoLongerShared(*id))
         }
         Err(e) => Err(WatchError::Session(e)),
     }
@@ -893,7 +920,7 @@ pub async fn watch_with_status<D: SessionDirectory + 'static, S: VideoSink>(
         Ok(half.play_video(&MediaTimeline::new(), sink, stop).await?)
     }
     .await;
-    classify_watch_result(result, &session_ended)
+    classify_watch_result(result, id, &session_ended)
 }
 
 /// Stage 14H.5: the decode-free counterpart of [`watch_with_status`], for a consumer
@@ -997,7 +1024,7 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
         Ok(half.play_encoded(sink, stop).await?)
     }
     .await;
-    classify_watch_result(result, &session_ended)
+    classify_watch_result(result, id, &session_ended)
 }
 
 /// The wall clock as a [`Clock`].
@@ -1091,6 +1118,16 @@ mod tests {
                 luma: vec![0; 8],
             },
         }
+    }
+
+    #[test]
+    fn every_session_has_its_own_namespace() {
+        let id = |n| SessionId(uuid::Uuid::from_u128(n));
+        assert_eq!(
+            session_namespace(&id(1)),
+            "screenshare/00000000-0000-0000-0000-000000000001"
+        );
+        assert_ne!(session_namespace(&id(1)), session_namespace(&id(2)));
     }
 
     #[test]
