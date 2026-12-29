@@ -221,8 +221,8 @@ async fn xfeat_03_unauthorised_admission_to_renewed_session() {
     assert!(renewed.expires_at > initial.expires_at);
     assert_eq!(
         renewed.allowed,
-        Some(vec![AgentPubKeyB64::from(bob_agent)]),
-        "renewal must preserve allowlist"
+        Some(vec![]),
+        "renewal must keep the session private and still name nobody"
     );
 
     // Eve attempts to watch the renewed session -> must receive 0 protected media objects.

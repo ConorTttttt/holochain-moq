@@ -423,7 +423,7 @@ impl std::fmt::Display for ShareSource {
 
 /// Stage 14F access choice for a new share. This only selects which existing `Sharer`
 /// constructor to call (`bind` vs. `bind_with_allowed`) - the admission mechanism itself
-/// (proof format, publisher-side enforcement, the durable `Session.allowed` record) is
+/// (proof format, publisher-side enforcement, the private marker in the durable record) is
 /// entirely `Sharer`'s/14F's; nothing here decides who is allowed.
 ///
 /// `Allowed` with an empty list is a real, already-supported 14F state (only the
@@ -437,7 +437,7 @@ pub enum AccessConfig {
 }
 
 /// Most agents a private session may allow. Far above any real audience for a local screen
-/// share, and keeps the session record, the admission scan and the request body bounded.
+/// share, and keeps the admission scan and the request body bounded.
 pub const MAX_ALLOWED_AGENTS: usize = 256;
 
 impl AccessConfig {
@@ -484,6 +484,8 @@ impl AccessConfig {
 struct ActiveShare {
     op: OpId,
     session: Session,
+    /// The agents a private share admits (`None`: public). Local only, never published.
+    allowed: Option<Vec<AgentPubKeyB64>>,
     lease: Option<LeaseHandle>,
     stats: LiveStats,
     /// The running encoder's statistics (Stage 17A, observational).
@@ -642,6 +644,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
 
         let stats = sharer.stats();
         let media = sharer.media_stats();
+        let allowed = sharer.allowed();
         let capture_pid = video.subprocess_pid();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (completed, completion) = tokio::sync::watch::channel(());
@@ -732,6 +735,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         self.active_share = Some(ActiveShare {
             op: op.clone(),
             session,
+            allowed,
             lease: lease_handle,
             stats,
             media,
@@ -750,6 +754,12 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// The live session's id/metadata, while `Sharing(Live)` or `Sharing(Ending)`.
     pub fn share_session(&self) -> Option<&Session> {
         self.active_share.as_ref().map(|a| &a.session)
+    }
+
+    /// The agents the active private share admits (`None` for a public one). From this
+    /// process, not from `share_session()`: the published record never names them.
+    pub fn share_allowed_agents(&self) -> Option<&[AgentPubKeyB64]> {
+        self.active_share.as_ref()?.allowed.as_deref()
     }
 
     /// The live session's latest metadata (including any renewed `expires_at`).
@@ -2124,7 +2134,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_private_share_reaches_the_existing_14f_allowed_list() {
+    async fn a_private_share_publishes_no_invitee_and_keeps_the_list_locally() {
         let mut a = app();
         a.connect().await.unwrap();
         a.choose_share();
@@ -2140,11 +2150,8 @@ mod tests {
         .await
         .unwrap();
 
-        // Not a client-side label: the *published* Session record (what a viewer's
-        // admission check is actually evaluated against - see
-        // `holochain_moq_protocol::Session::agent_allowed`) carries the real 14F
-        // allow-list, exactly as `Sharer::announce`/`Sharer::bind_with_allowed` already
-        // produce it. This crate never decides admission itself.
+        // The *published* record is readable by every network member: it marks the session
+        // private and names nobody. The real list stays with the publisher, which enforces it.
         let published = a
             .node()
             .directory()
@@ -2152,12 +2159,8 @@ mod tests {
             .await
             .unwrap()
             .expect("the session was published");
-        assert_eq!(published.allowed, Some(allowed));
-        assert!(published.agent_allowed(&"bob".to_string()));
-        assert!(!published.agent_allowed(&"mallory".to_string()));
-        // The publisher itself is always allowed, per `Sharer::bind_with_allowed`'s
-        // documented contract, even though "alice" is not in the entered list.
-        assert!(published.agent_allowed(&"alice".to_string()));
+        assert_eq!(published.allowed, Some(vec![]));
+        assert_eq!(a.share_allowed_agents(), Some(allowed.as_slice()));
 
         a.request_stop();
         a.finish_share().await.unwrap();

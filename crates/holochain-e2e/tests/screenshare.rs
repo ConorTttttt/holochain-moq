@@ -307,9 +307,9 @@ async fn alice_shares_privately_bob_is_admitted_and_carol_is_refused() {
         .await
         .expect("announce through the coordinator zome");
     assert_eq!(
-        session.allowed.as_deref(),
-        Some([bob_id.clone()].as_slice()),
-        "the durable session record carries the allowlist"
+        session.allowed,
+        Some(vec![]),
+        "the durable session record is private and names nobody"
     );
     let stats = sharer.stats();
     let (stop_share, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -344,6 +344,18 @@ async fn alice_shares_privately_bob_is_admitted_and_carol_is_refused() {
             .iter()
             .any(|s| s.session_id == session.session_id),
         "carol discovers the private session through the DHT"
+    );
+    // What the network stores is private but names no invitee, whoever reads it.
+    let seen_by_carol = carol
+        .directory()
+        .find_session(&session.session_id)
+        .await
+        .expect("carol can read the record")
+        .expect("the record is in the DHT");
+    assert_eq!(seen_by_carol.allowed, Some(vec![]));
+    assert!(
+        !format!("{seen_by_carol:?}").contains(bob_id.as_str()),
+        "the record must not contain the invitee's key anywhere"
     );
 
     // Bob: proves his real agent key over his own conductor, and receives real media.
@@ -760,7 +772,7 @@ async fn the_browser_watch_path_admits_bob_and_definitively_refuses_carol_over_r
         .announce(&alice, sharer.endpoint(), cfg.title.clone())
         .await
         .expect("announce through the coordinator zome");
-    assert!(session.allowed.is_some());
+    assert_eq!(session.allowed, Some(vec![]), "private, naming nobody");
     let (stop_share, stopped) = tokio::sync::oneshot::channel::<()>();
     let mut sharer_for_task = sharer;
     let sharing = tokio::spawn(async move {

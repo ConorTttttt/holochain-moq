@@ -1372,8 +1372,13 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                         value={allowedAgentsText}
                         onChange={(e) => setAllowedAgentsText(e.target.value)}
                         placeholder="uhCAk..."
+                        aria-describedby="real-allowed-agents-hint"
                         className="w-full p-3 text-xs font-mono bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
                       />
+                      <p id="real-allowed-agents-hint" className="text-xs text-slate-400">
+                        The list stays on this computer. Everyone on the network can still see that
+                        you are sharing, the title and your address.
+                      </p>
                     </div>
                   )}
                   <button

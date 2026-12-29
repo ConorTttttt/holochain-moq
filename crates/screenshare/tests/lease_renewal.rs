@@ -260,7 +260,7 @@ async fn renewal_before_expiry_multiple_consecutive_preserves_identity_and_polic
     assert_eq!(status.consecutive_failures, 0);
     assert!(status.last_error.is_none());
 
-    // Directory sees the renewed session with identical identity & allowlist.
+    // Directory sees the renewed session with identical identity & private marker.
     let resolved = bob
         .directory()
         .find_session(&initial.session_id)
@@ -272,7 +272,7 @@ async fn renewal_before_expiry_multiple_consecutive_preserves_identity_and_polic
     assert_eq!(resolved.created_at, initial.created_at);
     assert_eq!(resolved.namespace, initial.namespace);
     assert_eq!(resolved.track, initial.track);
-    assert_eq!(resolved.allowed, Some(vec!["bob".into()]));
+    assert_eq!(resolved.allowed, Some(vec![]), "still private, naming nobody");
     assert!(resolved.expires_at > initial_expiry);
     assert!(resolved.is_joinable_at(now_ms()));
 
@@ -819,10 +819,10 @@ async fn cancel_during_inflight_renewal_prevents_resurrection() {
     assert_eq!(resolved.state, SessionState::Ended);
 }
 
-/// `set_allowed` updates the durable-record list and the ENFORCED policy under one lock: after
+/// `set_allowed` updates the readable local list and the ENFORCED policy under one lock: after
 /// racing writers, the two always agree.
 #[tokio::test]
-async fn concurrent_set_allowed_keeps_record_and_enforced_policy_consistent() {
+async fn concurrent_set_allowed_keeps_local_list_and_enforced_policy_consistent() {
     let cfg = fast_cfg("race", Duration::from_secs(5));
     let sharer = Arc::new(Sharer::bind_with_allowed(&cfg, "alice".into(), vec![]).unwrap());
     let handles: Vec<_> = (0..4)
@@ -838,10 +838,10 @@ async fn concurrent_set_allowed_keeps_record_and_enforced_policy_consistent() {
     for h in handles {
         h.join().unwrap();
     }
-    let record = sharer.allowed().unwrap();
+    let local = sharer.allowed().unwrap();
     let enforced = sharer.access_control().unwrap().policy();
     assert_eq!(
         enforced,
-        holochain_moq_realtime::AccessPolicy::private(record)
+        holochain_moq_realtime::AccessPolicy::private(local)
     );
 }

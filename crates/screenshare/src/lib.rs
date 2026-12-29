@@ -143,9 +143,10 @@ pub struct Sharer {
     /// checks (bound to this exact id - see `bind_with_allowed`) and the id the
     /// session record is actually published under are the same value.
     session_id: SessionId,
-    /// `Some` for a private session (see `bind_with_allowed`): the allow-list as the durable
-    /// `Session.allowed` record publishes it (insertion order kept). Updated in-memory by
-    /// `Self::set_allowed`, independent of and ahead of/behind that durable record.
+    /// `Some` for a private session (see `bind_with_allowed`): the real allow-list (insertion
+    /// order kept). It exists only in this process and is never published: the durable record
+    /// is readable by every network member, so it only says that the session is private.
+    /// Updated by `Self::set_allowed`.
     allowed: Option<Arc<std::sync::Mutex<Vec<AgentPubKeyB64>>>>,
     /// `Some` for a private session: the publisher's access registry (Admission v2). `set_allowed`
     /// changes its policy, which also closes viewers that are no longer allowed.
@@ -209,8 +210,9 @@ impl Sharer {
     /// `allowed` currently contains (held in the publisher's in-memory
     /// [`AccessControl`] registry, which [`Self::set_allowed`] updates - the publisher never
     /// calls Holochain during that check, matching the workspace's Holochain-free-realtime
-    /// rule; `allowed` is a *starting* allowlist, independent of the durable
-    /// `Session.allowed` record `announce`/`set_allowed` publish). See
+    /// rule; `allowed` is a *starting* allowlist and stays in this process: the published
+    /// `Session.allowed` is always an empty list, which marks the session private and names
+    /// nobody). See
     /// `holochain_moq_realtime::admission` for the v2 handshake and `holochain_moq_realtime::access`
     /// for the registry.
     pub fn bind_with_allowed(
@@ -258,15 +260,13 @@ impl Sharer {
     /// Update who is allowed to join. Takes effect immediately, including for viewers that are
     /// ALREADY connected: an agent that is no longer allowed is closed with `0x4144`
     /// `hm-admission/revoked` before this returns (spec Admission v2 R8), and every later
-    /// connection or reconnect is checked against the new list. In-memory only: pair with
-    /// republishing `session.with_allowed(allowed)` (e.g. via
-    /// `RealtimeNode::directory().publish_session`) to make the change durable and
-    /// discoverable, the same append-only `Session` versioning as `end_session`. A
-    /// no-op (and reports so) on a session bound with [`Self::bind`] (public).
+    /// connection or reconnect is checked against the new list. In-memory only, and nothing
+    /// needs republishing: the durable record never contains the list. A no-op (and reports
+    /// so) on a session bound with [`Self::bind`] (public).
     pub fn set_allowed(&self, allowed: Vec<AgentPubKeyB64>) -> bool {
         match (&self.allowed, &self.access) {
             (Some(cache), Some(access)) => {
-                // ONE lock covers both the durable-record list and the enforced policy, so
+                // ONE lock covers both the readable list and the enforced policy, so
                 // concurrent callers can never leave the two disagreeing.
                 let mut guard = cache.lock().unwrap();
                 *guard = allowed.clone();
@@ -278,7 +278,7 @@ impl Sharer {
         }
     }
 
-    /// The current durable-record allow-list (`None` for a public session).
+    /// The current local allow-list (`None` for a public session). Not in the durable record.
     pub fn allowed(&self) -> Option<Vec<AgentPubKeyB64>> {
         self.allowed.as_ref().map(|c| c.lock().unwrap().clone())
     }
@@ -336,28 +336,14 @@ impl Sharer {
         )
         .and_then(Session::start)
         .map_err(DirectoryError::InvalidSession)?;
-        if let Some(cache) = &self.allowed {
-            session = session.with_allowed(cache.lock().unwrap().clone());
+        if self.allowed.is_some() {
+            // Private, naming nobody: every network member can read this record, forever.
+            // Viewers only need to know that a proof is required; the publisher checks the
+            // proof against its local list.
+            session = session.with_allowed(Vec::new());
         }
         node.directory().publish_session(session.clone()).await?;
         Ok(session)
-    }
-
-    /// Publish a new version of `session` reflecting [`Self::set_allowed`]'s current
-    /// in-memory allowlist - the durable, discoverable half of an allowlist update
-    /// (append-only `Session` versioning, the same pattern as `end_session`). A no-op
-    /// returning `session` unchanged on a session bound with [`Self::bind`] (public).
-    pub async fn republish_allowed<D: SessionDirectory>(
-        &self,
-        node: &RealtimeNode<D>,
-        session: Session,
-    ) -> Result<Session, NodeError> {
-        let Some(cache) = &self.allowed else {
-            return Ok(session);
-        };
-        let updated = session.with_allowed(cache.lock().unwrap().clone());
-        node.directory().publish_session(updated.clone()).await?;
-        Ok(updated)
     }
 
     /// Encode `source` (a screen, or any other video source) and publish it until

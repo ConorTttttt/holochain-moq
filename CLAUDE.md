@@ -304,7 +304,7 @@ These are known and should not be accidentally reimplemented as part of unrelate
 * the applications publish and play video only; audio is not attached to a production session
 * no native audio output backend; `crates/playback` has only in-memory sinks for audio
 * no recorded run of the physical camera + microphone A/V tests
-* private-session allowlists are readable by every member of the Holochain network
+* private sessions hide who is invited, not that the session exists, its title, publisher or addresses; lists published by older versions stay readable
 * renewing admission to a private session makes one Holochain signing call per connection while media flows; this exception to core rule 2 awaits the owner's acceptance (`crates/realtime/src/admission.rs`)
 
 Open owner decisions are in `docs/sprint36/OWNER-DECISIONS.md`.
@@ -322,7 +322,7 @@ The existing coordinator/DNA provides durable:
 * peer information
 * peer endpoints
 * stream advertisements
-* live session records, including the optional allowlist
+* live session records, including whether a session is private (never who is invited)
 
 It does not store media.
 

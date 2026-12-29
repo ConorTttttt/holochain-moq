@@ -1188,7 +1188,7 @@ fn fast_policy() -> RetryPolicy {
 /// The full application-level Alice/Bob/Carol shape (the real 3-conductor Holochain
 /// E2E in `crates/holochain-e2e` covers the same scenario with a real conductor for
 /// discovery and identity; this proves the `screenshare` wiring itself: allowlist ->
-/// `Sharer::bind_with_allowed` -> durable `Session.allowed` -> `watch_with_proof`).
+/// `Sharer::bind_with_allowed` -> a record that names nobody -> `watch_with_proof`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_session_admits_an_allowed_viewer_and_refuses_an_unlisted_one() {
     let (alice_key, alice_agent) = holo_agent(1);
@@ -1212,9 +1212,9 @@ async fn a_private_session_admits_an_allowed_viewer_and_refuses_an_unlisted_one(
         .await
         .unwrap();
     assert_eq!(
-        session.allowed.as_deref(),
-        Some([bob_agent.clone()].as_slice()),
-        "the durable session record carries the same allowlist"
+        session.allowed,
+        Some(vec![]),
+        "the durable session record is private and names nobody"
     );
     let (stop_share, sharing) = spawn_sharing(sharer);
 
