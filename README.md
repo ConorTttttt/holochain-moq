@@ -24,16 +24,26 @@ benchmark scoring and recommendations for adaptive streaming.
 | 6B | Real AV1 video (synthetic source) through the grouped live publication | **done, tested** - `crates/codec-av1`, `crates/holochain-e2e/tests/encoded_media.rs` |
 | 6C | Capture boundary (`VideoFrameSource`) + real V4L2 camera backend | **done** (hardware-independent tests pass; **physical-camera validation not run - no camera attached**) - `crates/video`, `crates/camera-v4l` |
 | 6D | Subscriber-driven keyframe recovery over MoQ | **done, tested** - `crates/realtime/src/recovery.rs`, `crates/codec-av1`, `crates/holochain-e2e/tests/keyframe_recovery.rs` |
-| 6D | Subscriber-driven keyframe recovery | **done, tested** - `crates/realtime/src/recovery.rs`, `crates/codec-av1` (`RecoveringDecoder`, encoder worker), `crates/holochain-e2e/tests/keyframe_recovery.rs` |
-| 7+ | Audio, relay, permissions, hardening | not started |
+| 7 | Audio: Opus, transport over MoQ, ALSA microphone, media timeline | **done, tested** as libraries - `crates/audio`, `crates/codec-opus`, `crates/audio-transport`, `crates/mic-alsa`, `crates/media-timeline`. **Not attached to the applications**, which are video only |
+| 7H | End-to-end A/V: publish, receive, decode, measure skew | **code done, tested with synthetic sources** - `crates/av-session`, `crates/av-subscribe`. The camera + microphone tests exist (`crates/av-subscribe/tests/physical_av.rs`), **no run is recorded** |
+| 8+ | Reconnect, playback boundary, A/V synchronization | **done, tested** - `crates/node/src/reconnect.rs`, `crates/av-reconnect`, `crates/playback`, `crates/av-sync`. No native audio output |
+| 8+ | Relay | **partial** - a viewer tries direct first, then an advertised relay endpoint (`crates/node/tests/relay_fallback.rs`). There is no relay server or NAT traversal, and the applications advertise direct endpoints only |
+| 8+ | Adaptive bitrate / frame rate | **partial** - policies in `crates/video-adapt` and `crates/audio-adapt`, not used by the applications |
+| 8+ | Applications: screen and file sharing, live sessions, browser video | **done, tested** - `crates/screenshare`, `crates/app`, `crates/app-web`, `frontend/`, `crates/screen-linux`, `crates/video-file` |
+| 8+ | Permissions: private sessions with an allowlist | **done, tested** - `crates/realtime/src/admission.rs`, `access.rs`. The allowlist itself is readable by every network member |
+| 8+ | Social DNA: profiles, follows, categories, moderation | **done, tested** - `dnas/moq_social`, `crates/holochain-e2e/tests/social_dna.rs` |
+| 8+ | Hardening | **partial** - admission, receive and backlog limits are in; see [PHASE1-STABILISATION.md](docs/sprint36/PHASE1-STABILISATION.md) |
 
-Phase 2.5 exists specifically because Phase 2's Holochain-side half is
-blocked: rather than wait on a wasm toolchain to become available before
-proving anything further, this milestone builds and tests the *host-side*
-interface (`PeerDirectory`) the real Holochain bridge will eventually
-implement, backed today by an explicit in-memory test implementation
-(`InMemoryPeerDirectory`) - not by Holochain, and not by a mock of it. See
-"Phase 2.5: run the discovery-to-MoQ integration test" below and
+Known open defect: a lost packet can end a viewer's subscription, which then
+has to reconnect (`moq-transport` 0.16.2 cancels it when a group arrives late).
+Real networks between machines, physical camera capture and measured A/V skew on
+hardware have no recorded results. Decisions waiting for the owner are in
+[OWNER-DECISIONS.md](docs/sprint36/OWNER-DECISIONS.md).
+
+Phase 2.5 was built while no wasm toolchain was available: it proved the
+*host-side* interface (`PeerDirectory`) against an explicit in-memory test
+implementation (`InMemoryPeerDirectory`) before the real Holochain bridge
+existed. See "Phase 2.5: run the discovery-to-MoQ integration test" below and
 ARCHITECTURE.md "Host-side control-plane abstraction".
 
 Phase 3 replaces the in-memory directory with a real
@@ -45,7 +55,7 @@ identity in a real TLS handshake, and receives real MoQ bytes.
 `InMemoryPeerDirectory` is kept as the fast test implementation.
 
 Phase 1 is real, working code, not a design sketch: it opens genuine QUIC
-sockets, negotiates a genuine MoQ Transport (IETF draft-14) session, and
+sockets, negotiates a genuine MoQ Transport session (wire version `moqt-16`), and
 moves bytes end-to-end with no relay in the path. Phase 2's identity
 verification is equally real: a custom TLS certificate verifier that
 actually rejects a mismatched peer, tested against a live handshake, not a
@@ -57,53 +67,51 @@ mock. Run either yourself with the commands below.
 holochain-moq/
 ├── Cargo.toml                 workspace
 ├── README.md / ARCHITECTURE.md / PROTOCOL.md
-├── dna/                       Holochain DNA (own workspace, wasm32): integrity + coordinator zomes
+├── dna/                       directory DNA (own workspace, wasm32): peers, endpoints, streams, sessions
+├── dnas/moq_social/           social DNA (own workspace): profiles, follows, categories, moderation
 ├── crates/
-│   ├── protocol/               durable control-plane types (Peer, Stream,
-│   │                           Endpoint, Capability) - no networking, no HDK
-│   ├── realtime/                MoQ-backed ephemeral data plane, behind a
-│   │                            small RealtimeTransport-style abstraction
-│   ├── hdk-bridge/              HolochainPeerDirectory over holochain_client (only crate knowing conductors)
-│   ├── holochain-e2e/           test-only: sweettest DNA tests + two-conductor E2E
-│   └── node/                    PeerDirectory trait + InMemoryPeerDirectory
-│                                (test implementation) + RealtimeNode -
-│                                orchestrates the other two, see below
-└── examples/
-    └── two-peer/                Milestone 10 ("hello-stream"): publisher
-                                  and subscriber binaries, no relay, no
-                                  Holochain
+│   ├── protocol/              durable control-plane types - no networking, no HDK
+│   ├── realtime/              MoQ/QUIC data plane, admission and access control
+│   ├── node/                  PeerDirectory, RealtimeNode, endpoint selection, reconnect
+│   ├── hdk-bridge/            HolochainPeerDirectory over holochain_client (only crate knowing conductors)
+│   ├── video/ audio/          capture boundaries and synthetic sources
+│   ├── camera-v4l/ mic-alsa/  camera and microphone backends (Linux)
+│   ├── screen-linux/          screen capture and picture display (Linux, GStreamer)
+│   ├── video-file/            prerecorded file as a video source
+│   ├── codec-av1/ codec-opus/ encoders and decoders
+│   ├── audio-transport/       Opus over the live publication
+│   ├── media-timeline/        shared A/V media time and skew
+│   ├── av-session/            publish video and audio together
+│   ├── av-subscribe/          receive and decode both
+│   ├── av-reconnect/          the same with reconnect and media epochs
+│   ├── av-sync/ playback/     bounded synchronization, output boundary
+│   ├── video-adapt/ audio-adapt/  adaptation policies (not used by the applications)
+│   ├── screenshare/           screen-sharing sessions and CLI
+│   ├── app/ app-web/          application shell, local web control surface
+│   └── holochain-e2e/         test-only: sweettest DNA tests + two-conductor E2E
+├── frontend/                  React frontend for app-web
+├── examples/
+│   ├── two-peer/              "hello-stream": publisher and subscriber, no relay, no Holochain
+│   └── generated-stream/      generated frames over MoQ, no Holochain
+├── scripts/                   CI, live browser QA, media-quality analysis
+└── docs/                      reports, runbooks and designs
 ```
-
-`crates/hdk-bridge/`, `dna/`, `crates/cli/` and the rest of the tree
-sketched in the original brief are intentionally **not created yet** - the
-zome/conductor side of Phase 2/3 is blocked (see "Known gap"), and building
-empty scaffolding for it now would just be noise. Phase 2's
-identity-verification half lives in `crates/realtime` and `crates/protocol`
-instead, since it needs no Holochain toolchain at all - see PROTOCOL.md.
-Phase 2.5's host-side control-plane abstraction lives in `crates/node`
-(`PeerDirectory`, `InMemoryPeerDirectory`, `RealtimeNode`) - see
-ARCHITECTURE.md "Host-side control-plane abstraction" and "Phase 2.5" below.
-The eventual `HolochainPeerDirectory` that implements `PeerDirectory` for
-real is designed, not implemented, in PROTOCOL.md - it inherits the same
-toolchain block.
 
 ## Versions used
 
-Checked in this environment, re-verified 2026-09-19 (do not trust the
-Phase 0 snapshot below without re-checking - crates.io versions moved
-between the two checks, see "Known gap"):
+From the manifests, `Cargo.lock` and CI workflows on `main` (2026-12-29):
 
 | Tool / crate | Version | Notes |
 |---|---|---|
-| `rustc` / `cargo` | 1.95.0 | via `rustup`, unchanged |
-| `moq-transport` | 0.16.2 (crates.io) | Cloudflare's moq-rs, targets **MoQT draft-14** |
-| `moq-native-ietf` | 0.10.0 (crates.io) | QUIC/TLS helper crate from the same repo |
-| `quinn` | 0.11.12 | QUIC implementation moq-native-ietf is built on |
-| `rcgen` | 0.14 | self-signed dev certificate generation (also used for Phase 2 fingerprinting) |
-| `sha2` | 0.10 | Phase 2 transport-identity fingerprint (SHA-256) |
-| Holochain `hdk`/`hdi`/`holochain` | **not installed** (crates.io resolution only) | `hdk = "0.7.0"`, `hdi = "0.8.0"`, `holochain = "0.7.0"` currently resolve - up from `hdk 0.9.0-dev.4`/`holochain 0.8.0-dev.7` seen at the Phase 0 check, i.e. these move; always re-check, never trust this table blindly (the `holochain-dev` skill used for this project makes the same point about its own cached version notes). Re-checked for Phase 3, unchanged. |
-| Holochain `holochain_client` / `holochain_cli_sandbox` | **not installed** (crates.io resolution only) | `holochain_client = "0.9.0"`, `holochain_cli_sandbox = "0.7.0"` currently resolve - checked for the first time in Phase 3 (Phase 2 didn't need these two specifically) |
-| `wasm32-unknown-unknown` Rust target | **cannot be installed** | see "Known gap" - re-confirmed for Phase 3, identical blocker |
+| `rustc` / `cargo` | 1.99.0 in CI | via `rustup`; the repository has no `rust-toolchain` file |
+| `moq-transport` | 0.16.2 (crates.io) | Cloudflare's moq-rs, wire version **`moqt-16`** (see PROTOCOL.md) |
+| `moq-native-ietf` | 0.10.0 (crates.io) | used by one test only, as the evidence baseline |
+| `web-transport-quinn` | 0.11.12 | WebTransport over QUIC |
+| `quinn` | 0.11.9 | QUIC implementation |
+| `rcgen` | 0.14.10 | self-signed certificate generation |
+| `sha2` | 0.10.9 | transport-identity fingerprint (SHA-256) |
+| `hdk` / `hdi` | 0.7.0 / 0.8.0 | both DNAs |
+| `holochain` / `holochain_client` | 0.7.0 / 0.9.0 | conductor tests / `crates/hdk-bridge` |
 
 Source for the MoQ API shape: [cloudflare/moq-rs](https://github.com/cloudflare/moq-rs)
 (`main` branch), specifically `moq-clock-ietf`, which is upstream's own
@@ -112,9 +120,7 @@ analogue to milestone 10 ("hello-stream").
 
 ### Toolchain note
 
-The earlier sandbox that built Phases 0-2.5 could not install the wasm
-target or Nix; Phase 3 ran on a machine that can, so that blocker no longer
-applies. Requirements for Phase 3: `wasm32-unknown-unknown` target and the
+Requirements for the DNAs and conductor tests: `wasm32-unknown-unknown` target and the
 `hc` 0.7.0 CLI on `PATH` (the tests build the zomes and run
 `hc dna pack` themselves). Practical note: the Holochain dependency tree is
 large - keep several GB of disk free (dependency debuginfo is disabled in
@@ -127,6 +133,9 @@ pinned): `hdk =0.7.0`, `hdi =0.8.0`, `holochain =0.7.0` (sweettest),
 `holochain 0.7.0`, `hc 0.7.0`, `lair-keystore 0.7.1`; rustc/cargo 1.98.1.
 `hdk 0.9.0-dev.4` / `holochain_client 0.10.0-dev.7` exist but are
 prereleases and were not used.
+
+The sections below describe each phase as it was when it was built. Their
+"Known limitations" are from that time; the status table above is current.
 
 ## Phase 3: build and run
 
@@ -220,9 +229,7 @@ No Docker, no relay, no Holochain conductor required for this phase.
 ## Phase 2: run the transport-identity tests
 
 No Holochain conductor needed for this part either - it's pure
-QUIC/TLS/Rust, which is exactly why it's the part of Phase 2 that could
-actually be finished and tested in this environment (see "Known gap"
-above).
+QUIC/TLS/Rust.
 
 ```bash
 cargo test -p holochain-moq-realtime --test identity_verification
@@ -235,18 +242,16 @@ transport_identity` connects with a fabricated fingerprint and asserts the
 handshake fails. This is `MoqSubscribeNode::new_with_pinned_identity`
 (`crates/realtime/src/subscribe.rs`) plus the custom `rustls` verifier in
 `crates/realtime/src/identity.rs` - see PROTOCOL.md for exactly what's
-hashed and why. What's still missing is the Holochain side that would
-*obtain* the expected fingerprint instead of a test passing it in directly
-- that's the blocked half, see "Known gap" and PROTOCOL.md's zome design.
+hashed and why. Phase 3 obtains the expected fingerprint from Holochain.
 
 ## Phase 2.5: run the discovery-to-MoQ integration test
 
 Still no Holochain conductor needed. This proves the *rest* of the
 application - peer discovery, endpoint discovery, transport-identity
 verification, real QUIC connection, real MoQ subscription - already works
-against the `PeerDirectory` interface the (blocked) Holochain bridge will
-eventually implement, backed for now by an explicit
-**in-memory test implementation**, `InMemoryPeerDirectory`:
+against the `PeerDirectory` interface that the Holochain bridge also
+implements, backed here by an explicit **in-memory test implementation**,
+`InMemoryPeerDirectory`:
 
 ```bash
 cargo test -p holochain-moq-node
