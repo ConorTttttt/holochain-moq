@@ -1,6 +1,6 @@
 # Phase 1: owner decision record
 
-Status: **5, 6 and 9 are approved and done. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **5, 6 and 9 are approved and done. 2 is approved and not implemented yet. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
