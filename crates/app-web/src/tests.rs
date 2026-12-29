@@ -1194,7 +1194,7 @@ async fn watch_video_websocket_survives_a_publisher_outage_and_ends_cleanly() {
     for _ in 0..200 {
         let mut cfg = ephemeral_share_cfg("reconnect-2");
         cfg.bind = addr;
-        match Sharer::bind(&cfg) {
+        match Sharer::bind_session(&cfg, session.session_id) {
             Ok(s) => {
                 rebound = Some(s);
                 break;
@@ -1854,7 +1854,7 @@ mod private_sessions {
                 bind,
                 &cert,
                 &key,
-                holochain_moq_screenshare::NAMESPACE,
+                &holochain_moq_screenshare::session_namespace(&session_id),
                 holochain_moq_screenshare::TRACK,
                 Default::default(),
                 holochain_moq_realtime::AccessControl::new(
@@ -1888,7 +1888,7 @@ mod private_sessions {
                 StreamKind::Screen,
                 now,
                 now + 3_600_000,
-                holochain_moq_screenshare::NAMESPACE,
+                holochain_moq_screenshare::session_namespace(&session_id),
                 holochain_moq_screenshare::TRACK,
                 None,
             )
@@ -4700,7 +4700,7 @@ mod soak {
                 bind,
                 &cert,
                 &key,
-                holochain_moq_screenshare::NAMESPACE,
+                &holochain_moq_screenshare::session_namespace(&session_id),
                 holochain_moq_screenshare::TRACK,
             ) {
                 Ok(p) => {
@@ -4728,7 +4728,7 @@ mod soak {
                 StreamKind::Screen,
                 now,
                 now + 3_600_000,
-                holochain_moq_screenshare::NAMESPACE,
+                holochain_moq_screenshare::session_namespace(&session_id),
                 holochain_moq_screenshare::TRACK,
                 None,
             )

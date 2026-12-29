@@ -106,13 +106,13 @@ fn pictures(sink: &MemoryVideoSink, epoch: u32) -> usize {
         .count()
 }
 
-/// Bind the address of a sharer that was just aborted. QUIC keeps the old socket open while its
+/// Bind the address of a sharer that was just aborted, as the same session `id`. QUIC keeps the old socket open while its
 /// connections close: three probe timeouts, so about 3 s for one that has no round-trip sample yet
 /// (a viewer that redialled into the dying endpoint; its probe timeout is the 1 s default).
-async fn rebind(cfg: &ShareConfig) -> Sharer {
+async fn rebind(cfg: &ShareConfig, id: SessionId) -> Sharer {
     let give_up = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
-        match Sharer::bind(cfg) {
+        match Sharer::bind_session(cfg, id) {
             Ok(s) => return s,
             Err(e) if tokio::time::Instant::now() >= give_up => {
                 panic!("could not rebind the sharer's address: {e:#}")
@@ -229,6 +229,7 @@ async fn the_viewer_reconnects_when_the_sharer_restarts_and_the_epoch_advances()
         .announce(&alice, first.endpoint(), None)
         .await
         .unwrap();
+    let id = session.session_id;
     let (stop_first, first_task) = spawn_sharing(first);
 
     let (tx, rx) = mpsc::unbounded_channel();
@@ -241,7 +242,6 @@ async fn the_viewer_reconnects_when_the_sharer_restarts_and_the_epoch_advances()
         let inner = inner.clone();
         async move {
             let bob = Arc::new(RealtimeNode::new(bob_dir));
-            let id = session.session_id;
             let end = watch(
                 bob,
                 &id,
@@ -266,8 +266,8 @@ async fn the_viewer_reconnects_when_the_sharer_restarts_and_the_epoch_advances()
     let _ = stop_first.send(());
     first_task.await.unwrap().abort().await;
 
-    // The same peer comes back at the same address with a new certificate.
-    let second = rebind(&cfg("reconnect-2", addr)).await;
+    // The same session comes back at the same address with a new certificate.
+    let second = rebind(&cfg("reconnect-2", addr), id).await;
     second
         .announce(&alice, second.endpoint(), None)
         .await
@@ -689,7 +689,7 @@ async fn each_viewer_has_its_own_media_epoch() {
     // The publisher goes away and comes back at the same address, new certificate.
     let _ = stop_first.send(());
     first_task.await.unwrap().abort().await;
-    let second = rebind(&cfg("epochs-2", addr)).await;
+    let second = rebind(&cfg("epochs-2", addr), session.session_id).await;
     second
         .announce(&alice, second.endpoint(), None)
         .await
@@ -879,7 +879,7 @@ async fn expiry_does_not_cut_off_a_connected_viewer_but_a_rejoin_after_it_is_ref
     // it does not dial (nothing reaches the new server).
     let _ = stop_first.send(());
     first_task.await.unwrap().abort().await;
-    let second = rebind(&cfg("rejoin-2", addr)).await;
+    let second = rebind(&cfg("rejoin-2", addr), session.session_id).await;
     let stats = second.stats();
     second
         .announce(&alice, second.endpoint(), None)
@@ -903,6 +903,61 @@ async fn expiry_does_not_cut_off_a_connected_viewer_but_a_rejoin_after_it_is_ref
         "the re-join never reached the publisher"
     );
 
+    let _ = stop_second.send(());
+    second_task.await.unwrap().finish().await;
+}
+
+/// Decision 5: session A's record still says live (its publisher crashed) and the same publisher
+/// now shares public session B at the same address. A viewer of A - connected before, or joining
+/// now - is told that A is gone and never gets anything of B; a viewer of B is unaffected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_of_a_stale_session_is_never_shown_the_publishers_next_one() {
+    let (alice, viewers) = network(&["bob", "carol", "dave"]);
+    let first = Sharer::bind(&cfg("stale-a", loopback())).unwrap();
+    let addr: SocketAddr = first.endpoint().address.parse().unwrap();
+    let a = first
+        .announce(&alice, first.endpoint(), None)
+        .await
+        .unwrap();
+    let (stop_first, first_task) = spawn_sharing(first);
+    let bob = spawn_viewer(&viewers[0], a.session_id);
+    wait_until("bob to show session A", || bob.pictures() >= 2).await;
+
+    // A dies without being marked ended; B starts at the same address.
+    let _ = stop_first.send(());
+    first_task.await.unwrap().abort().await;
+    let second = rebind(&cfg("stale-b", addr), SessionId(uuid::Uuid::new_v4())).await;
+    let b = second
+        .announce(&alice, second.endpoint(), None)
+        .await
+        .unwrap();
+    assert_ne!(a.namespace, b.namespace);
+    let (stop_second, second_task) = spawn_sharing(second);
+
+    let dave = spawn_viewer(&viewers[2], b.session_id);
+    wait_until("dave to show session B", || dave.pictures() >= 2).await;
+
+    let carol = spawn_viewer(&viewers[1], a.session_id);
+    for (name, viewer) in [("bob", bob), ("carol", carol)] {
+        // Well under moq-transport's 30 s request timeout.
+        let end = tokio::time::timeout(Duration::from_secs(20), viewer.task)
+            .await
+            .unwrap_or_else(|_| panic!("{name} was left waiting"))
+            .unwrap();
+        assert!(
+            matches!(end, Err(WatchError::NoLongerShared(id)) if id == a.session_id),
+            "{name}: {end:?}"
+        );
+        let shown_after_a = viewer
+            .view
+            .events()
+            .iter()
+            .filter(|e| matches!(e, SinkEvent::Item(p) if name == "carol" || p.epoch > 0))
+            .count();
+        assert_eq!(shown_after_a, 0, "{name} was shown pictures of session B");
+    }
+
+    let _ = dave.stop.send(());
     let _ = stop_second.send(());
     second_task.await.unwrap().finish().await;
 }

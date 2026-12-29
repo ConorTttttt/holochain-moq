@@ -103,7 +103,7 @@ The realtime layer should remain usable without Holochain.
 ### Complete
 
 * real QUIC transport
-* MoQ draft-14 transport
+* MoQ transport (`moq-transport` 0.16.2 with one patch in `vendor/`, wire version `moqt-16`)
 * direct peer-to-peer operation
 * TLS transport identity
 * pinned transport identity verification
@@ -138,6 +138,20 @@ The realtime layer should remain usable without Holochain.
 * A/V media timeline primitives
 * explicit audio/video synchronization relationship
 * physical microphone validation against real hardware
+* A/V publishing session over two tracks (`crates/av-session`)
+* subscriber-side A/V reception and decode (`crates/av-subscribe`)
+* reconnect with fresh discovery and a new media epoch (`crates/node`, `crates/av-reconnect`)
+* A/V skew measurement and bounded A/V synchronization (`crates/av-reconnect`, `crates/av-sync`)
+* playback boundary for decoded media (`crates/playback`)
+* direct-first endpoint selection with fallback to an advertised relay endpoint
+* screen capture on X11 and Wayland, and video-file sources (`crates/screen-linux`, `crates/video-file`)
+* live sessions with expiry and automatic lease renewal
+* private sessions: allowlist enforced by the publisher, admission v2 bound to the TLS channel
+* bounded viewer receive limits and bounded publisher backlog per viewer
+* screen-sharing CLI, application shell, local web control surface and React frontend (`crates/screenshare`, `crates/app`, `crates/app-web`, `frontend/`)
+* browser AV1 video playback
+* separate social DNA for profiles, follows, categories and moderation (`dnas/moq_social`)
+* optional SVT-AV1 encoder (rav1e remains the default)
 
 ### Current video pipeline
 
@@ -280,17 +294,20 @@ These are known and should not be accidentally reimplemented as part of unrelate
 
 * recovery requests/keyframes are not retried
 * encoder pipeline introduces recovery latency
-* hostile peers can still cause `moq-transport` object buffering
+* hostile-peer hardening is partial; `moq-transport` has no byte cap of its own
 * V4L2 currently targets YUYV
-* no reconnect
-* no relay/NAT traversal
-* no adaptive bitrate
+* no relay server and no NAT traversal; the applications advertise direct endpoints only
+* adaptive video and audio policies exist (`crates/video-adapt`, `crates/audio-adapt`) but no application uses them
 * no production capture-device matrix
 * no recording/persistence of media
-* no full hostile-peer hardening
 * microphone ALSA/xrun loss occurring inside the ALSA device is not independently observable by the current capture backend
-* audio playback is not implemented
-* complete physical camera → microphone → subscriber A/V validation is not yet complete
+* the applications publish and play video only; audio is not attached to a production session
+* no native audio output backend; `crates/playback` has only in-memory sinks for audio
+* no recorded run of the physical camera + microphone A/V tests
+* private-session allowlists are readable by every member of the Holochain network
+* renewing admission to a private session makes one Holochain signing call per connection while media flows; this exception to core rule 2 awaits the owner's acceptance (`crates/realtime/src/admission.rs`)
+
+Open owner decisions are in `docs/sprint36/OWNER-DECISIONS.md`.
 
 Do not silently expand scope to address these. Handle them as explicit tasks.
 
@@ -305,6 +322,7 @@ The existing coordinator/DNA provides durable:
 * peer information
 * peer endpoints
 * stream advertisements
+* live session records, including the optional allowlist
 
 It does not store media.
 
@@ -376,7 +394,7 @@ Do not create:
 
 ## Phase 7H — End-to-end A/V capture
 
-The current next phase is:
+The code for this phase is on `main`. What remains is a recorded run on real hardware. The phase covers:
 
 ```text
 physical camera + physical microphone
@@ -417,13 +435,15 @@ Those are separate future tasks.
 
 ### Phase 7H sequencing
 
-Implement 7H incrementally:
+Implement 7H incrementally. Status of each step:
 
-1. A/V publishing orchestration
-2. subscriber-side A/V reception and decode
-3. A/V synchronization measurement using `MediaTimeline`
-4. real camera + real microphone end-to-end hardware test
-5. sustained capture/skew/teardown regression
+| Step | Status |
+|---|---|
+| 1. A/V publishing orchestration | done: `crates/av-session` |
+| 2. subscriber-side A/V reception and decode | done: `crates/av-subscribe` |
+| 3. A/V synchronization measurement using `MediaTimeline` | done: `measure_skew` in `crates/av-reconnect` |
+| 4. real camera + real microphone end-to-end hardware test | test written, no recorded run: `crates/av-subscribe/tests/physical_av.rs` |
+| 5. sustained capture/skew/teardown regression | test written, no recorded run: same file |
 
 Do not implement the whole phase unless explicitly instructed.
 

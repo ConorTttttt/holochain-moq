@@ -32,6 +32,7 @@ describe('RealBackendClient', () => {
       { status: 403, kind: 'unauthorized', expected: 'unauthorized' },
       { status: 410, kind: 'expired', expected: 'expired' },
       { status: 410, kind: 'ended', expected: 'ended' },
+      { status: 502, kind: 'no_longer_shared', expected: 'ended' },
       { status: 502, kind: 'connection_failed', expected: 'transport_failed' },
       { status: 409, kind: 'conflict', expected: 'conflict' },
     ];

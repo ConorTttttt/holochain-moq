@@ -269,6 +269,7 @@ impl MoqSubscribeNode {
         let limit_closer = outer_closer.clone();
 
         let track_namespace = TrackNamespace::from_utf8_path(&self.namespace);
+        let expected_namespace = track_namespace.clone();
         let (track_writer, track_reader) = serve::Track::new(track_namespace, track).produce();
 
         let queue = Arc::new(ObjectQueue::new(SUBSCRIPTION_QUEUE_CAPACITY));
@@ -367,6 +368,9 @@ impl MoqSubscribeNode {
                     let Some(mut announced) = waited else {
                         bail!("the publisher never announced its content namespace");
                     };
+                    if announced.info.namespace != expected_namespace {
+                        return Err(anyhow::Error::new(NamespaceNotOffered));
+                    }
                     announced
                         .ok()
                         .context("the publisher's content namespace announcement failed")?;
@@ -387,9 +391,17 @@ impl MoqSubscribeNode {
                     // `subscribe` returns (dropping it would send `PUBLISH_NAMESPACE_CANCEL`).
                     // This never gates or delays `subscribe`, and only a genuinely unanswered
                     // announcement (this future never completing) still times out.
+                    //
+                    // It also ends the subscription at once when the publisher announces another
+                    // namespace than the one asked for: `moq-transport` parks a SUBSCRIBE for an
+                    // unknown namespace, so `subscribe` alone would wait 30s for no answer.
                     let mut ack_subscriber = subscriber.clone();
+                    let expected_namespace = expected_namespace.clone();
                     let acknowledge = async move {
                         let announced = match ack_subscriber.published_namespace().await {
+                            Some(announced) if announced.info.namespace != expected_namespace => {
+                                return Err(anyhow::Error::new(NamespaceNotOffered));
+                            }
                             Some(mut announced) => match announced.ok() {
                                 Ok(()) => Some(announced),
                                 Err(err) => {
@@ -1151,6 +1163,8 @@ enum End {
     ReceiveLimit(&'static str),
     /// The signer budget was exhausted: the signer was NOT called; retry after this long.
     SignerBudget(Duration),
+    /// The publisher announced another namespace than the one asked for.
+    NamespaceNotOffered,
 }
 
 impl End {
@@ -1165,6 +1179,7 @@ impl End {
             End::Cancelled => Err(anyhow::Error::new(SetupError::Cancelled)),
             End::ReceiveLimit(what) => Err(anyhow::Error::new(ReceiveLimitExceeded { what })),
             End::SignerBudget(wait) => Err(anyhow::Error::new(SignerBudgetExhausted::new(*wait))),
+            End::NamespaceNotOffered => Err(anyhow::Error::new(NamespaceNotOffered)),
             End::Failed(msg) => Err(anyhow::Error::new(TransportLost(msg.clone()))),
         }
     }
@@ -1173,6 +1188,8 @@ impl End {
     fn from_error(err: &anyhow::Error) -> End {
         if let Some(wait) = signer_budget_wait(err) {
             End::SignerBudget(wait)
+        } else if is_namespace_not_offered(err) {
+            End::NamespaceNotOffered
         } else if let Some(reason) = refusal_reason(err) {
             End::Refused(reason)
         } else if let Some(r) = retryable_admission(err) {
@@ -1267,6 +1284,18 @@ pub struct TransportLost(pub String);
 /// end-of-track.
 pub fn is_transport_lost(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.is::<TransportLost>())
+}
+
+/// The publisher we reached announced another namespace than the one this node was asked to
+/// subscribe in, so what we want is not published there (e.g. the publisher has moved on to
+/// another session). Reported by `recv()`; not a [`TransportLost`]: the connection was fine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the publisher does not offer the requested namespace")]
+pub struct NamespaceNotOffered;
+
+/// Is this (or any error it wraps) a [`NamespaceNotOffered`]?
+pub fn is_namespace_not_offered(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| e.is::<NamespaceNotOffered>())
 }
 
 /// A single subscribed track, yielding ephemeral objects as they arrive.

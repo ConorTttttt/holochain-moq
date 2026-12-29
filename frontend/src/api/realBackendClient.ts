@@ -134,7 +134,7 @@ function classifyHttpError(
   if (kind === 'expired') {
     return { category: 'expired', message, kind };
   }
-  if (kind === 'ended') {
+  if (kind === 'ended' || kind === 'no_longer_shared') {
     return { category: 'ended', message, kind };
   }
   if (kind === 'not_found' || status === 404) {
