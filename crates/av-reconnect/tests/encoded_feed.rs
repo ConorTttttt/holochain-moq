@@ -31,17 +31,13 @@ fn always_now() -> holochain_moq_node::Clock {
     Arc::new(|| 0i64)
 }
 
-/// Binds a real publisher, announces its endpoint under `alice`, and starts publishing
-/// `frames` real AV1 access units (via the real `Av1Source` - the same encoder the
-/// production pipeline uses). Returns the stream description a subscriber needs.
-async fn publish(
+/// Bind and announce the live endpoint separately from starting the encoder.
+async fn bind(
     alice: &RealtimeNode<InMemoryPeerDirectory>,
     cert_dir: std::path::PathBuf,
-    frames: u64,
-) -> (Stream, tokio::task::JoinHandle<()>) {
+) -> (Stream, MoqLivePublication) {
     let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&cert_dir).unwrap();
-    let mut publication =
-        MoqLivePublication::bind(loopback(), &cert, &key, NAMESPACE, TRACK).unwrap();
+    let publication = MoqLivePublication::bind(loopback(), &cert, &key, NAMESPACE, TRACK).unwrap();
     let endpoint = Endpoint {
         kind: EndpointKind::Direct,
         address: publication.local_addr().to_string(),
@@ -51,22 +47,6 @@ async fn publish(
         .publish_endpoint(endpoint)
         .await
         .expect("publishing alice's endpoint");
-
-    let mut source = Av1Source::from_video_source(
-        Av1Config {
-            fps: 30,
-            keyframe_interval: 5,
-            ..Default::default()
-        },
-        Box::new(SyntheticVideoFrameSource::new(16, 16, 30, frames)),
-        QueuePolicy::Lossless,
-    )
-    .unwrap();
-
-    let handle = tokio::spawn(async move {
-        let _ = publish_media(&mut publication, &mut source, std::future::pending()).await;
-        publication.abort().await;
-    });
 
     let stream = Stream {
         stream_id: StreamId(uuid::Uuid::new_v4()),
@@ -80,7 +60,25 @@ async fn publish(
         created_at: 0,
         expires_at: None,
     };
-    (stream, handle)
+    (stream, publication)
+}
+
+fn publish(mut publication: MoqLivePublication, frames: u64) -> tokio::task::JoinHandle<()> {
+    let mut source = Av1Source::from_video_source(
+        Av1Config {
+            fps: 30,
+            keyframe_interval: 5,
+            ..Default::default()
+        },
+        Box::new(SyntheticVideoFrameSource::new(16, 16, 30, frames)),
+        QueuePolicy::Lossless,
+    )
+    .unwrap();
+
+    tokio::spawn(async move {
+        let _ = publish_media(&mut publication, &mut source, std::future::pending()).await;
+        publication.abort().await;
+    })
 }
 
 async fn connect(
@@ -113,10 +111,14 @@ async fn encoded_objects_are_returned_unchanged_with_real_metadata_and_no_decode
     ));
     let alice_dir = InMemoryPeerDirectory::new("alice");
     let alice = RealtimeNode::new(alice_dir.as_agent("alice"));
-    let (stream, _publish_task) = publish(&alice, dir, 10).await;
+    let (stream, publication) = bind(&alice, dir).await;
 
     let bob = Arc::new(RealtimeNode::new(alice_dir.as_agent("bob")));
     let mut half = connect(bob, stream).await;
+
+    // This fixture asserts sequence zero. A live subscriber joining after a
+    // second keyframe can legitimately start at sequence five.
+    let _publish_task = publish(publication, 10);
 
     // The first object received must be a real keyframe with the real AV1 payload -
     // not a placeholder, not empty, and structurally still raw AV1 (starts with a
@@ -204,7 +206,8 @@ async fn reset_is_a_no_op_and_epoch_advances_normally_across_a_reconnect() {
     ));
     let alice_dir = InMemoryPeerDirectory::new("alice");
     let alice = RealtimeNode::new(alice_dir.as_agent("alice"));
-    let (stream, publish_task) = publish(&alice, dir1, u64::MAX).await;
+    let (stream, publication) = bind(&alice, dir1).await;
+    let publish_task = publish(publication, u64::MAX);
     let addr: SocketAddr = alice
         .directory()
         .find_peer(&"alice".to_string())
@@ -313,7 +316,8 @@ async fn shutdown_is_terminal_like_every_other_feed() {
     ));
     let alice_dir = InMemoryPeerDirectory::new("alice");
     let alice = RealtimeNode::new(alice_dir.as_agent("alice"));
-    let (stream, publish_task) = publish(&alice, dir, u64::MAX).await;
+    let (stream, publication) = bind(&alice, dir).await;
+    let publish_task = publish(publication, u64::MAX);
     let bob = Arc::new(RealtimeNode::new(alice_dir.as_agent("bob")));
     let mut half = connect(bob, stream).await;
 

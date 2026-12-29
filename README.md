@@ -5,6 +5,8 @@ application / control plane and **MoQ over QUIC** is the ephemeral realtime
 data plane. Holochain never stores or replicates media payloads; MoQ never
 carries application/business semantics. See [ARCHITECTURE.md](ARCHITECTURE.md)
 for the full design and [PROTOCOL.md](PROTOCOL.md) for wire-level details.
+The [video quality analysis](docs/MEDIA-QUALITY-ANALYSIS.md) covers offline
+benchmark scoring and recommendations for adaptive streaming.
 
 ## Status
 

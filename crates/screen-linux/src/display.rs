@@ -186,8 +186,26 @@ mod tests {
 
     fn to_file(path: std::path::PathBuf) -> impl Fn(usize, usize) -> Command + Send + 'static {
         move |_, _| {
-            let mut c = Command::new("sh");
-            c.args(["-c", &format!("cat >> {}", path.display())]);
+            #[cfg(windows)]
+            let (program, args) = (
+                "powershell.exe",
+                [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    concat!(
+                        "$ErrorActionPreference = 'Stop'; ",
+                        "$file = [IO.File]::Open($env:MOQ_DISPLAY_TEST_PATH, [IO.FileMode]::Append); ",
+                        "try { [Console]::OpenStandardInput().CopyTo($file) } ",
+                        "finally { $file.Dispose() }",
+                    ),
+                ],
+            );
+            #[cfg(not(windows))]
+            let (program, args) = ("sh", ["-c", "cat >> \"$MOQ_DISPLAY_TEST_PATH\""]);
+
+            let mut c = Command::new(program);
+            c.args(args).env("MOQ_DISPLAY_TEST_PATH", &path);
             c
         }
     }
@@ -200,6 +218,7 @@ mod tests {
         sink.present(pic(4, 2, 1));
         sink.present(pic(4, 2, 2));
         sink.epoch_started(1); // closes (and drains) the first process
+        assert!(sink.window.is_none());
         sink.present(pic(2, 2, 3)); // a new size starts a new process
         drop(sink);
         let got = std::fs::read(&path).unwrap();

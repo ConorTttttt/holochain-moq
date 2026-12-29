@@ -1,0 +1,13 @@
+[package]
+name = "moq_social_adversarial_coordinator"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hdk = { workspace = true }
+serde = { workspace = true }
+moq_social_integrity = { path = "../integrity" }

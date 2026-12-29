@@ -18,7 +18,8 @@ use holochain_moq_protocol::{
 use holochain_moq_realtime::{
     certs, is_admission_refused,
     transport::{Publication, Subscription},
-    LiveStats, MoqLivePublication, MoqSubscribeNode, SubscribeTransport,
+    AccessControl, AccessPolicy, AdmissionIdentity, LiveStats, MoqLivePublication,
+    MoqSubscribeNode, SubscribeTransport,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout, Instant};
@@ -35,14 +36,18 @@ fn keypair(seed: u8) -> (SigningKey, AgentPubKeyB64) {
     (key, format!("u{}", URL_SAFE_NO_PAD.encode(raw)))
 }
 
-fn signer(key: SigningKey, agent: AgentPubKeyB64) -> holochain_moq_realtime::AdmissionSigner {
-    Arc::new(move |session_id: SessionId, challenge: Challenge| {
-        let (key, agent) = (key.clone(), agent.clone());
-        Box::pin(async move {
-            let payload = signing_payload(session_id, &challenge, &key.verifying_key());
-            Ok((agent, key.sign(&payload).to_bytes()))
-        })
-    })
+fn signer(key: SigningKey, agent: AgentPubKeyB64) -> AdmissionIdentity {
+    let a = agent.clone();
+    AdmissionIdentity::new(
+        agent,
+        Arc::new(move |session_id: SessionId, challenge: Challenge| {
+            let (key, agent) = (key.clone(), a.clone());
+            Box::pin(async move {
+                let payload = signing_payload(session_id, &challenge, &key.verifying_key());
+                Ok((agent, key.sign(&payload).to_bytes()))
+            })
+        }),
+    )
 }
 
 struct Server {
@@ -74,9 +79,11 @@ fn serve(
             "alice",
             "t",
             Default::default(),
-            session_id,
-            self_agent.clone(),
-            Arc::new(move || Some(allowed.clone())),
+            AccessControl::new(
+                session_id,
+                self_agent.clone(),
+                AccessPolicy::private(allowed),
+            ),
         )
         .unwrap(),
     };
@@ -106,7 +113,7 @@ fn serve(
 
 async fn join(
     server: &Server,
-    proof: Option<(SessionId, holochain_moq_realtime::AdmissionSigner)>,
+    proof: Option<(SessionId, AdmissionIdentity)>,
 ) -> Result<holochain_moq_realtime::MoqSubscription> {
     let url = url::Url::parse(&format!("https://{}", server.addr)).unwrap();
     let mut node = MoqSubscribeNode::new_with_pinned_identity(url, "alice", server.identity)?;

@@ -29,15 +29,18 @@ use holochain_moq_av_reconnect::{AvReconnectError, EncodedVideoHalf, EncodedVide
 use holochain_moq_codec_av1::{Av1Config, Av1Source, QueuePolicy};
 use holochain_moq_media_timeline::MediaTimeline;
 use holochain_moq_node::{
-    Admission, AdmissionProof, Clock, ConnectionState, DirectoryError, NodeError, RealtimeNode,
-    ReconnectError, RetryPolicy, SessionDirectory,
+    retry_discovery, Admission, AdmissionProof, Clock, ConnectionState, DirectoryError,
+    DiscoveryRetryError, DiscoveryRetryPolicy, NodeError, RealtimeNode, ReconnectError,
+    RetryPolicy, SessionDirectory,
 };
 use holochain_moq_playback::VideoSink;
 use holochain_moq_protocol::{
     AgentPubKeyB64, Endpoint, EndpointKind, Session, SessionId, SessionState, Stream, StreamId,
     StreamKind, StreamLifecycle,
 };
-use holochain_moq_realtime::{certs, publish_media, LiveStats, MoqLivePublication, SessionAccess};
+use holochain_moq_realtime::{
+    certs, publish_media, AccessControl, AccessPolicy, LiveStats, MoqLivePublication,
+};
 use std::{
     future::Future,
     net::SocketAddr,
@@ -50,7 +53,12 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod lease;
 pub use holochain_moq_av_reconnect::PlayEnd;
+pub use lease::{
+    no_lease_hook, LeaseEventHook, LeaseHandle, LeasePolicy, LeasePolicyError, LeaseRenewalTask,
+    LeaseState, LeaseStatus,
+};
 
 /// Stage 15.4: an observer told, by name, each time a Watch crosses a lifecycle boundary
 /// (`watch.discovery_started`, `watch.session_found`, `watch.connect_started`, ...) with an
@@ -127,11 +135,13 @@ pub struct Sharer {
     /// checks (bound to this exact id - see `bind_with_allowed`) and the id the
     /// session record is actually published under are the same value.
     session_id: SessionId,
-    /// `Some` for a private session (see `bind_with_allowed`): what the publisher's
-    /// admission check (`SessionAccess`, read fresh on every connection attempt)
-    /// currently returns. Updated in-memory by `Self::set_allowed`, independent of
-    /// and ahead of/behind the durable `Session.allowed` record - see its docs.
+    /// `Some` for a private session (see `bind_with_allowed`): the allow-list as the durable
+    /// `Session.allowed` record publishes it (insertion order kept). Updated in-memory by
+    /// `Self::set_allowed`, independent of and ahead of/behind that durable record.
     allowed: Option<Arc<std::sync::Mutex<Vec<AgentPubKeyB64>>>>,
+    /// `Some` for a private session: the publisher's access registry (Admission v2). `set_allowed`
+    /// changes its policy, which also closes viewers that are no longer allowed.
+    access: Option<AccessControl>,
     /// The kind published in the session record: [`StreamKind::Screen`] unless
     /// [`Self::with_stream_kind`] says otherwise (a prerecorded file is `Video`). Only the durable
     /// label - the transport, track and encoder are identical for every kind.
@@ -171,6 +181,7 @@ impl Sharer {
             session_ttl: cfg.session_ttl,
             session_id: SessionId(uuid::Uuid::new_v4()),
             allowed: None,
+            access: None,
             stream_kind: StreamKind::Screen,
             media: MediaStatsHandle::default(),
         })
@@ -179,13 +190,13 @@ impl Sharer {
     /// Like [`Self::bind`], but the session is *private* (Stage 14F): a connecting
     /// viewer must present a valid admission proof for this exact session before the
     /// publisher serves it any media - `self_agent` (always allowed) plus whatever
-    /// `allowed` currently contains (re-read fresh on every connection attempt from
-    /// the in-memory cache [`Self::set_allowed`] updates - the publisher never calls
-    /// Holochain during that check, matching the workspace's Holochain-free-realtime
+    /// `allowed` currently contains (held in the publisher's in-memory
+    /// [`AccessControl`] registry, which [`Self::set_allowed`] updates - the publisher never
+    /// calls Holochain during that check, matching the workspace's Holochain-free-realtime
     /// rule; `allowed` is a *starting* allowlist, independent of the durable
     /// `Session.allowed` record `announce`/`set_allowed` publish). See
-    /// `holochain_moq_realtime::live`'s module docs for the enforcement point and its
-    /// documented limitation.
+    /// `holochain_moq_realtime::admission` for the v2 handshake and `holochain_moq_realtime::access`
+    /// for the registry.
     pub fn bind_with_allowed(
         cfg: &ShareConfig,
         self_agent: AgentPubKeyB64,
@@ -194,11 +205,12 @@ impl Sharer {
         let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&cfg.cert_dir)
             .context("creating the transport certificate")?;
         let session_id = SessionId(uuid::Uuid::new_v4());
+        let access = AccessControl::new(
+            session_id,
+            self_agent,
+            AccessPolicy::private(allowed.iter().cloned()),
+        );
         let cache = Arc::new(std::sync::Mutex::new(allowed));
-        let access: SessionAccess = {
-            let cache = cache.clone();
-            Arc::new(move || Some(cache.lock().unwrap().clone()))
-        };
         let publication = MoqLivePublication::bind_with_access_control(
             cfg.bind,
             &cert,
@@ -206,9 +218,7 @@ impl Sharer {
             NAMESPACE,
             TRACK,
             Default::default(),
-            session_id,
-            self_agent,
-            access,
+            access.clone(),
         )
         .context("binding the MoQ server")?;
         let endpoint = Endpoint {
@@ -223,26 +233,43 @@ impl Sharer {
             session_ttl: cfg.session_ttl,
             session_id,
             allowed: Some(cache),
+            access: Some(access),
             stream_kind: StreamKind::Screen,
             media: MediaStatsHandle::default(),
         })
     }
 
-    /// Update who is allowed to join, effective for the very next connection or
-    /// reconnect attempt (never a forced disconnection of anyone already admitted -
-    /// see `holochain_moq_realtime::live`'s `SessionAccess` docs). In-memory only:
-    /// pair with republishing `session.with_allowed(allowed)` (e.g. via
+    /// Update who is allowed to join. Takes effect immediately, including for viewers that are
+    /// ALREADY connected: an agent that is no longer allowed is closed with `0x4144`
+    /// `hm-admission/revoked` before this returns (spec Admission v2 R8), and every later
+    /// connection or reconnect is checked against the new list. In-memory only: pair with
+    /// republishing `session.with_allowed(allowed)` (e.g. via
     /// `RealtimeNode::directory().publish_session`) to make the change durable and
     /// discoverable, the same append-only `Session` versioning as `end_session`. A
     /// no-op (and reports so) on a session bound with [`Self::bind`] (public).
     pub fn set_allowed(&self, allowed: Vec<AgentPubKeyB64>) -> bool {
-        match &self.allowed {
-            Some(cache) => {
-                *cache.lock().unwrap() = allowed;
+        match (&self.allowed, &self.access) {
+            (Some(cache), Some(access)) => {
+                // ONE lock covers both the durable-record list and the enforced policy, so
+                // concurrent callers can never leave the two disagreeing.
+                let mut guard = cache.lock().unwrap();
+                *guard = allowed.clone();
+                access.set_policy(AccessPolicy::private(allowed));
+                drop(guard);
                 true
             }
-            None => false,
+            _ => false,
         }
+    }
+
+    /// The current durable-record allow-list (`None` for a public session).
+    pub fn allowed(&self) -> Option<Vec<AgentPubKeyB64>> {
+        self.allowed.as_ref().map(|c| c.lock().unwrap().clone())
+    }
+
+    /// The enforcement registry of a private session (`None` for a public one).
+    pub fn access_control(&self) -> Option<AccessControl> {
+        self.access.clone()
     }
 
     /// A view of the publication's connection state: how many viewers are connected
@@ -266,9 +293,20 @@ impl Sharer {
         endpoint: Endpoint,
         title: Option<String>,
     ) -> Result<Session, NodeError> {
+        self.announce_at(node, endpoint, title, now_ms()).await
+    }
+
+    /// Like [`Self::announce`], using an explicit `created_at` timestamp (ms since Unix
+    /// epoch) so deterministic tests can inject a controlled clock.
+    pub async fn announce_at<D: SessionDirectory>(
+        &self,
+        node: &RealtimeNode<D>,
+        endpoint: Endpoint,
+        title: Option<String>,
+        created_at: i64,
+    ) -> Result<Session, NodeError> {
         let publisher = node.directory().local_identity().await?;
         node.publish_endpoint(endpoint).await?;
-        let created_at = now_ms();
         let ttl_ms = i64::try_from(self.session_ttl.as_millis()).unwrap_or(i64::MAX);
         let mut session = Session::new(
             self.session_id,
@@ -481,8 +519,32 @@ pub enum WatchError {
     /// failure. See `holochain_moq_realtime::is_admission_refused`.
     #[error("not authorized: the publisher refused this agent's admission to the session")]
     Unauthorized,
+    /// The session record says the session is private (`allowed` is set) but this viewer has no
+    /// admission identity to prove (`admission_proof` is `None`). Local and terminal: nothing is
+    /// dialled, because the publisher would only close the connection at its admission deadline.
+    #[error("session {0} is private: this viewer has no admission identity (Holochain agent signer) to present, so it cannot join")]
+    IdentityRequired(SessionId),
     #[error(transparent)]
     Session(#[from] AvReconnectError),
+}
+
+impl WatchError {
+    /// True when this discovery failure may be caused by transient DHT
+    /// propagation lag or temporary directory unavailability, and is safe to
+    /// retry under a bounded policy. Terminal session states (`Ended`,
+    /// `Expired`) and publisher admission refusals (`Unauthorized`) are never
+    /// retried.
+    pub fn is_retryable_discovery(&self) -> bool {
+        match self {
+            WatchError::SessionNotFound(_) => true,
+            WatchError::Discovery(err) => err.is_retryable_discovery(),
+            WatchError::SessionNotLive { .. }
+            | WatchError::SessionExpired { .. }
+            | WatchError::Unauthorized
+            | WatchError::IdentityRequired(_)
+            | WatchError::Session(_) => false,
+        }
+    }
 }
 
 /// The sessions a viewer can join at `now_ms`: screen and video-file sessions that are live **and not
@@ -501,14 +563,13 @@ pub async fn joinable_sessions<D: SessionDirectory>(
         .await
         .map_err(NodeError::from)?
     {
-        if matches!(s.source, StreamKind::Screen | StreamKind::Video)
-            && s.is_joinable_at(now_ms)
-            && node
-                .discover_live_endpoints(&s.publisher, now_ms)
-                .await
-                .is_ok()
-        {
-            joinable.push(s);
+        if matches!(s.source, StreamKind::Screen | StreamKind::Video) && s.is_joinable_at(now_ms) {
+            match node.discover_live_endpoints(&s.publisher, now_ms).await {
+                Ok(_) => joinable.push(s),
+                Err(NodeError::PeerNotFound(_) | NodeError::EndpointNotFound { .. }) => {}
+                Err(e) if e.is_retryable_discovery() => return Err(WatchError::Discovery(e)),
+                Err(_) => {}
+            }
         }
     }
     Ok(joinable)
@@ -558,6 +619,41 @@ pub async fn find_joinable_session_probed<D: SessionDirectory>(
         .await?;
     probe("watch.endpoints_found", None);
     Ok(session)
+}
+
+/// Bounded, cancellable wrapper around [`find_joinable_session_probed`].
+/// Retries only transient discovery failures (e.g. DHT propagation lag or
+/// temporary directory unavailability) per `policy`; terminal outcomes
+/// (`Ended`, `Expired`, `Unauthorized`) return immediately without retrying.
+/// Returns `Ok(None)` if `cancel` resolves before discovery completes.
+pub async fn find_joinable_session_with_retry<D: SessionDirectory>(
+    node: &RealtimeNode<D>,
+    id: &SessionId,
+    clock: &Clock,
+    policy: DiscoveryRetryPolicy,
+    probe: &WatchProbe,
+    cancel: impl Future<Output = ()>,
+) -> Result<Option<Session>, WatchError> {
+    match retry_discovery(
+        policy,
+        cancel,
+        WatchError::is_retryable_discovery,
+        |attempt| {
+            let now = clock();
+            if attempt > 1 {
+                probe("watch.discovery_retry", Some(format!("attempt {attempt}")));
+            }
+            find_joinable_session_probed(node, id, now, probe)
+        },
+    )
+    .await
+    {
+        Ok(session) => Ok(Some(session)),
+        Err(DiscoveryRetryError::Cancelled) => Ok(None),
+        Err(DiscoveryRetryError::Terminal(e) | DiscoveryRetryError::Exhausted { last: e, .. }) => {
+            Err(e)
+        }
+    }
 }
 
 /// The transport-facing description of a session: the names the existing subscriber
@@ -662,6 +758,16 @@ async fn prepare_watch<D: SessionDirectory + 'static>(
     probe: &WatchProbe,
 ) -> Result<(AgentPubKeyB64, Stream, Admission, Arc<AtomicBool>, bool), WatchError> {
     let session = find_joinable_session_probed(node, id, clock(), probe).await?;
+    Ok(build_watch_plan(node, id, clock, probe, session))
+}
+
+fn build_watch_plan<D: SessionDirectory + 'static>(
+    node: &Arc<RealtimeNode<D>>,
+    id: &SessionId,
+    clock: &Clock,
+    probe: &WatchProbe,
+    session: Session,
+) -> (AgentPubKeyB64, Stream, Admission, Arc<AtomicBool>, bool) {
     let is_private = session.allowed.is_some();
     let stream = session_stream(&session);
     let session_ended = Arc::new(AtomicBool::new(false));
@@ -691,30 +797,41 @@ async fn prepare_watch<D: SessionDirectory + 'static>(
                         Ok(())
                     }
                     Err(e) => {
-                        probe("watch.admission_refused", None);
-                        session_ended.store(
-                            matches!(
-                                e,
-                                WatchError::SessionNotLive {
-                                    state: SessionState::Ended,
-                                    ..
-                                }
-                            ),
-                            Ordering::SeqCst,
+                        let ended = matches!(
+                            e,
+                            WatchError::SessionNotLive {
+                                state: SessionState::Ended,
+                                ..
+                            }
                         );
-                        Err(NodeError::AdmissionRefused(Box::new(e)))
+                        session_ended.store(ended, Ordering::SeqCst);
+                        if e.is_retryable_discovery() {
+                            probe("watch.admission_retryable", Some(e.to_string()));
+                            match e {
+                                WatchError::Discovery(node_err) => Err(node_err),
+                                other => {
+                                    Err(NodeError::Directory(DirectoryError::ZomeCallFailed {
+                                        call: "get_session",
+                                        source: Box::new(other),
+                                    }))
+                                }
+                            }
+                        } else {
+                            probe("watch.admission_refused", None);
+                            Err(NodeError::AdmissionRefused(Box::new(e)))
+                        }
                     }
                 }
             })
         })
     };
-    Ok((
+    (
         session.publisher,
         stream,
         admission,
         session_ended,
         is_private,
-    ))
+    )
 }
 
 /// Reclassifies a `play_*` result exactly as `watch_with_status` always has: a reconnect
@@ -830,9 +947,25 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
     stop: impl Future<Output = ()>,
     probe: WatchProbe,
 ) -> Result<PlayEnd, WatchError> {
+    tokio::pin!(stop);
     probe("watch.discovery_started", None);
+    let Some(session) = find_joinable_session_with_retry(
+        &node,
+        id,
+        &clock,
+        DiscoveryRetryPolicy::default(),
+        &probe,
+        &mut stop,
+    )
+    .await?
+    else {
+        return Ok(PlayEnd::Stopped);
+    };
     let (publisher, stream, admission, session_ended, is_private) =
-        prepare_watch(&node, id, &clock, &probe).await?;
+        build_watch_plan(&node, id, &clock, &probe, session);
+    if is_private && admission_proof.is_none() {
+        return Err(WatchError::IdentityRequired(*id));
+    }
     probe(
         "watch.session_selected",
         Some(if is_private { "private" } else { "public" }.to_string()),
@@ -844,16 +977,22 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
     let admission_proof = if is_private { admission_proof } else { None };
     let result: Result<PlayEnd, AvReconnectError> = async {
         probe("watch.connect_started", None);
-        let mut half = EncodedVideoHalf::connect_live_admitted_with_proof(
-            node,
-            publisher,
-            stream,
-            policy,
-            clock,
-            admission,
-            admission_proof,
-        )
-        .await?;
+        let half_opt = tokio::select! {
+            biased;
+            _ = &mut stop => None,
+            connected = EncodedVideoHalf::connect_live_admitted_with_proof(
+                node,
+                publisher,
+                stream,
+                policy,
+                clock,
+                admission,
+                admission_proof,
+            ) => Some(connected?),
+        };
+        let Some(mut half) = half_opt else {
+            return Ok(PlayEnd::Stopped);
+        };
         on_connected(half.state_watch());
         Ok(half.play_encoded(sink, stop).await?)
     }

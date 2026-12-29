@@ -53,14 +53,12 @@
 //!   Dropping the sender (e.g. the whole `App` being dropped) has the same effect as
 //!   sending: the task's `stop` future resolves either way, since it only inspects
 //!   whether the channel is closed, not what (if anything) was sent.
-//! * **How its result is collected.** A single `oneshot::Receiver` per operation
-//!   (`done_rx`), fed exactly once by the task before it ends. `finished` (an
-//!   `Arc<AtomicBool>`, set immediately before that send) lets the interactive loop poll
-//!   non-destructively (`share_finished`/`watch_finished`) without ever touching
-//!   `done_rx` itself - only [`App::finish_share`]/[`App::finish_watch`] do that, and
-//!   each `take()`s its `Active*` first, so the channel can be consumed at most once by
-//!   construction (a second call finds nothing to finish and returns a plain `Err`,
-//!   never a stale or duplicate result).
+//! * **How its result is collected.** The publisher's join handle owns the result.
+//!   A channel closes when that task exits, allowing app-web to wake without consuming
+//!   the result. `finish_share` awaits the handle by reference and releases ownership
+//!   after it receives the result. A watch keeps its existing result channel and
+//!   completion flag. The interactive loop can observe either completion without
+//!   consuming the result.
 //! * **If the app is exiting.** `crates/app`'s own binary (`main.rs`) races every
 //!   interactive prompt against `tokio::signal::ctrl_c()` (and treats stdin EOF the same
 //!   way): if either fires while a share or watch is active, the app performs the same
@@ -70,13 +68,10 @@
 //!   impatient `SIGINT` while already shutting down), nothing here can run - that is a
 //!   platform-level limit no cooperative shutdown code can close, not a gap in this
 //!   crate's own logic.
-//! * **If the operation fails unexpectedly.** `end_session`/`Sharer::finish()` (Share) or
-//!   the task's own error return (Watch) still run/resolve normally - `run_result`/`result`
-//!   is whatever `Sharer::run`/`watch_with_status` produced, `Ok` or `Err`, and is
-//!   delivered through `done_rx` exactly like a clean outcome. Nothing here treats a
-//!   panic specially beyond what `oneshot` already guarantees: a panicking task drops
-//!   `done_tx` without sending, so `done_rx.await` resolves to `Err` (a closed channel,
-//!   handled explicitly in both `finish_share` and `finish_watch`), never hangs.
+//! * **If the operation fails unexpectedly.** A publisher error follows the same
+//!   directory update and media drain as normal completion. The app retains the terminal
+//!   error after returning to Ready. A publisher task panic reaches the app as a join
+//!   error. Watch errors continue through their result channel.
 //! * **Whether cancellation leaves resources behind.** No: `Sharer::finish()` (Share) and
 //!   dropping the sink/`AvHalf` at the end of `watch_with_status` (Watch) are the same
 //!   cleanup that already runs on any other path through those functions - `crates/app`
@@ -86,14 +81,17 @@
 pub mod lifecycle;
 use crate::lifecycle::{Lifecycle, OpId, OpKind};
 use holochain_moq_av_reconnect::{EncodedVideoSink, PlayEnd};
-use holochain_moq_node::{ConnectionState, NodeError, RealtimeNode, RetryPolicy, SessionDirectory};
+use holochain_moq_node::{
+    Clock, ConnectionState, NodeError, RealtimeNode, RetryPolicy, SessionDirectory,
+};
 use holochain_moq_playback::SinkEvent;
 use holochain_moq_protocol::{AgentPubKeyB64, Session, SessionId};
-use holochain_moq_realtime::AdmissionSigner;
+use holochain_moq_realtime::AdmissionIdentity;
 use holochain_moq_realtime::{LiveStats, MediaObject};
 use holochain_moq_screenshare::{
-    end_session, joinable_sessions, now_ms, watch_encoded_probed, watch_with_status,
-    Progress as WatchProgress, ShareConfig, Sharer, WatchError, WatchProbe,
+    end_session, joinable_sessions, now_ms, system_clock, watch_encoded_probed, watch_with_status,
+    LeaseHandle, LeasePolicy, LeaseRenewalTask, LeaseStatus, Progress as WatchProgress,
+    ShareConfig, Sharer, WatchError, WatchProbe,
 };
 use std::{
     collections::VecDeque,
@@ -195,7 +193,7 @@ impl WatchingState {
         match err {
             WatchError::SessionExpired { .. } => Some(Self::Expired),
             // Stage 15.2: the publisher's own admission check refused this viewer.
-            WatchError::Unauthorized => Some(Self::Unauthorized),
+            WatchError::Unauthorized | WatchError::IdentityRequired(_) => Some(Self::Unauthorized),
             WatchError::Discovery(_)
             | WatchError::SessionNotFound(_)
             | WatchError::SessionNotLive { .. }
@@ -212,7 +210,7 @@ pub fn classify_watch_error(err: &WatchError) -> &'static str {
     use holochain_moq_av_reconnect::AvReconnectError;
     use holochain_moq_node::ReconnectError;
     match err {
-        WatchError::Unauthorized => "unauthorized",
+        WatchError::Unauthorized | WatchError::IdentityRequired(_) => "unauthorized",
         WatchError::SessionExpired { .. } => "expired",
         WatchError::SessionNotLive { .. } => "ended",
         WatchError::SessionNotFound(_) => "not_found",
@@ -259,6 +257,7 @@ pub struct App<D: holochain_moq_node::PeerDirectory> {
     state: AppState,
     /// Set while `state` is `Sharing(Live)` or `Sharing(Ending)`; see [`Self::start_share`].
     active_share: Option<ActiveShare>,
+    last_share_result: Option<Result<(), ShareFailure>>,
     /// Set while `state` is `Watching(Connecting|Live|Reconnecting)`; see
     /// [`Self::start_watch`].
     active_watch: Option<ActiveWatch>,
@@ -268,13 +267,14 @@ pub struct App<D: holochain_moq_node::PeerDirectory> {
     /// either decoded (CLI playback) or decode-free (a browser/WebCodecs consumer), never
     /// both at once, so every getter below simply checks whichever is set.
     active_encoded_watch: Option<ActiveEncodedWatch>,
-    /// Stage 15.2: how this process proves its Holochain identity to a *private* session's
-    /// publisher (Stage 14F). Supplied by whoever constructs the `App` from the real
-    /// conductor connection (`HolochainPeerDirectory::sign_admission_proof`, exactly as
-    /// `screenshare`'s CLI builds it) - this crate holds no key and does no cryptography, and
-    /// nothing a caller/browser sends can choose the identity: the signer signs as *this*
-    /// process's own agent, nothing else. `None` = present no proof (public sessions only).
-    admission_signer: Option<AdmissionSigner>,
+    /// How this process proves its Holochain identity to a *private* session's publisher
+    /// (Admission v2): its own agent (known BEFORE signing, from
+    /// `HolochainPeerDirectory::local_agent`) plus the signer
+    /// (`HolochainPeerDirectory::sign_admission_proof`, exactly as `screenshare`'s CLI builds it).
+    /// This crate holds no key and does no cryptography, and nothing a caller/browser sends can
+    /// choose the identity: the signer signs as *this* process's own agent, nothing else. `None` =
+    /// present no proof (public sessions only).
+    admission_identity: Option<AdmissionIdentity>,
     /// Stage 15.4: the lifecycle recorder (see [`lifecycle`]). Shared (`Arc`) so a front end can
     /// record events for a request *before* it has the app lock.
     lifecycle: Arc<Lifecycle>,
@@ -290,9 +290,10 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
             node: Arc::new(node),
             state: AppState::Starting,
             active_share: None,
+            last_share_result: None,
             active_watch: None,
             active_encoded_watch: None,
-            admission_signer: None,
+            admission_identity: None,
             lifecycle: Arc::new(Lifecycle::new()),
             pending_op: None,
         }
@@ -326,15 +327,21 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
         self.active_encoded_watch.as_ref().map(|a| a.op.clone())
     }
 
-    /// Give this app the ability to prove its own Holochain identity to private sessions
-    /// (Stage 15.2) - see the `admission_signer` field docs.
-    pub fn with_admission_signer(mut self, signer: AdmissionSigner) -> Self {
-        self.admission_signer = Some(signer);
+    /// Give this app the ability to prove its own Holochain identity to private sessions - see the
+    /// `admission_identity` field docs.
+    pub fn with_admission_identity(mut self, identity: AdmissionIdentity) -> Self {
+        self.admission_identity = Some(identity);
         self
     }
 
     pub fn state(&self) -> &AppState {
         &self.state
+    }
+
+    /// The node itself, for a query that must not keep the caller's lock on this `App` while it
+    /// waits for the conductor.
+    pub fn shared_node(&self) -> Arc<RealtimeNode<D>> {
+        self.node.clone()
     }
 
     /// The underlying node, e.g. for direct access to the directory.
@@ -360,6 +367,7 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
         if !matches!(self.state, AppState::Ready { .. }) {
             return false;
         }
+        self.last_share_result = None;
         self.state = AppState::Sharing(SharingState::ChoosingSource);
         true
     }
@@ -369,6 +377,7 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
         if !matches!(self.state, AppState::Ready { .. }) {
             return false;
         }
+        self.last_share_result = None;
         self.state = AppState::Watching(WatchingState::Discovering);
         true
     }
@@ -473,17 +482,46 @@ impl AccessConfig {
 struct ActiveShare {
     op: OpId,
     session: Session,
+    lease: Option<LeaseHandle>,
     stats: LiveStats,
     /// The running encoder's statistics (Stage 17A, observational).
     media: holochain_moq_screenshare::MediaStatsHandle,
+    /// OS PID of an external capture subprocess (e.g. Linux `gst-launch-1.0`), if any.
+    capture_pid: Option<u32>,
     source: ShareSource,
     stop_tx: Option<oneshot::Sender<()>>,
-    done_rx: oneshot::Receiver<anyhow::Result<u64>>,
-    /// Set by the background task just before it sends on `done_rx`, so the interactive
-    /// loop can cheaply check "has this finished on its own" (source ended, or failed)
-    /// without consuming `done_rx` - only [`App::finish_share`] does that.
-    finished: Arc<AtomicBool>,
+    agent: AgentPubKeyB64,
+    task: tokio::task::JoinHandle<Result<u64, PublisherTaskFailure>>,
+    completion: tokio::sync::watch::Receiver<()>,
 }
+
+#[derive(Debug)]
+struct PublisherTaskFailure {
+    kind: &'static str,
+    error: anyhow::Error,
+}
+
+/// The last terminal publisher error, retained until a new operation is accepted.
+#[derive(Debug)]
+pub struct ShareFailure {
+    pub kind: &'static str,
+    pub message: String,
+}
+
+fn publisher_failure(error: anyhow::Error) -> PublisherTaskFailure {
+    let kind = if error.is::<holochain_moq_video::VideoSourceError>() {
+        "capture_failed"
+    } else if error.is::<holochain_moq_realtime::media::PublicationSendFailed>() {
+        "transport_failed"
+    } else {
+        "encoder_failed"
+    };
+    PublisherTaskFailure { kind, error }
+}
+
+/// Allow the durable update to precede the existing bounded media drain even when
+/// the conductor is unresponsive. Session expiry remains the fallback in that case.
+const SHARE_DIRECTORY_END_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// Stage 14G.2: bind, announce and start running an existing `Sharer` in the
@@ -510,6 +548,32 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         source: ShareSource,
         video: Box<dyn holochain_moq_video::VideoFrameSource>,
         access: AccessConfig,
+    ) -> anyhow::Result<()> {
+        let lease_policy = LeasePolicy::for_ttl(cfg.session_ttl);
+        self.start_share_with_lease_policy(
+            cfg,
+            advertise,
+            source,
+            video,
+            access,
+            lease_policy,
+            system_clock(),
+        )
+        .await
+    }
+
+    /// Like [`Self::start_share`], with explicit [`LeasePolicy`] and injectable [`Clock`]
+    /// so deterministic tests can exercise accelerated lease renewal schedules.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_share_with_lease_policy(
+        &mut self,
+        cfg: ShareConfig,
+        advertise: Option<String>,
+        source: ShareSource,
+        video: Box<dyn holochain_moq_video::VideoFrameSource>,
+        access: AccessConfig,
+        lease_policy: Option<LeasePolicy>,
+        clock: Clock,
     ) -> anyhow::Result<()> {
         let op = self.op_for(OpKind::Share, "App::start_share");
         let lc = self.lifecycle.clone();
@@ -552,7 +616,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
             endpoint.address = address.clone();
         }
         let session = match sharer
-            .announce(&self.node, endpoint, cfg.title.clone())
+            .announce_at(&self.node, endpoint, cfg.title.clone(), clock())
             .await
         {
             Ok(s) => s,
@@ -565,38 +629,100 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         lc.set_session(&op, session.session_id);
         lc.event(&op, "share.session_created", None);
 
+        let renewal = lease_policy.map(|policy| {
+            let (lc_hook, op_hook) = (lc.clone(), op.clone());
+            let hook = Arc::new(move |event: &'static str, detail: Option<String>| {
+                lc_hook.event(&op_hook, event, detail);
+            });
+            LeaseRenewalTask::spawn(self.node.clone(), session.clone(), policy, clock, hook)
+        });
+        let lease_handle = renewal.as_ref().map(|r| r.handle());
+
         let stats = sharer.stats();
         let media = sharer.media_stats();
+        let capture_pid = video.subprocess_pid();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let (done_tx, done_rx) = oneshot::channel::<anyhow::Result<u64>>();
-        let finished = Arc::new(AtomicBool::new(false));
+        let (completed, completion) = tokio::sync::watch::channel(());
         let node = self.node.clone();
         let session_for_task = session.clone();
-        let finished_for_task = finished.clone();
         let mut sharer = sharer;
         let (lc_task, op_task) = (lc.clone(), op.clone());
-        tokio::spawn(
+        let task = tokio::spawn(
             async move {
-                let stop_fut = async move {
-                    let _ = stop_rx.await;
-                };
-                let run_result = sharer.run(video, stop_fut).await;
-                lc_task.event(&op_task, "share.ending", None);
-                // Stage 14E invariant, preserved: the session is marked `Ended` and the
-                // publication fully drained/finished before this reports a result -
-                // unconditionally, whatever `run` returned.
-                if let Err(e) = end_session(&node, session_for_task).await {
-                    tracing::warn!(error = %e, "could not mark the session ended");
+                // Closing the notification channel wakes the finaliser on every task exit.
+                let _completion = completed;
+                let mut stopped = false;
+                let run_result = sharer
+                    .run(video, async {
+                        stopped = stop_rx.await.is_ok();
+                    })
+                    .await
+                    .map_err(publisher_failure);
+                if !stopped {
+                    let detail = match &run_result {
+                        Ok(_) => "source_ended",
+                        Err(failure) => failure.kind,
+                    };
+                    lc_task.event(&op_task, "share.capture_terminated", Some(detail.into()));
                 }
+                lc_task.event(&op_task, "share.ending", None);
+                lc_task.event(&op_task, "share.finalisation_started", None);
+
+                let latest_session = if let Some(renewal) = renewal {
+                    let s = renewal.cancel_and_join().await;
+                    lc_task.event(&op_task, "share.renewal_cancelled", Some("ok".into()));
+                    s
+                } else {
+                    session_for_task
+                };
+
+                let directory_result = match tokio::time::timeout(
+                    SHARE_DIRECTORY_END_LIMIT,
+                    end_session(&node, latest_session),
+                )
+                .await
+                {
+                    Ok(result) => result.map_err(anyhow::Error::from),
+                    Err(_) => Err(anyhow::anyhow!("timed out marking the session ended")),
+                };
+                if let Err(error) = &directory_result {
+                    tracing::warn!(%error, "could not mark the session ended");
+                }
+                lc_task.event(
+                    &op_task,
+                    "share.directory_removed",
+                    Some(
+                        if directory_result.is_ok() {
+                            "ok"
+                        } else {
+                            "error"
+                        }
+                        .into(),
+                    ),
+                );
                 sharer.finish().await;
-                match &run_result {
-                    Ok(_) => lc_task.terminal(&op_task, "share.ended", None, None),
-                    Err(_) => {
-                        lc_task.terminal(&op_task, "share.failed", Some("publish_failed"), None)
+                lc_task.event(&op_task, "share.transport_cleaned", None);
+                lc_task.event(&op_task, "share.capture_cleaned", None);
+                lc_task.event(&op_task, "share.finalisation_completed", None);
+
+                let result = run_result.and_then(|objects| {
+                    directory_result
+                        .map(|_| objects)
+                        .map_err(|error| PublisherTaskFailure {
+                            kind: "session_cleanup_failed",
+                            error,
+                        })
+                });
+                match &result {
+                    Ok(_) => {
+                        let reason = if stopped { "stopped" } else { "source_ended" };
+                        lc_task.terminal(&op_task, "share.ended", None, Some(reason.into()));
+                    }
+                    Err(failure) => {
+                        lc_task.terminal(&op_task, "share.failed", Some(failure.kind), None)
                     }
                 }
-                finished_for_task.store(true, Ordering::SeqCst);
-                let _ = done_tx.send(run_result);
+                result
             }
             .instrument(tracing::info_span!("share", op = %op)),
         );
@@ -604,12 +730,15 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         self.active_share = Some(ActiveShare {
             op: op.clone(),
             session,
+            lease: lease_handle,
             stats,
             media,
+            capture_pid,
             source,
             stop_tx: Some(stop_tx),
-            done_rx,
-            finished,
+            agent,
+            task,
+            completion,
         });
         self.state = AppState::Sharing(SharingState::Live);
         lc.event(&op, "share.live", None);
@@ -619,6 +748,26 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// The live session's id/metadata, while `Sharing(Live)` or `Sharing(Ending)`.
     pub fn share_session(&self) -> Option<&Session> {
         self.active_share.as_ref().map(|a| &a.session)
+    }
+
+    /// The live session's latest metadata (including any renewed `expires_at`).
+    pub fn share_session_current(&self) -> Option<Session> {
+        self.active_share.as_ref().map(|a| {
+            a.lease
+                .as_ref()
+                .map(|h| h.session())
+                .unwrap_or_else(|| a.session.clone())
+        })
+    }
+
+    /// Read-only lease renewal status for the active share, if any.
+    pub fn share_lease_status(&self) -> Option<LeaseStatus> {
+        self.active_share.as_ref().map(|a| {
+            a.lease
+                .as_ref()
+                .map(|h| h.status())
+                .unwrap_or_else(|| LeaseStatus::initial(&a.session))
+        })
     }
 
     /// `Sharer::stats()`'s handle, cheap to clone and query directly (it reads shared
@@ -650,13 +799,31 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         self.active_share.as_ref().map(|a| a.source)
     }
 
+    /// OS PID of the active capture subprocess (e.g. Linux `gst-launch-1.0`), if any.
+    pub fn share_capture_pid(&self) -> Option<u32> {
+        self.active_share.as_ref().and_then(|a| a.capture_pid)
+    }
+
     /// Non-blocking: whether the background share task has already finished on its own
     /// (the source ended, or `run`/the publish loop failed) without [`Self::request_stop`]
     /// having been called. When true, [`Self::finish_share`] resolves immediately.
     pub fn share_finished(&self) -> bool {
         self.active_share
             .as_ref()
-            .is_some_and(|a| a.finished.load(Ordering::SeqCst))
+            .is_some_and(|a| a.task.is_finished())
+    }
+
+    /// Passive notification that closes with the active publisher task, including on panic.
+    pub fn share_completion(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.active_share.as_ref().map(|a| a.completion.clone())
+    }
+
+    pub fn share_completed(&self) -> bool {
+        self.last_share_result.is_some()
+    }
+
+    pub fn last_share_failure(&self) -> Option<&ShareFailure> {
+        self.last_share_result.as_ref()?.as_ref().err()
     }
 
     /// Ask an active share to stop and enter `Ending`. Idempotent: a second call (or one
@@ -683,18 +850,39 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// erroring, or the task never reporting) surfaces as `Err` rather than a fabricated
     /// application state; the shell still returns to `Ready`.
     pub async fn finish_share(&mut self) -> anyhow::Result<u64> {
-        let Some(active) = self.active_share.take() else {
+        let Some(active) = self.active_share.as_mut() else {
             anyhow::bail!("no active share to finish");
         };
+        // Await by reference so a cancelled stop/shutdown cannot lose the handle or
+        // strand the app in Ending. Once the result arrives there are no more awaits.
         self.state = AppState::Sharing(SharingState::Ending);
-        let result = active
-            .done_rx
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("the share task ended without a result")));
+        let result = (&mut active.task).await.unwrap_or_else(|error| {
+            self.lifecycle.terminal(
+                &active.op,
+                "share.failed",
+                Some("publisher_task_failed"),
+                None,
+            );
+            Err(PublisherTaskFailure {
+                kind: "publisher_task_failed",
+                error: anyhow::Error::new(error).context("publisher task did not complete"),
+            })
+        });
+        let active = self
+            .active_share
+            .take()
+            .expect("publisher result belongs to the active share");
         self.state = AppState::Sharing(SharingState::Ended);
-        let agent = self.agent().await?;
-        self.state = AppState::Ready { agent };
-        result
+        self.last_share_result =
+            Some(result.as_ref().map(|_| ()).map_err(|failure| ShareFailure {
+                kind: failure.kind,
+                message: format!("{:#}", failure.error),
+            }));
+        self.state = AppState::Ready {
+            agent: active.agent,
+        };
+        self.lifecycle.event(&active.op, "share.ready", None);
+        result.map_err(|failure| failure.error)
     }
 }
 
@@ -769,6 +957,76 @@ pub struct ViewerTiming {
     pub forwarded_unix_us: Option<u64>,
 }
 
+/// Distinguishable reasons a received subscriber media object was discarded before being
+/// forwarded over the browser WebSocket. Every counter resets per watch (one `EncodedVideoQueue`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerDiscardReason {
+    DetachedSocket,
+    InitialBufferOverflow,
+    WaitingForKeyframe,
+    StaleGeneration,
+    ReattachClear,
+    DetachClear,
+    QueueOverflow,
+    SendAborted,
+    DuplicateObjects,
+    InvalidMedia,
+    ExplicitCancel,
+}
+
+/// Cumulative subscriber-side discard counters between `EncodedVideoQueue::note_arrival` and
+/// `EncodedVideoQueue::note_forwarded`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewerDiscardCounters {
+    pub detached_socket: u64,
+    pub initial_buffer_overflow: u64,
+    pub waiting_for_keyframe: u64,
+    pub stale_generation: u64,
+    pub reattach_clear: u64,
+    pub detach_clear: u64,
+    pub queue_overflow: u64,
+    pub send_aborted: u64,
+    pub duplicate_objects: u64,
+    pub invalid_media: u64,
+    pub explicit_cancel: u64,
+}
+
+impl ViewerDiscardCounters {
+    pub fn total(&self) -> u64 {
+        self.detached_socket
+            + self.initial_buffer_overflow
+            + self.waiting_for_keyframe
+            + self.stale_generation
+            + self.reattach_clear
+            + self.detach_clear
+            + self.queue_overflow
+            + self.send_aborted
+            + self.duplicate_objects
+            + self.invalid_media
+            + self.explicit_cancel
+    }
+
+    fn record(&mut self, reason: ViewerDiscardReason, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let slot = match reason {
+            ViewerDiscardReason::DetachedSocket => &mut self.detached_socket,
+            ViewerDiscardReason::InitialBufferOverflow => &mut self.initial_buffer_overflow,
+            ViewerDiscardReason::WaitingForKeyframe => &mut self.waiting_for_keyframe,
+            ViewerDiscardReason::StaleGeneration => &mut self.stale_generation,
+            ViewerDiscardReason::ReattachClear => &mut self.reattach_clear,
+            ViewerDiscardReason::DetachClear => &mut self.detach_clear,
+            ViewerDiscardReason::QueueOverflow => &mut self.queue_overflow,
+            ViewerDiscardReason::SendAborted => &mut self.send_aborted,
+            ViewerDiscardReason::DuplicateObjects => &mut self.duplicate_objects,
+            ViewerDiscardReason::InvalidMedia => &mut self.invalid_media,
+            ViewerDiscardReason::ExplicitCancel => &mut self.explicit_cancel,
+        };
+        *slot = slot.saturating_add(count);
+    }
+}
+
 #[derive(Default)]
 struct ViewerMedia {
     objects: u64,
@@ -776,6 +1034,7 @@ struct ViewerMedia {
     keyframes: u64,
     forwarded: u64,
     forwarded_bytes: u64,
+    discards: ViewerDiscardCounters,
     first_media_ts: Option<u64>,
     last_media_ts: u64,
     first_arrival_unix_us: Option<u64>,
@@ -784,7 +1043,8 @@ struct ViewerMedia {
 }
 
 /// What this viewer's process has received and forwarded (payload bytes only: no JSON,
-/// WebSocket, QUIC or TLS framing), plus its queue's bound and drops.
+/// WebSocket, QUIC or TLS framing), plus its queue's bound, overflow drops, and full discard
+/// accounting.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewerMediaSnapshot {
     pub objects_received: u64,
@@ -796,6 +1056,8 @@ pub struct ViewerMediaSnapshot {
     pub queue_dropped: u64,
     pub queue_depth: usize,
     pub queue_capacity: usize,
+    /// Distinguishable discard counters across queue and WebSocket forwarding paths.
+    pub discards: ViewerDiscardCounters,
     /// `bytes_received * 8 / media time` between the first and the latest object.
     pub bitrate_bps: f64,
     pub media_time_ms: u64,
@@ -806,6 +1068,15 @@ pub struct ViewerMediaSnapshot {
 struct EncodedQueueState {
     items: VecDeque<SinkEvent<MediaObject>>,
     dropped: u64,
+    browser: Option<BrowserConsumer>,
+    epoch: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserConsumer {
+    Initial,
+    Attached(u64),
+    Detached,
 }
 
 impl EncodedVideoQueue {
@@ -816,6 +1087,8 @@ impl EncodedVideoQueue {
             state: Mutex::new(EncodedQueueState {
                 items: VecDeque::with_capacity(capacity),
                 dropped: 0,
+                browser: None,
+                epoch: 0,
             }),
             media: Mutex::new(ViewerMedia::default()),
         }
@@ -861,6 +1134,14 @@ impl EncodedVideoQueue {
         }
     }
 
+    /// Record `count` media objects discarded for `reason` (observational only).
+    pub fn note_discard(&self, reason: ViewerDiscardReason, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.media.lock().unwrap().discards.record(reason, count);
+    }
+
     /// Counters for this watch's media so far (Stage 17A, observational).
     pub fn media_snapshot(&self) -> ViewerMediaSnapshot {
         let (depth, dropped) = {
@@ -880,6 +1161,7 @@ impl EncodedVideoQueue {
             queue_dropped: dropped,
             queue_depth: depth,
             queue_capacity: self.capacity,
+            discards: m.discards,
             bitrate_bps: if span > 0 {
                 m.bytes as f64 * 8000.0 / span as f64
             } else {
@@ -897,24 +1179,114 @@ impl EncodedVideoQueue {
     }
 
     fn push(&self, item: SinkEvent<MediaObject>) {
+        let is_media = matches!(&item, SinkEvent::Item(_));
         if let SinkEvent::Item(o) = &item {
             self.note_arrival(o);
         }
-        let mut st = self.state.lock().unwrap();
-        if st.items.len() == self.capacity {
-            // Evict the oldest *media item*, never an `EpochStarted` marker (Stage
-            // 15.1): the marker is the only signal that a reconnect happened. Markers
-            // are rare and tiny, so keeping them cannot defeat the bound in practice;
-            // only if the queue held nothing but markers does the oldest go.
-            let victim = st
+        let mut discard: Option<(ViewerDiscardReason, u64)> = None;
+        {
+            let mut st = self.state.lock().unwrap();
+            if let SinkEvent::EpochStarted(epoch) = &item {
+                st.epoch = *epoch;
+            }
+            if st.browser == Some(BrowserConsumer::Detached) {
+                if is_media {
+                    discard = Some((ViewerDiscardReason::DetachedSocket, 1));
+                }
+            } else {
+                if st.items.len() == self.capacity {
+                    if st.browser == Some(BrowserConsumer::Initial) {
+                        // Retain the startup frames for an immediate attachment. If no browser
+                        // arrives before the buffer fills, discard it and wait for live media.
+                        let cleared_media = st
+                            .items
+                            .iter()
+                            .filter(|e| matches!(e, SinkEvent::Item(_)))
+                            .count() as u64
+                            + u64::from(is_media);
+                        st.items.clear();
+                        st.browser = Some(BrowserConsumer::Detached);
+                        discard = Some((ViewerDiscardReason::InitialBufferOverflow, cleared_media));
+                    } else {
+                        // Evict the oldest *media item*, never an `EpochStarted` marker (Stage
+                        // 15.1): the marker is the only signal that a reconnect happened. Markers
+                        // are rare and tiny, so keeping them cannot defeat the bound in practice;
+                        // only if the queue held nothing but markers does the oldest go.
+                        let victim = st
+                            .items
+                            .iter()
+                            .position(|e| matches!(e, SinkEvent::Item(_)))
+                            .unwrap_or(0);
+                        let evicted = st.items.remove(victim);
+                        st.dropped += 1;
+                        if matches!(evicted, Some(SinkEvent::Item(_))) {
+                            discard = Some((ViewerDiscardReason::QueueOverflow, 1));
+                        }
+                        st.items.push_back(item);
+                    }
+                } else {
+                    st.items.push_back(item);
+                }
+            }
+        }
+        if let Some((reason, count)) = discard {
+            self.note_discard(reason, count);
+        }
+    }
+
+    /// Enable browser consumer tracking while retaining media for the initial handshake.
+    pub fn prepare_browser(&self) {
+        self.state.lock().unwrap().browser = Some(BrowserConsumer::Initial);
+    }
+
+    /// Install the new consumer and return its starting media epoch. A replacement
+    /// starts at the live edge, even if an earlier socket still has frames to send.
+    pub fn attach_browser(&self, generation: u64) -> u32 {
+        let (epoch, cleared_media) = {
+            let mut st = self.state.lock().unwrap();
+            let initial = st.browser == Some(BrowserConsumer::Initial);
+            st.browser = Some(BrowserConsumer::Attached(generation));
+            if initial {
+                return 0; // the initial backlog includes any intervening epoch markers
+            }
+            let cleared = st
                 .items
                 .iter()
-                .position(|e| matches!(e, SinkEvent::Item(_)))
-                .unwrap_or(0);
-            st.items.remove(victim);
-            st.dropped += 1;
+                .filter(|e| matches!(e, SinkEvent::Item(_)))
+                .count() as u64;
+            st.items.clear();
+            (st.epoch, cleared)
+        };
+        self.note_discard(ViewerDiscardReason::ReattachClear, cleared_media);
+        epoch
+    }
+
+    pub fn detach_browser(&self, generation: u64) {
+        let cleared_media = {
+            let mut st = self.state.lock().unwrap();
+            if st.browser == Some(BrowserConsumer::Attached(generation)) {
+                st.browser = Some(BrowserConsumer::Detached);
+                let cleared = st
+                    .items
+                    .iter()
+                    .filter(|e| matches!(e, SinkEvent::Item(_)))
+                    .count() as u64;
+                st.items.clear();
+                cleared
+            } else {
+                0
+            }
+        };
+        self.note_discard(ViewerDiscardReason::DetachClear, cleared_media);
+    }
+
+    pub fn drain_browser(&self, generation: u64) -> Vec<SinkEvent<MediaObject>> {
+        let mut st = self.state.lock().unwrap();
+        if st.browser == Some(BrowserConsumer::Attached(generation)) {
+            st.items.drain(..).collect()
+        } else {
+            Vec::new()
         }
-        st.items.push_back(item);
     }
 
     /// Remove and return everything currently queued, oldest first. Never blocks;
@@ -1111,7 +1483,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// oldest is discarded - see that type's docs for why this exists and cannot be
     /// unbounded.
     ///
-    /// Stage 15.2: if this app has an admission signer ([`Self::with_admission_signer`]) a proof
+    /// Stage 15.2: if this app has an admission identity ([`Self::with_admission_identity`]) a proof
     /// is presented for *private* sessions; without one (or for a public session) none is.
     pub async fn start_watch_encoded(
         &mut self,
@@ -1147,7 +1519,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         // Stage 15.2: bound to this exact session, re-signed fresh on every (re)connect
         // attempt by the layers below; `screenshare::watch_encoded` presents it only when
         // the session record says the session is private.
-        let admission_proof = self.admission_signer.clone().map(|sign| (session_id, sign));
+        let admission_proof = self.admission_identity.clone().map(|id| (session_id, id));
         let mut sink = EncodedQueueSink {
             queue: queue.clone(),
             trace: (lc.clone(), op.clone()),
@@ -1697,7 +2069,7 @@ mod tests {
 
         // Give the background task a bounded amount of time to actually reach the end
         // of its (tiny, finite) source and report - polling `share_finished()`, never
-        // consuming `done_rx` directly (only `finish_share` may do that).
+        // consuming the task result directly (only `finish_share` may do that).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !a.share_finished() {
             assert!(
@@ -2155,6 +2527,120 @@ mod tests {
             "FIFO order preserved; the oldest (0) was the one dropped"
         );
         assert!(queue.is_empty(), "drain must remove everything returned");
+    }
+
+    #[test]
+    fn absent_browser_discards_backlog_and_a_replacement_owns_the_current_epoch() {
+        let queue = EncodedVideoQueue::new(4);
+        let frame = |sequence| {
+            SinkEvent::Item(MediaObject {
+                group: sequence,
+                sequence,
+                timestamp_ms: sequence,
+                random_access: true,
+                payload: vec![0u8; 4].into(),
+            })
+        };
+
+        queue.prepare_browser();
+        queue.push(frame(0));
+        assert_eq!(queue.attach_browser(1), 0);
+        assert_eq!(
+            queue.drain_browser(1).len(),
+            1,
+            "retain the initial keyframe"
+        );
+        queue.detach_browser(1);
+        for sequence in 1..100 {
+            queue.push(frame(sequence));
+        }
+        queue.push(SinkEvent::EpochStarted(7));
+        assert!(queue.is_empty(), "media must not accumulate while detached");
+        assert_eq!(queue.media_snapshot().objects_received, 100);
+
+        assert_eq!(queue.attach_browser(2), 7);
+        queue.push(frame(100));
+        assert_eq!(queue.attach_browser(3), 7);
+        assert!(queue.is_empty(), "a replacement starts at the live edge");
+        queue.detach_browser(2);
+        queue.push(frame(101));
+        assert!(queue.drain_browser(2).is_empty());
+        assert_eq!(queue.drain_browser(3).len(), 1);
+    }
+
+    #[test]
+    fn the_initial_browser_buffer_is_discarded_if_the_first_socket_never_arrives() {
+        let queue = EncodedVideoQueue::new(4);
+        queue.prepare_browser();
+        for epoch in 1..100 {
+            queue.push(SinkEvent::EpochStarted(epoch));
+        }
+        assert!(queue.is_empty());
+        assert_eq!(queue.attach_browser(1), 99);
+    }
+
+    #[test]
+    fn subscriber_discard_accounting_conserves_every_received_object() {
+        let queue = EncodedVideoQueue::new(3);
+        let frame = |seq, key| {
+            SinkEvent::Item(MediaObject {
+                group: seq / 3,
+                sequence: seq,
+                timestamp_ms: seq * 66,
+                random_access: key,
+                payload: vec![1u8; 8].into(),
+            })
+        };
+
+        // 1. Initial buffer overflow (capacity 3 -> 4th item flushes all 4 into initial_buffer_overflow).
+        queue.prepare_browser();
+        for seq in 0..4 {
+            queue.push(frame(seq, seq == 0));
+        }
+        // 2. Detached socket drops 2 more frames.
+        queue.push(frame(4, false));
+        queue.push(frame(5, false));
+
+        // 3. Attach generation 1, push 4 frames (capacity 3 -> 1 queue_overflow), then re-attach gen 2 (reattach_clear = 3).
+        assert_eq!(queue.attach_browser(1), 0);
+        for seq in 6..10 {
+            queue.push(frame(seq, seq == 6));
+        }
+        assert_eq!(queue.attach_browser(2), 0);
+
+        // 4. Push 2 frames, detach gen 2 (detach_clear = 2).
+        queue.push(frame(10, true));
+        queue.push(frame(11, false));
+        queue.detach_browser(2);
+
+        // 5. Attach gen 3, push 2 frames, drain: 1 forwarded, 1 waiting_for_keyframe.
+        assert_eq!(queue.attach_browser(3), 0);
+        queue.push(frame(12, false));
+        queue.push(frame(13, true));
+        let drained = queue.drain_browser(3);
+        assert_eq!(drained.len(), 2);
+        queue.note_discard(ViewerDiscardReason::WaitingForKeyframe, 1);
+        queue.note_forwarded(13 * 66, 8);
+
+        // 6. Push 1 more frame still in queue (queue_depth = 1).
+        queue.push(frame(14, false));
+
+        let snap = queue.media_snapshot();
+        assert_eq!(snap.objects_received, 15);
+        assert_eq!(snap.objects_forwarded, 1);
+        assert_eq!(snap.queue_depth, 1);
+        assert_eq!(snap.discards.initial_buffer_overflow, 4);
+        assert_eq!(snap.discards.detached_socket, 2);
+        assert_eq!(snap.discards.queue_overflow, 1);
+        assert_eq!(snap.queue_dropped, 1);
+        assert_eq!(snap.discards.reattach_clear, 3);
+        assert_eq!(snap.discards.detach_clear, 2);
+        assert_eq!(snap.discards.waiting_for_keyframe, 1);
+        assert_eq!(
+            snap.objects_received,
+            snap.objects_forwarded + snap.discards.total() + snap.queue_depth as u64,
+            "every received object must be forwarded, queued, or accounted for in discards"
+        );
     }
 
     // ---- Stage 15.2: private-session access choices and the Unauthorized outcome ----
@@ -2620,6 +3106,88 @@ mod tests {
             "Ended must already be durable by the time finish_share reports completion"
         );
         assert!(session.ended_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelling_finish_share_leaves_the_publisher_owned_until_completion() {
+        let mut app = self::app();
+        app.connect().await.unwrap();
+        assert!(app.choose_share());
+        app.start_share(
+            share_cfg("cancel-finish"),
+            None,
+            ShareSource::Synthetic,
+            synthetic(u64::MAX),
+            AccessConfig::Public,
+        )
+        .await
+        .unwrap();
+        let op = app.share_op().unwrap();
+        assert!(app.request_stop());
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, app.finish_share())
+                .await
+                .is_err()
+        );
+        assert_eq!(app.share_op(), Some(op));
+        assert!(app.finish_share().await.is_ok());
+        assert!(matches!(app.state(), AppState::Ready { .. }));
+    }
+
+    #[tokio::test]
+    async fn publication_send_failure_returns_to_ready_with_its_transport_classification() {
+        use holochain_moq_realtime::{
+            certs, publish_media, GroupedSyntheticSource, MediaObject, MediaPublication,
+            MoqLivePublication,
+        };
+
+        let cfg = share_cfg("transport-error");
+        let (cert, key, _) = certs::generate_localhost_cert_with_identity(&cfg.cert_dir).unwrap();
+        let mut publication =
+            MoqLivePublication::bind(cfg.bind, &cert, &key, "alice", "video").unwrap();
+        publication
+            .send_object(&MediaObject {
+                group: 1,
+                sequence: 0,
+                random_access: true,
+                timestamp_ms: 0,
+                payload: vec![1].into(),
+            })
+            .await
+            .unwrap();
+        // The real MoQ publication rejects an object in a group older than its
+        // current one. Exercise the same sending boundary as Sharer::run.
+        let mut source = GroupedSyntheticSource::new(Duration::from_millis(1), 1).with_groups(1);
+        let error = publish_media(&mut publication, &mut source, std::future::pending())
+            .await
+            .unwrap_err();
+        let failure = publisher_failure(error);
+        assert_eq!(failure.kind, "transport_failed");
+        assert!(format!("{:#}", failure.error).contains("older than the open group"));
+        publication.abort().await;
+
+        // Inject that result at the publisher task boundary. Let the real share
+        // complete its teardown so the test exercises the App transition with
+        // the same terminal error a failed send delivers.
+        let mut app = self::app();
+        app.connect().await.unwrap();
+        assert!(app.choose_share());
+        app.start_share(
+            share_cfg("transport-finalisation"),
+            None,
+            ShareSource::Synthetic,
+            synthetic(2),
+            AccessConfig::Public,
+        )
+        .await
+        .unwrap();
+        let active = app.active_share.as_mut().unwrap();
+        let original = std::mem::replace(&mut active.task, tokio::spawn(async { Err(failure) }));
+        assert!(original.await.unwrap().is_ok());
+        assert!(app.finish_share().await.is_err());
+        assert!(matches!(app.state(), AppState::Ready { .. }));
+        assert_eq!(app.last_share_failure().unwrap().kind, "transport_failed");
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ const DRAIN_INTERVAL: Duration = Duration::from_millis(20);
 /// A healthy browser drains a frame in milliseconds, so this only ever ends a stalled socket
 /// (the watch itself is untouched: the queue is bounded and drops its oldest items meanwhile).
 const SEND_STALL_LIMIT: Duration = Duration::from_secs(10);
+const SUPERSEDED_CLOSE_LIMIT: Duration = Duration::from_millis(250);
 
 /// Run one send, bounded by `limit`; `Err` names why the socket must be closed.
 async fn send_within<F, E>(limit: Duration, send: F) -> Result<(), &'static str>
@@ -45,6 +46,20 @@ where
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err("send_failed"),
         Err(_) => Err("send_stalled"),
+    }
+}
+
+async fn send_media<F, E>(
+    cancelled: &mut tokio::sync::oneshot::Receiver<()>,
+    send: F,
+) -> Result<(), &'static str>
+where
+    F: std::future::Future<Output = Result<(), E>>,
+{
+    tokio::select! {
+        biased;
+        _ = cancelled => Err("superseded"),
+        result = send_within(SEND_STALL_LIMIT, send) => result,
     }
 }
 
@@ -67,9 +82,11 @@ pub async fn get_watch_video<D: SessionDirectory + Send + Sync + 'static>(
     let Some(token) =
         crate::ownership::ws_token(offered).filter(|t| crate::ownership::is_well_formed(t))
     else {
+        tracing::debug!(target: "lifecycle", "ws.rejected: missing or malformed watch token");
         return (StatusCode::UNAUTHORIZED, "watch token required").into_response();
     };
     let Some(watch_id) = handle.registry().admit(token) else {
+        tracing::debug!(target: "lifecycle", "ws.rejected: token does not own the active watch");
         return (StatusCode::FORBIDDEN, "not the owner of the active watch").into_response();
     };
     ws.protocols([crate::ownership::WS_PROTOCOL])
@@ -126,9 +143,16 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
         let registry = handle.registry();
         registry
             .is_current(&watch_id)
-            .then(|| handle.liveness.register_video_socket())
+            .then(|| handle.liveness.register_video_socket(queue.clone()))
     };
-    let Some((generation, _open)) = registered else {
+    let Some(crate::routes::VideoSocketRegistration {
+        generation,
+        epoch,
+        mut cancelled,
+        superseded,
+        guard,
+    }) = registered
+    else {
         tracing::warn!(target: "lifecycle", "ws.rejected: the watch ended before the socket was admitted");
         let _ = send_within(
             SEND_STALL_LIMIT,
@@ -148,16 +172,13 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
             waited.elapsed().as_millis()
         )),
     );
-    lc.event(&op, "ws.accepted", None);
+    lc.event(&op, "ws.accepted", Some(format!("generation={generation}")));
 
-    // Stage 15.3: this socket is now THE video consumer; an older one (a refreshed page's
-    // previous socket) sees it was superseded and closes, so the queue never has two readers.
-    let previous_open = handle.liveness.video_sockets_open().saturating_sub(1); // excluding this socket (registered above)
-    if previous_open > 0 {
+    if superseded {
         lc.event(
             &op,
             "ws.superseded",
-            Some(format!("{previous_open} older socket(s) replaced")),
+            Some(format!("generation={generation}")),
         );
     }
     lc.event(
@@ -169,23 +190,23 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
         )),
     );
 
-    let mut current_epoch: u32 = 0;
+    let mut current_epoch = 0;
+    let mut initial_epoch = (epoch != 0).then_some(SinkEvent::EpochStarted(epoch));
+    let mut waiting_keyframe = true;
     let mut sent_media = false;
     let mut interval = tokio::time::interval(DRAIN_INTERVAL);
     // Every way out of the loop names its reason, recorded once as `ws.closed`.
-    let reason: &'static str = 'serve: loop {
-        if !handle.liveness.is_current_video_socket(generation) {
-            let _ = send_within(
-                SEND_STALL_LIMIT,
-                socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                    code: 4009,
-                    reason: "superseded by a newer video connection".into(),
-                }))),
-            )
-            .await;
-            break 'serve "superseded";
-        }
+    let mut reason: &'static str = 'serve: loop {
         tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                let reason = if handle.registry().is_current(&watch_id) {
+                    "superseded"
+                } else {
+                    "watch_ended"
+                };
+                break 'serve reason;
+            },
             // Never actually sends anything meaningful (this route is server-to-browser
             // only), but must still be polled: without reading, a client-initiated close
             // (`static/video.js`'s `VideoWatch.stop()`, on every ordinary Stop) is never
@@ -205,32 +226,45 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                 // longer the active one (stopped, abandoned, replaced) no further frame leaves,
                 // not even ones already queued.
                 if !handle.registry().is_current(&watch_id) {
-                    let _ = send_within(
-                        SEND_STALL_LIMIT,
-                        socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                            code: 4001,
-                            reason: "watch ended".into(),
-                        }))),
-                    )
-                    .await;
-                    break 'serve "watch_not_current";
+                    break 'serve "watch_ended";
                 }
-                for event in queue.drain() {
+                let mut events = initial_epoch
+                    .take()
+                    .into_iter()
+                    .chain(queue.drain_browser(generation));
+                while let Some(event) = events.next() {
                     let mut forwarded: Option<(u64, usize)> = None;
                     let (frame, is_media) = match event {
                         SinkEvent::EpochStarted(epoch) => {
                             current_epoch = epoch;
+                            waiting_keyframe = true;
                             lc.event(&op, "ws.epoch_start_sent", Some(epoch.to_string()));
                             (wire::encode_epoch_started(epoch), false)
                         }
                         SinkEvent::Item(object) => {
+                            if waiting_keyframe && !object.random_access {
+                                queue.note_discard(
+                                    holochain_moq_app::ViewerDiscardReason::WaitingForKeyframe,
+                                    1,
+                                );
+                                continue;
+                            }
+                            waiting_keyframe = false;
                             forwarded = Some((object.timestamp_ms, object.payload.len()));
                             (wire::encode_media(current_epoch, &object), true)
                         }
                     };
                     if let Err(why) =
-                        send_within(SEND_STALL_LIMIT, socket.send(Message::Binary(frame))).await
+                        send_media(&mut cancelled, socket.send(Message::Binary(frame))).await
                     {
+                        let remaining_media = u64::from(is_media)
+                            + events
+                                .filter(|e| matches!(e, SinkEvent::Item(_)))
+                                .count() as u64;
+                        queue.note_discard(
+                            holochain_moq_app::ViewerDiscardReason::SendAborted,
+                            remaining_media,
+                        );
                         // The browser disconnected (tab closed, navigated away, network
                         // drop). The underlying watch is untouched - it keeps running
                         // until the existing `POST /api/watch/stop` lifecycle stops it (or
@@ -258,20 +292,62 @@ async fn forward<D: SessionDirectory + Send + Sync + 'static>(
                 // (`finish_watch` clears it, after which `watch_finished()` is false
                 // forever) or a different watch replaced it. Without the second condition a
                 // socket left open after a Leave was never closed server-side (Stage 15.3).
-                let (finished, mine) = {
-                    let app = handle.app.lock().await;
-                    let mine = app
-                        .encoded_video_queue()
-                        .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &queue));
-                    (app.watch_finished(), mine)
+                let (finished, mine) = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let reason = if handle.registry().is_current(&watch_id) {
+                            "superseded"
+                        } else {
+                            "watch_ended"
+                        };
+                        break 'serve reason;
+                    },
+                    app = handle.app.lock() => {
+                        let mine = app
+                            .encoded_video_queue()
+                            .is_some_and(|active| std::sync::Arc::ptr_eq(&active, &queue));
+                        (app.watch_finished(), mine)
+                    }
                 };
                 if (finished || !mine) && queue.is_empty() {
-                    let _ = send_within(SEND_STALL_LIMIT, socket.send(Message::Close(None))).await;
-                    break 'serve if finished { "watch_ended" } else { "queue_inactive" };
+                    // The finalizer below sends the watch-ended close code once. Sending
+                    // Close(None) here would race that contract and could produce an
+                    // unclassified close before cancellation is observed.
+                    break 'serve "watch_ended";
                 }
             }
         }
     };
+    if reason == "superseded" && !handle.registry().is_current(&watch_id) {
+        reason = "watch_ended";
+    }
+    {
+        let mut registry = handle.registry();
+        if handle.liveness.is_current_video_socket(generation) {
+            registry.socket_disconnected(&watch_id);
+        }
+        drop(cancelled);
+        drop(guard);
+    }
+    if reason == "watch_ended" {
+        let _ = send_within(
+            SEND_STALL_LIMIT,
+            socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 4001,
+                reason: "watch ended".into(),
+            }))),
+        )
+        .await;
+    } else if reason == "superseded" {
+        let _ = send_within(
+            SUPERSEDED_CLOSE_LIMIT,
+            socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 4009,
+                reason: "superseded by a newer video connection".into(),
+            }))),
+        )
+        .await;
+    }
     lc.event(&op, "ws.closed", Some(reason.to_string()));
 }
 
@@ -289,6 +365,19 @@ mod tests {
             Err("send_stalled")
         );
         assert_eq!(started.elapsed(), SEND_STALL_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_a_socket_cancels_a_blocked_send_immediately() {
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let started = tokio::time::Instant::now();
+        let send = std::future::pending::<Result<(), ()>>();
+        let (result, ()) = tokio::join!(send_media(&mut cancelled, send), async {
+            tokio::task::yield_now().await;
+            cancel.send(()).unwrap();
+        });
+        assert_eq!(result, Err("superseded"));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

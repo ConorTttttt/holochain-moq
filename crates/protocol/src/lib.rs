@@ -16,6 +16,7 @@ pub mod capability;
 pub mod endpoint;
 pub mod peer;
 pub mod session;
+pub mod social;
 pub mod stream;
 
 pub use admission::{
@@ -27,4 +28,8 @@ pub use capability::{AccessPolicy, Capability, Policy};
 pub use endpoint::{AgentPubKeyB64, Endpoint, EndpointKind, PeerEndpoint, TransportIdentity};
 pub use peer::Peer;
 pub use session::{resolve_sessions, Session, SessionError, SessionId, SessionState};
+pub use social::{
+    is_valid_category_slug, normalize_category_slug, ChannelProfile, ChannelProfileRecord,
+    SocialFollowLists, SocialModerationLists, SocialValidationError,
+};
 pub use stream::{Stream, StreamId, StreamKind, StreamLifecycle};

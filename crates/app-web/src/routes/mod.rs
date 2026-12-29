@@ -12,6 +12,7 @@
 //! pattern `App<D>` itself already uses.
 
 pub mod share;
+pub mod social;
 pub mod state;
 pub mod watch;
 
@@ -22,7 +23,7 @@ use axum::{
     Json, Router,
 };
 use holochain_moq_app::{App, AppState};
-use holochain_moq_node::SessionDirectory;
+use holochain_moq_node::{SessionDirectory, SocialDirectory};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -41,6 +42,54 @@ pub struct AppHandle<D: SessionDirectory + Send + Sync + 'static> {
     /// Who owns the active watch (its id, token hash, and owner-attendance clock); see
     /// [`crate::ownership`]. A std mutex, held only for short, non-awaiting sections.
     pub watches: Arc<std::sync::Mutex<crate::ownership::WatchRegistry>>,
+    /// Authenticated, generation-fenced browser rendering telemetry for the active watch.
+    pub browser_telemetry: Arc<std::sync::Mutex<crate::telemetry::BrowserTelemetryStore>>,
+    /// Watch-scoped encoded audio bridge state (Deliverable B). Cleared on watch end/stop.
+    pub audio_bridge: Arc<std::sync::Mutex<crate::audio_queue::AudioBridgeSlot>>,
+    /// Optional durable social directory (`moq_social` DNA). `None` when running against a
+    /// directory-only installation; social routes return 503 rather than simulated data.
+    pub social: Option<Arc<dyn SocialDirectory>>,
+    pub media_bind: std::net::SocketAddr,
+    pub media_advertise: Option<std::net::SocketAddr>,
+    pub synthetic_profile: crate::config::SyntheticProfile,
+    pub capabilities: Arc<crate::stream_config::HostCapabilities>,
+    pub(crate) publisher_control: Arc<std::sync::Mutex<PublisherControl>>,
+}
+
+#[derive(Default)]
+pub(crate) struct PublisherControl {
+    // The HTTP operation owns the picker reservation and fences delayed Stop requests.
+    op: Option<holochain_moq_app::lifecycle::OpId>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    shutting_down: bool,
+    /// Effective streaming configuration of the active share, cleared on release.
+    effective_config: Option<crate::stream_config::EffectiveStreamConfigView>,
+}
+
+impl PublisherControl {
+    fn release(&mut self, op: &holochain_moq_app::lifecycle::OpId) {
+        if self.op.as_ref() == Some(op) {
+            self.op = None;
+            self.cancel = None;
+            self.effective_config = None;
+        }
+    }
+
+    pub(crate) fn set_effective_config(
+        &mut self,
+        op: &holochain_moq_app::lifecycle::OpId,
+        config: crate::stream_config::EffectiveStreamConfigView,
+    ) {
+        if self.op.as_ref() == Some(op) {
+            self.effective_config = Some(config);
+        }
+    }
+
+    fn cancel(&mut self) -> bool {
+        self.cancel
+            .take()
+            .is_some_and(|cancel| cancel.send(()).is_ok())
+    }
 }
 
 impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
@@ -50,6 +99,14 @@ impl<D: SessionDirectory + Send + Sync + 'static> Clone for AppHandle<D> {
             liveness: self.liveness.clone(),
             lifecycle: self.lifecycle.clone(),
             watches: self.watches.clone(),
+            browser_telemetry: self.browser_telemetry.clone(),
+            audio_bridge: self.audio_bridge.clone(),
+            social: self.social.clone(),
+            media_bind: self.media_bind,
+            media_advertise: self.media_advertise,
+            synthetic_profile: self.synthetic_profile,
+            capabilities: self.capabilities.clone(),
+            publisher_control: self.publisher_control.clone(),
         }
     }
 }
@@ -62,7 +119,36 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             liveness: Arc::new(Liveness::new()),
             lifecycle,
             watches: Arc::default(),
+            browser_telemetry: Arc::default(),
+            audio_bridge: Arc::default(),
+            social: None,
+            media_bind: crate::config::DEFAULT_MEDIA_BIND,
+            media_advertise: None,
+            synthetic_profile: crate::config::SyntheticProfile::default(),
+            capabilities: Arc::new(crate::stream_config::HostCapabilities::probe()),
+            publisher_control: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_capabilities(mut self, caps: crate::stream_config::HostCapabilities) -> Self {
+        self.capabilities = Arc::new(caps);
+        self
+    }
+
+    pub fn effective_stream_config(
+        &self,
+    ) -> Option<crate::stream_config::EffectiveStreamConfigView> {
+        self.publisher_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective_config
+            .clone()
+    }
+
+    pub fn with_social(mut self, social: Arc<dyn SocialDirectory>) -> Self {
+        self.social = Some(social);
+        self
     }
 
     /// The watch registry. A poisoned lock only means another request panicked mid-update of
@@ -70,20 +156,67 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
     pub(crate) fn registry(&self) -> std::sync::MutexGuard<'_, crate::ownership::WatchRegistry> {
         self.watches.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    pub(crate) fn telemetry(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::telemetry::BrowserTelemetryStore> {
+        self.browser_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn audio_bridge_state(
+        &self,
+        watch_id: &str,
+    ) -> crate::audio_queue::AudioBridgeState {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state_for(watch_id)
+    }
+
+    pub(crate) fn active_audio_queue(&self) -> Option<Arc<crate::audio_queue::EncodedAudioQueue>> {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_queue()
+    }
+
+    pub(crate) fn bind_audio_bridge(
+        &self,
+        watch_id: String,
+        state: crate::audio_queue::AudioBridgeState,
+    ) {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bind_watch(watch_id, state);
+    }
+
+    pub(crate) fn clear_audio_bridge(&self) {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
 }
 
 /// Stage 15.3: web-layer bookkeeping about the *browser*, never about the session (session
 /// lifecycle stays entirely `App`'s). Two facts, both presentation-side:
 ///
-/// * whether a page is still attending - it polls `/api/state`/`/api/sessions`, or holds the
-///   video WebSocket open - so a Watch whose page was closed or crashed can be left instead
-///   of running forever (see [`spawn_abandoned_watch_watchdog`]);
+/// * when any page last polled; the watch registry separately tracks authenticated attendance;
 /// * which video WebSocket is *the* consumer: a newer connection (a refreshed page)
 ///   supersedes an older one, so the encoded queue never has two readers splitting frames.
 pub struct Liveness {
     last_seen_ms: std::sync::atomic::AtomicI64,
     ws_open: std::sync::atomic::AtomicUsize,
     ws_generation: std::sync::atomic::AtomicU64,
+    ws_cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Independent single-consumer audio WebSocket tracking (Deliverable B).
+    /// Never consulted by `spawn_abandoned_watch_watchdog` so audio alone cannot extend a watch.
+    audio_ws_open: std::sync::atomic::AtomicUsize,
+    audio_ws_generation: std::sync::atomic::AtomicU64,
+    audio_ws_cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Liveness {
@@ -92,6 +225,10 @@ impl Liveness {
             last_seen_ms: Default::default(),
             ws_open: Default::default(),
             ws_generation: Default::default(),
+            ws_cancel: Default::default(),
+            audio_ws_open: Default::default(),
+            audio_ws_generation: Default::default(),
+            audio_ws_cancel: Default::default(),
         };
         l.touch();
         l
@@ -119,42 +256,156 @@ impl Liveness {
         self.ws_open.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Register a new video consumer: returns its generation and a guard that keeps it
-    /// counted as open. Any older consumer sees its generation is no longer current.
-    ///
-    /// Only an AUTHENTICATED socket (valid token for the active watch) may ever reach this;
-    /// registering is what supersedes the previous consumer, so it is the admission boundary
-    /// (`video_ws::get_watch_video` + the re-check in `forward`).
-    pub(crate) fn register_video_socket(self: &Arc<Self>) -> (u64, VideoSocketGuard) {
+    /// Replace the video consumer under the caller's active-watch registry lock.
+    pub(crate) fn register_video_socket(
+        self: &Arc<Self>,
+        queue: Arc<holochain_moq_app::EncodedVideoQueue>,
+    ) -> VideoSocketRegistration {
         use std::sync::atomic::Ordering::SeqCst;
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let generation = self.ws_generation.fetch_add(1, SeqCst) + 1;
+        let epoch = queue.attach_browser(generation);
+        let superseded = self
+            .ws_cancel
+            .lock()
+            .unwrap()
+            .replace(cancel)
+            .is_some_and(|previous| previous.send(()).is_ok());
         self.ws_open.fetch_add(1, SeqCst);
-        (generation, VideoSocketGuard(self.clone()))
+        VideoSocketRegistration {
+            generation,
+            epoch,
+            cancelled,
+            superseded,
+            guard: VideoSocketGuard {
+                liveness: self.clone(),
+                queue,
+                generation,
+            },
+        }
     }
 
     pub(crate) fn is_current_video_socket(&self, generation: u64) -> bool {
         self.ws_generation.load(std::sync::atomic::Ordering::SeqCst) == generation
     }
-}
 
-pub(crate) struct VideoSocketGuard(Arc<Liveness>);
+    pub(crate) fn current_video_socket_generation(&self) -> u64 {
+        self.ws_generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
 
-impl Drop for VideoSocketGuard {
-    fn drop(&mut self) {
-        self.0
-            .ws_open
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        self.0.touch();
+    pub fn audio_sockets_open(&self) -> usize {
+        self.audio_ws_open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn current_audio_socket_generation(&self) -> u64 {
+        self.audio_ws_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop both browser media sockets when their owning application watch ends.
+    /// Advancing each generation fences queued media before waking the socket task.
+    pub(crate) fn cancel_watch_sockets(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.ws_generation.fetch_add(1, SeqCst);
+        self.audio_ws_generation.fetch_add(1, SeqCst);
+        if let Some(cancel) = self
+            .ws_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = cancel.send(());
+        }
+        if let Some(cancel) = self
+            .audio_ws_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = cancel.send(());
+        }
+    }
+
+    /// Replace the audio consumer under the caller's active-watch registry lock.
+    pub(crate) fn register_audio_socket(
+        self: &Arc<Self>,
+        queue: Arc<crate::audio_queue::EncodedAudioQueue>,
+    ) -> AudioSocketRegistration {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let generation = self.audio_ws_generation.fetch_add(1, SeqCst) + 1;
+        let (epoch, config) = queue.attach_browser(generation);
+        let superseded = self
+            .audio_ws_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(cancel)
+            .is_some_and(|previous| previous.send(()).is_ok());
+        self.audio_ws_open.fetch_add(1, SeqCst);
+        AudioSocketRegistration {
+            generation,
+            epoch,
+            config,
+            cancelled,
+            superseded,
+            guard: AudioSocketGuard {
+                liveness: self.clone(),
+                queue,
+                generation,
+            },
+        }
     }
 }
 
-/// Leave a Watch that nobody is attending: no page has polled for `idle` **and** no video
-/// WebSocket is open. Checked every `tick`. This only ever ends the *local viewer* (the same
-/// `request_stop_watch`/`finish_watch` a Leave uses - never the publisher's session), and
-/// never touches a Share: a page refresh or close must not end someone's screen share.
-/// Without it, closing the tab left the Rust watch task, its QUIC connection and its queue
-/// alive indefinitely, since the page's own polling is what normally notices a finished watch.
-/// A hidden tab is safe: browsers may throttle its timers, but its open WebSocket still counts.
+pub(crate) struct AudioSocketRegistration {
+    pub generation: u64,
+    pub epoch: u32,
+    pub config: crate::audio_wire::AudioStreamConfig,
+    pub cancelled: tokio::sync::oneshot::Receiver<()>,
+    pub superseded: bool,
+    pub guard: AudioSocketGuard,
+}
+
+pub(crate) struct AudioSocketGuard {
+    liveness: Arc<Liveness>,
+    queue: Arc<crate::audio_queue::EncodedAudioQueue>,
+    generation: u64,
+}
+
+impl Drop for AudioSocketGuard {
+    fn drop(&mut self) {
+        self.queue.detach_browser(self.generation);
+        self.liveness
+            .audio_ws_open
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct VideoSocketRegistration {
+    pub generation: u64,
+    pub epoch: u32,
+    pub cancelled: tokio::sync::oneshot::Receiver<()>,
+    pub superseded: bool,
+    pub guard: VideoSocketGuard,
+}
+
+pub(crate) struct VideoSocketGuard {
+    liveness: Arc<Liveness>,
+    queue: Arc<holochain_moq_app::EncodedVideoQueue>,
+    generation: u64,
+}
+
+impl Drop for VideoSocketGuard {
+    fn drop(&mut self) {
+        self.queue.detach_browser(self.generation);
+        self.liveness
+            .ws_open
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Leave a local watch after `idle` without authenticated owner contact or an open
+/// video socket. The open socket counts while a hidden tab's polls are throttled.
 pub fn spawn_abandoned_watch_watchdog<D: SessionDirectory + Send + Sync + 'static>(
     handle: AppHandle<D>,
     idle: std::time::Duration,
@@ -178,28 +429,33 @@ pub fn spawn_abandoned_watch_watchdog<D: SessionDirectory + Send + Sync + 'stati
             }
             let mut app = handle.app.lock().await;
             if app.watch_session_id().is_some() {
-                // Diagnosable: WHY this watch was judged abandoned, from the same facts the
-                // decision used (Stage 15.4). The policy itself (`idle`) is unchanged.
+                // A poll, socket upgrade or a new watch can arrive while the watchdog
+                // waits for the app lock. Recheck and request stop under the registry lock.
+                {
+                    let registry = handle.registry();
+                    let owner_idle = registry.owner_idle_for();
+                    let age = owner_idle.unwrap_or_else(|| handle.liveness.since_seen());
+                    if handle.liveness.video_sockets_open() > 0 || age < idle {
+                        continue;
+                    }
+                    if let Some(op) = app.watch_op() {
+                        let detail = format!(
+                            "no owner contact for {}ms (limit {}ms), video sockets open: 0, watch state: {:?}",
+                            age.as_millis(), idle.as_millis(), app.watch_connection_state(),
+                        );
+                        handle.lifecycle.terminal(
+                            &op,
+                            "watch.abandoned",
+                            Some("abandoned"),
+                            Some(detail),
+                        );
+                    }
+                    app.request_stop_watch();
+                }
                 if let Some(op) = app.watch_op() {
-                    let detail = format!(
-                        "no owner contact for {}ms (limit {}ms), video sockets open: {}, watch state: {:?}",
-                        owner_idle
-                            .unwrap_or_else(|| handle.liveness.since_seen())
-                            .as_millis(),
-                        idle.as_millis(),
-                        handle.liveness.video_sockets_open(),
-                        app.watch_connection_state(),
-                    );
-                    handle.lifecycle.terminal(
-                        &op,
-                        "watch.abandoned",
-                        Some("abandoned"),
-                        Some(detail),
-                    );
                     crate::diag::log_failure_snapshot(&handle, &app, &op, "abandoned");
                 }
-                tracing::warn!("no page is attending this watch; leaving it");
-                app.request_stop_watch();
+                tracing::warn!("no owner is attending this watch; leaving it");
                 let end = app.finish_watch().await;
                 // The owner's token stays valid for repeats: a later stop replays this result.
                 watch::end_current_watch(&handle, &app, end);
@@ -218,17 +474,25 @@ pub async fn shutdown_app<D: SessionDirectory + Send + Sync + 'static>(
     handle: &AppHandle<D>,
     limit: std::time::Duration,
 ) -> bool {
+    {
+        let mut setup = handle.publisher_control.lock().unwrap();
+        setup.shutting_down = true;
+        setup.cancel();
+    }
     tokio::time::timeout(limit, async {
         let mut app = handle.app.lock().await;
-        if app.request_stop() {
+        if let Some(op) = app.share_op() {
+            app.request_stop();
             tracing::info!("shutdown: ending the active share");
-            if let Err(e) = app.finish_share().await {
+            if let Err(e) = share::finish_publisher(&handle.publisher_control, &mut app, &op).await
+            {
                 tracing::warn!("shutdown: the share did not end cleanly: {e:#}");
             }
         }
         if app.request_stop_watch() {
             tracing::info!("shutdown: leaving the active watch");
-            let _ = app.finish_watch().await;
+            let finished = app.finish_watch().await;
+            watch::end_current_watch(handle, &app, finished);
         }
     })
     .await
@@ -295,7 +559,8 @@ where
                 } else {
                     "invalid_input"
                 };
-                lc.terminal(&op_task, failed, Some(kind), Some(e.message.clone()));
+                let detail = (!e.quotes_agent_keys).then(|| e.message.clone());
+                lc.terminal(&op_task, failed, Some(kind), detail);
             }
         }
         result
@@ -312,9 +577,13 @@ where
 /// A JSON `{"error": "..."}` body with a normal HTTP status - never a backtrace or panic
 /// payload, always the same `Display` text (`{:#}`) `holochain-moq-app`'s own CLI already
 /// prints for the same underlying error.
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    /// The message repeats agent keys the caller sent: for the caller only, never for the
+    /// diagnostics record or a log.
+    quotes_agent_keys: bool,
 }
 
 impl ApiError {
@@ -322,6 +591,15 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
+            quotes_agent_keys: false,
+        }
+    }
+
+    /// A bad request whose message repeats the submitted agent keys.
+    pub fn bad_agent_list(message: impl Into<String>) -> Self {
+        Self {
+            quotes_agent_keys: true,
+            ..Self::bad_request(message)
         }
     }
 
@@ -329,6 +607,7 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -336,6 +615,7 @@ impl ApiError {
         Self {
             status: StatusCode::FORBIDDEN,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -343,6 +623,7 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -350,6 +631,7 @@ impl ApiError {
         Self {
             status: StatusCode::GONE,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -357,6 +639,7 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 
@@ -364,6 +647,15 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: message.into(),
+            quotes_agent_keys: false,
+        }
+    }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+            quotes_agent_keys: false,
         }
     }
 }
@@ -465,13 +757,51 @@ pub fn router_with_policy<D: SessionDirectory + Send + Sync + 'static>(
             "/api/watch/{watch_id}/stop",
             post(watch::post_watch_stop::<D>),
         )
+        .route(
+            "/api/watch/{watch_id}/telemetry",
+            post(crate::telemetry::post_watch_telemetry::<D>),
+        )
         // The old unscoped stop ended whatever watch was active; it is gone.
         .route("/api/watch/stop", post(watch::post_watch_stop_removed))
         .route("/api/diagnostics", get(state::get_diagnostics::<D>))
+        .route("/api/capabilities", get(state::get_capabilities::<D>))
         .route("/api/media/timings", get(state::get_media_timings::<D>))
         .route(
             "/api/watch/video",
             get(crate::video_ws::get_watch_video::<D>),
+        )
+        .route(
+            "/api/watch/audio",
+            get(crate::audio_ws::get_watch_audio::<D>),
+        )
+        // Durable social-plane routes (Phase 5, backed by moq_social DNA).
+        .route(
+            "/api/social/profiles/{agent}",
+            get(social::get_profile::<D>),
+        )
+        .route("/api/social/profile", post(social::post_profile::<D>))
+        .route("/api/social/follows/{agent}", get(social::get_follows::<D>))
+        .route(
+            "/api/social/follow/{broadcaster}",
+            post(social::post_follow::<D>).delete(social::delete_follow::<D>),
+        )
+        .route(
+            "/api/social/categories/{slug}",
+            get(social::get_category_channels::<D>)
+                .post(social::post_category::<D>)
+                .delete(social::delete_category::<D>),
+        )
+        .route(
+            "/api/social/moderation/{broadcaster}",
+            get(social::get_moderation::<D>),
+        )
+        .route(
+            "/api/social/moderators/{target}",
+            post(social::post_moderator::<D>).delete(social::delete_moderator::<D>),
+        )
+        .route(
+            "/api/social/bans/{target}",
+            post(social::post_ban::<D>).delete(social::delete_ban::<D>),
         )
         .with_state(handle)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -479,4 +809,20 @@ pub fn router_with_policy<D: SessionDirectory + Send + Sync + 'static>(
             policy,
             crate::guard::guard,
         ))
+        .layer(axum::middleware::map_response(deny_framing))
+}
+
+/// The page controls sharing and watching, so no other page may frame it and steer clicks onto it.
+/// (Requests made inside a frame are same-origin, so the Origin guard cannot see the difference.)
+async fn deny_framing(mut response: axum::response::Response) -> axum::response::Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    response
 }

@@ -209,6 +209,28 @@ impl Session {
         Ok(self)
     }
 
+    /// Extend a `Live` session's lease deadline to `new_expires_at`.
+    ///
+    /// Only a `Live` session may be renewed, and `new_expires_at` must strictly advance
+    /// the current `expires_at`. Identity (`session_id`, `publisher`, `created_at`),
+    /// transport coordinates (`source`, `namespace`, `track`), `title`, and admission
+    /// policy (`allowed`) are preserved verbatim.
+    pub fn renew(&self, new_expires_at: i64) -> Result<Self, SessionError> {
+        if self.state != SessionState::Live {
+            return Err(SessionError::InvalidTransition {
+                from: self.state,
+                to: SessionState::Live,
+            });
+        }
+        if new_expires_at <= self.expires_at {
+            return Err(SessionError::ExpiresNotAfterCreated);
+        }
+        let mut renewed = self.clone();
+        renewed.expires_at = new_expires_at;
+        renewed.validate()?;
+        Ok(renewed)
+    }
+
     /// `Created` or `Live` -> `Ended` at `ended_at`.
     pub fn end(mut self, ended_at: i64) -> Result<Self, SessionError> {
         self.transition(SessionState::Ended)?;
@@ -266,12 +288,27 @@ impl Session {
     }
 
     /// Whether `self`, published later by the same publisher, replaces `earlier`:
-    /// the same session, moving strictly forward. Nothing follows `Ended`.
+    /// the same session, moving strictly forward, or a `Live` lease renewal that
+    /// strictly extends `expires_at` without altering immutable identity or admission
+    /// policy fields. Nothing follows `Ended`.
     pub fn supersedes(&self, earlier: &Session) -> bool {
-        self.session_id == earlier.session_id
-            && self.publisher == earlier.publisher
-            && earlier.state != SessionState::Ended
-            && self.state > earlier.state
+        if self.session_id != earlier.session_id
+            || self.publisher != earlier.publisher
+            || earlier.state == SessionState::Ended
+        {
+            return false;
+        }
+        if self.state > earlier.state {
+            return true;
+        }
+        self.state == SessionState::Live
+            && earlier.state == SessionState::Live
+            && self.expires_at > earlier.expires_at
+            && self.created_at == earlier.created_at
+            && self.source == earlier.source
+            && self.namespace == earlier.namespace
+            && self.track == earlier.track
+            && self.allowed == earlier.allowed
     }
 }
 
@@ -455,5 +492,92 @@ mod tests {
         let mut bad = s.clone().start().unwrap();
         bad.namespace.clear();
         assert_eq!(resolve_sessions([s.clone(), bad]), vec![s]);
+    }
+
+    #[test]
+    fn live_session_renewal_extends_deadline_and_preserves_identity_and_policy() {
+        let live = created(1, "alice")
+            .with_allowed(vec!["bob".into()])
+            .start()
+            .unwrap();
+
+        let r1 = live.renew(2_000).unwrap();
+        assert_eq!(r1.session_id, live.session_id);
+        assert_eq!(r1.publisher, live.publisher);
+        assert_eq!(r1.created_at, live.created_at);
+        assert_eq!(r1.allowed, live.allowed);
+        assert_eq!(r1.expires_at, 2_000);
+        assert!(r1.supersedes(&live));
+
+        let r2 = r1.renew(3_000).unwrap();
+        assert_eq!(
+            resolve_sessions([live.clone(), r1.clone(), r2.clone()]),
+            vec![r2.clone()]
+        );
+
+        // Out-of-order delayed renewal cannot regress expires_at.
+        assert_eq!(resolve_sessions([live.clone(), r2.clone(), r1.clone()]), vec![r2.clone()]);
+
+        // Non-advancing or non-live renewals are rejected.
+        assert_eq!(live.renew(1_000), Err(SessionError::ExpiresNotAfterCreated));
+        assert_eq!(live.renew(500), Err(SessionError::ExpiresNotAfterCreated));
+        assert!(matches!(
+            created(2, "alice").renew(2_000),
+            Err(SessionError::InvalidTransition {
+                from: SessionState::Created,
+                to: SessionState::Live
+            })
+        ));
+        let ended = r2.clone().end(2_500).unwrap();
+        assert!(matches!(
+            ended.renew(4_000),
+            Err(SessionError::InvalidTransition {
+                from: SessionState::Ended,
+                to: SessionState::Live
+            })
+        ));
+    }
+
+    #[test]
+    fn renewal_cannot_resurrect_ended_or_expand_allowlist_or_spoof_publisher() {
+        let live = created(1, "alice")
+            .with_allowed(vec!["bob".into()])
+            .start()
+            .unwrap();
+        let renewed = live.renew(2_000).unwrap();
+        let ended = renewed.clone().end(1_500).unwrap();
+        let late_renewal = live.renew(5_000).unwrap();
+
+        // Ended is strictly absorbing regardless of arrival order.
+        assert_eq!(
+            resolve_sessions([live.clone(), ended.clone(), late_renewal.clone()]),
+            vec![ended.clone()]
+        );
+        assert_eq!(
+            resolve_sessions([live.clone(), late_renewal.clone(), ended.clone()]),
+            vec![ended]
+        );
+
+        // A Live renewal that tries to expand/alter the allowlist is ignored.
+        let mut expanded = renewed.clone();
+        expanded.allowed = None;
+        assert!(!expanded.supersedes(&live));
+        let mut added_agent = renewed.clone();
+        added_agent.allowed = Some(vec!["bob".into(), "mallory".into()]);
+        assert!(!added_agent.supersedes(&live));
+        assert_eq!(
+            resolve_sessions([live.clone(), expanded, added_agent]),
+            vec![live.clone()]
+        );
+
+        // Another agent cannot renew Alice's session.
+        let mallory = created(1, "mallory")
+            .with_allowed(vec!["bob".into()])
+            .start()
+            .unwrap()
+            .renew(9_000)
+            .unwrap();
+        assert!(!mallory.supersedes(&live));
+        assert_eq!(resolve_sessions([live.clone(), mallory]), vec![live]);
     }
 }

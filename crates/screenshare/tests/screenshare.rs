@@ -24,7 +24,6 @@ use holochain_moq_screenshare::{
     end_session, find_joinable_session, joinable_sessions, share, system_clock, watch,
     watch_encoded, watch_with_proof, PlayEnd, ShareConfig, Sharer, WatchError,
 };
-use holochain_moq_video::SyntheticVideoFrameSource;
 use std::{
     net::SocketAddr,
     process::Command,
@@ -105,6 +104,22 @@ fn pictures(sink: &MemoryVideoSink, epoch: u32) -> usize {
         .iter()
         .filter(|e| matches!(e, SinkEvent::Item(p) if p.epoch == epoch))
         .count()
+}
+
+/// Bind the address of a sharer that was just aborted. QUIC keeps the old socket open while its
+/// connections close: three probe timeouts, so about 3 s for one that has no round-trip sample yet
+/// (a viewer that redialled into the dying endpoint; its probe timeout is the 1 s default).
+async fn rebind(cfg: &ShareConfig) -> Sharer {
+    let give_up = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        match Sharer::bind(cfg) {
+            Ok(s) => return s,
+            Err(e) if tokio::time::Instant::now() >= give_up => {
+                panic!("could not rebind the sharer's address: {e:#}")
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
 }
 
 fn policy() -> RetryPolicy {
@@ -252,17 +267,7 @@ async fn the_viewer_reconnects_when_the_sharer_restarts_and_the_epoch_advances()
     first_task.await.unwrap().abort().await;
 
     // The same peer comes back at the same address with a new certificate.
-    let mut second = None;
-    for _ in 0..100 {
-        match Sharer::bind(&cfg("reconnect-2", addr)) {
-            Ok(s) => {
-                second = Some(s);
-                break;
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
-    let second = second.expect("could not rebind the sharer's address");
+    let second = rebind(&cfg("reconnect-2", addr)).await;
     second
         .announce(&alice, second.endpoint(), None)
         .await
@@ -684,17 +689,7 @@ async fn each_viewer_has_its_own_media_epoch() {
     // The publisher goes away and comes back at the same address, new certificate.
     let _ = stop_first.send(());
     first_task.await.unwrap().abort().await;
-    let mut second = None;
-    for _ in 0..100 {
-        match Sharer::bind(&cfg("epochs-2", addr)) {
-            Ok(s) => {
-                second = Some(s);
-                break;
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
-    let second = second.expect("could not rebind the sharer's address");
+    let second = rebind(&cfg("epochs-2", addr)).await;
     second
         .announce(&alice, second.endpoint(), None)
         .await
@@ -884,17 +879,7 @@ async fn expiry_does_not_cut_off_a_connected_viewer_but_a_rejoin_after_it_is_ref
     // it does not dial (nothing reaches the new server).
     let _ = stop_first.send(());
     first_task.await.unwrap().abort().await;
-    let mut second = None;
-    for _ in 0..100 {
-        match Sharer::bind(&cfg("rejoin-2", addr)) {
-            Ok(s) => {
-                second = Some(s);
-                break;
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
-    let second = second.expect("could not rebind the sharer's address");
+    let second = rebind(&cfg("rejoin-2", addr)).await;
     let stats = second.stats();
     second
         .announce(&alice, second.endpoint(), None)
@@ -1105,7 +1090,7 @@ async fn expired_and_unknown_sessions_are_never_reclassified_as_completed() {
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
 use holochain_moq_protocol::{signing_payload, Challenge};
-use holochain_moq_realtime::AdmissionSigner;
+use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
 
 const AGENT_PREFIX: [u8; 3] = [0x84, 0x20, 0x24];
 
@@ -1123,8 +1108,9 @@ fn holo_agent(seed: u8) -> (SigningKey, AgentPubKeyB64) {
 
 /// A real `AdmissionSigner` - what a real Holochain-agent-key-backed viewer (via
 /// `HolochainPeerDirectory::sign_admission_proof`) would produce.
-fn holo_signer(signing: SigningKey, agent: AgentPubKeyB64) -> AdmissionSigner {
-    Arc::new(move |session_id, challenge: Challenge| {
+fn holo_signer(signing: SigningKey, agent: AgentPubKeyB64) -> AdmissionIdentity {
+    let claimed = agent.clone();
+    let signer: AdmissionSigner = Arc::new(move |session_id, challenge: Challenge| {
         let (signing, agent) = (signing.clone(), agent.clone());
         Box::pin(async move {
             let key = signing.verifying_key();
@@ -1132,7 +1118,8 @@ fn holo_signer(signing: SigningKey, agent: AgentPubKeyB64) -> AdmissionSigner {
             let sig = signing.sign(&payload).to_bytes();
             Ok((agent, sig))
         })
-    })
+    });
+    AdmissionIdentity::new(claimed, signer)
 }
 
 fn fast_policy() -> RetryPolicy {

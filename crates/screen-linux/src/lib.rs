@@ -4,7 +4,7 @@
 //! native is needed to build** (no GStreamer or X11 headers or bindings).
 //!
 //! ```text
-//! ScreenSource    : gst-launch (ximagesrc -> I420) -> VideoFrameSource  -> encoder -> MoQ
+//! ScreenSource    : gst-launch (pipewiresrc or ximagesrc -> I420) -> VideoFrameSource  -> encoder -> MoQ
 //! LumaDisplaySink : MoQ -> decoder -> VideoSink -> gst-launch (gray8 -> window)
 //! ```
 //!
@@ -12,12 +12,14 @@
 //! encoder and transport see no difference from a camera or the synthetic source.
 //! This crate knows nothing about codecs, MoQ, peers or Holochain.
 //!
-//! Requirements: Linux, `gst-launch-1.0` on `PATH` with the `ximagesrc`,
-//! `videoconvert`, `videoscale` and `videorate` elements (capture) and
-//! `rawvideoparse` and `autovideosink` (display).
+//! Capture needs `gst-launch-1.0`, the conversion elements and either the ScreenCast
+//! portal with `pipewiresrc` (Wayland) or `ximagesrc` (X11). Display uses
+//! `rawvideoparse` and `autovideosink`.
 
 mod capture;
 mod display;
+#[cfg(target_os = "linux")]
+mod portal;
 
 pub use capture::{ScreenConfig, ScreenSource};
 pub use display::LumaDisplaySink;

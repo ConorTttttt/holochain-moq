@@ -33,4 +33,10 @@ pub trait VideoFrameSource: Send {
     fn dropped_frames(&self) -> u64 {
         0
     }
+
+    /// OS process ID of an external capture subprocess (e.g. `gst-launch-1.0`), when this
+    /// source delegates capture to one. Purely observational for diagnostics; `None` by default.
+    fn subprocess_pid(&self) -> Option<u32> {
+        None
+    }
 }

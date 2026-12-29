@@ -7,23 +7,33 @@
 //! `crates/app-web/README.md` for the API, the security model, and what is deliberately
 //! not implemented yet (browser video, WebSocket/SSE, authentication beyond loopback).
 
+mod audio_queue;
+mod audio_wire;
+mod audio_ws;
+mod build_info;
 mod config;
 mod diag;
 mod guard;
 mod ownership;
 mod routes;
+mod stream_config;
+mod telemetry;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_audio_bridge;
 mod video_ws;
 mod view;
 mod wire;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use holochain_moq_app::App;
-use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory};
-use holochain_moq_node::RealtimeNode;
-use holochain_moq_realtime::AdmissionSigner;
+use holochain_moq_hdk_bridge::{
+    ConductorConfig, HolochainPeerDirectory, HolochainSocialDirectory, DEFAULT_SOCIAL_ROLE_NAME,
+};
+use holochain_moq_node::{RealtimeNode, SocialDirectory};
+use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -61,19 +71,66 @@ struct Args {
     /// The installed app id of the moq_directory hApp.
     #[arg(long, default_value = "moq_directory")]
     app_id: String,
-    /// Address the local HTTP control surface listens on. Loopback by default; binding
-    /// anywhere else exposes an *unauthenticated* control interface (it can start/stop
-    /// sharing and choose who may watch a private session) - see the README before
-    /// changing this.
+    /// Optional installed app id hosting the `moq_social` DNA (defaults to `--app-id`).
+    #[arg(long)]
+    social_app_id: Option<String>,
+    /// Role name of the `moq_social` DNA cell.
+    #[arg(long, default_value = DEFAULT_SOCIAL_ROLE_NAME)]
+    social_role: String,
+    /// Loopback address for the local HTTP control surface.
     #[arg(long, default_value = "127.0.0.1")]
     bind: IpAddr,
     /// Port for the local HTTP control surface.
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
+    /// Loopback UDP port for outgoing shares (default 4443). Use 0 for an ephemeral port.
+    #[arg(long, conflicts_with = "media_bind")]
+    media_port: Option<u16>,
+    /// Publisher UDP bind address (default 127.0.0.1:4443).
+    #[arg(long)]
+    media_bind: Option<SocketAddr>,
+    /// Publisher address advertised to viewers. Required for wildcard media binds.
+    #[arg(long)]
+    media_advertise: Option<SocketAddr>,
+    /// Synthetic capture resolution. Standard uses 1280x720, compact uses 320x180.
+    #[arg(long, value_enum, default_value = "standard")]
+    synthetic_profile: config::SyntheticProfile,
+}
+
+impl Args {
+    fn media_bind(&self) -> Result<SocketAddr> {
+        let mut bind = self.media_bind.unwrap_or(config::DEFAULT_MEDIA_BIND);
+        if let Some(port) = self.media_port {
+            bind.set_port(port);
+        }
+        ensure!(
+            !bind.ip().is_unspecified() || self.media_advertise.is_some(),
+            "a wildcard --media-bind requires a concrete --media-advertise address"
+        );
+        if let Some(advertise) = self.media_advertise {
+            ensure!(
+                !advertise.ip().is_unspecified()
+                    && !advertise.ip().is_multicast()
+                    && advertise.port() != 0,
+                "--media-advertise requires a concrete unicast address and a nonzero port"
+            );
+            ensure!(
+                bind.port() != 0,
+                "--media-advertise requires a fixed media bind port"
+            );
+            ensure!(
+                !bind.ip().is_loopback() || advertise.ip().is_loopback(),
+                "a loopback media socket cannot advertise a remote address"
+            );
+        }
+        Ok(bind)
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
+    holochain_moq_realtime::quic_transport::refuse_if_sslkeylogfile_set()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -81,14 +138,21 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
+    ensure!(args.bind.is_loopback(), "--bind must be a loopback address");
+    ensure!(
+        args.admin.ip().is_loopback(),
+        "--admin must be a loopback address"
+    );
+    let media_bind = args.media_bind()?;
 
     // Startup: identical to `crates/app`'s own CLI - connect to the already-running
     // conductor, construct the existing Holochain-backed directory, load identity, reach
     // `Ready`. Identity provisioning and conductor/sandbox bootstrapping stay outside
     // this binary, exactly as they do for `holochain-moq-app`.
-    let directory = HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id))
-        .await
-        .context("connecting to the Holochain conductor")?;
+    let directory =
+        HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id.clone()))
+            .await
+            .context("connecting to the Holochain conductor")?;
     // Stage 15.2: how a browser Watch proves *this process's own* Holochain identity to a
     // private session (Stage 14F). The proof is signed through this app's own conductor
     // connection (`HolochainPeerDirectory::sign_admission_proof` - a zome call, since the
@@ -107,11 +171,43 @@ async fn main() -> Result<()> {
             })
         })
     };
-    let mut app = App::starting(RealtimeNode::new(directory)).with_admission_signer(sign);
+    // The agent is known BEFORE signing (admission v2 checks the signer's answer against it).
+    let identity = AdmissionIdentity::new(directory.local_agent(), sign);
+    let mut app = App::starting(RealtimeNode::new(directory)).with_admission_identity(identity);
     app.connect().await.context("loading the local identity")?;
-    tracing::info!(agent = %app.agent().await?, "connected and ready");
+    let bi = build_info::build_info();
+    // The agent key is identity data: debug level only (R14).
+    tracing::debug!(agent = %app.agent().await?, "local identity loaded");
+    tracing::info!(
+        version = bi.version,
+        git_sha = bi.git_short_sha,
+        dirty = ?bi.dirty,
+        profile = bi.profile,
+        target = bi.target,
+        "connected and ready"
+    );
 
-    let handle = routes::AppHandle::new(app);
+    let mut handle = routes::AppHandle::new(app);
+    handle.media_bind = media_bind;
+    handle.media_advertise = args.media_advertise;
+    handle.synthetic_profile = args.synthetic_profile;
+    let mut social_cfg = ConductorConfig::new(
+        args.admin,
+        args.social_app_id.unwrap_or_else(|| args.app_id.clone()),
+    );
+    social_cfg.role_name = args.social_role;
+    match HolochainSocialDirectory::connect(social_cfg).await {
+        Ok(social) => {
+            tracing::info!("connected to durable social DNA (moq_social)");
+            let social: Arc<dyn SocialDirectory> = Arc::new(social);
+            handle = handle.with_social(social);
+        }
+        Err(err) => {
+            tracing::warn!(
+                "moq_social DNA not connected ({err}); /api/social/* routes will return 503"
+            );
+        }
+    }
     // A Watch whose page went away is left, not kept alive forever (Stage 15.3).
     routes::spawn_abandoned_watch_watchdog(
         handle.clone(),
@@ -125,14 +221,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding the local HTTP control surface on {addr}"))?;
-    tracing::info!("listening on http://{addr}");
-    if !addr.ip().is_loopback() {
-        tracing::warn!(
-            "bound beyond loopback ({addr}): this control interface is NOT authenticated - \
-             anyone who can reach it can start/stop sharing and choose who may watch a \
-             private session. See crates/app-web/README.md before deploying this way."
-        );
-    }
+    tracing::info!("listening on http://{}", listener.local_addr()?);
     tokio::select! {
         served = axum::serve(listener, router) => {
             served.context("running the HTTP server")?;

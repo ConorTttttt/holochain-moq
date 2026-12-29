@@ -46,8 +46,11 @@ in a browser.
 |---|---|---|
 | `--admin` | `127.0.0.1:4444` | the conductor's admin websocket (same as `holochain-moq-app`) |
 | `--app-id` | `moq_directory` | the installed app id (same as `holochain-moq-app`) |
-| `--bind` | `127.0.0.1` | address the local HTTP control surface listens on |
+| `--bind` | `127.0.0.1` | loopback address for the HTTP control surface |
 | `--port` | `4480` | port for the local HTTP control surface |
+| `--media-bind` | `127.0.0.1:4443` | UDP socket for the MoQ publisher |
+| `--media-advertise` | bound media address | concrete IP and UDP port recorded in Holochain for viewers |
+| `--media-port` | `4443` | loopback media port shorthand, mutually exclusive with `--media-bind` |
 
 `4480` was chosen to avoid the ports this workspace already uses by convention (`4443`,
 the default MoQ/QUIC share bind; `4444`, the default Holochain admin port).
@@ -63,13 +66,11 @@ The frontend is served from the **same origin** as the API (one HTTP server, one
 so there is no cross-origin request to make and **no CORS configuration exists** - not
 "CORS configured permissively," genuinely absent, since it is never needed.
 
-**Binding `--bind` beyond `127.0.0.1` exposes an unauthenticated control interface.**
-Anyone who can reach that address can start or stop sharing your screen and choose who is
-allowed to watch a private session. The binary logs a warning at startup if `--bind` is
-not loopback, but does not refuse to start - the decision is the operator's, made
-explicitly (by typing a non-loopback address), never a default. Do not bind beyond
-loopback without adding your own authentication/reverse-proxy layer in front of it; none
-is provided here, and adding one is out of scope for this milestone.
+The binary requires loopback for both `--bind` and `--admin`. Use the media
+options for a LAN broadcast. A wildcard media bind requires an explicit
+advertised address. For an ephemeral publisher port, use `--media-port 0`
+and let the publisher advertise the actual bound address. See the
+[cross-computer QA guide](../../docs/CROSS-PLATFORM-QA.md) for the firewall and test procedure.
 
 ## API
 
@@ -83,11 +84,16 @@ only while a Share or Watch is active - see `src/static/app.js`. No WebSocket, n
 | `GET /api/state` | the current `AppStateView` - readiness, identity, and (if active) the live Share or Watch view |
 | `GET /api/sessions` | `App::discover_sessions()`'s result - every session that is joinable *right now* (Stage 14D unchanged) |
 | `POST /api/share` | `{"source": "screen"\|"synthetic", "access": "public"\|"allowed", "allowed_agents": [...]}` - `access` defaults to public; an unknown value is a 400; `allowed_agents` are validated (see "Private sessions") |
-| `POST /api/share/stop` | `request_stop()` then `finish_share()` - only responds once the existing Stage 14E drain has completed |
+| `POST /api/share/stop` | Ends the current broadcast and waits for its drain. Pass `{ "session_id": "…" }` to scope Stop to the displayed broadcast. A repeated Stop returns the resulting state. |
 | `POST /api/watch` | `{"session_id": "..."}` - Stage 14H.5: starts the **decode-free** watch (`App::start_watch_encoded`); see "Browser video" below |
 | `POST /api/watch/{watch_id}/stop` | needs `Authorization: Bearer <watch_token>`; then `request_stop_watch()` and `finish_watch()` - strictly local; never touches the publisher's session (Stage 14G.3 unchanged). Idempotent: repeating it (or a late one for an older watch) replays that watch's result and never touches a newer watch. See "Watch ownership". |
 | `POST /api/watch/stop` | **removed** (answers `410 Gone`): it stopped whatever watch was active |
 | `GET /api/watch/video` (WebSocket) | Stage 14H.5: the browser video carrier - see "Browser video" below |
+
+The server finalises a publisher after its task exits, including when every browser is closed.
+The terminal publisher error is available from `GET /api/state` until the next accepted
+share or watch. [Publisher lifecycle investigation](../../docs/INTEGRATION-PROGRESS.md#p0-automatic-publisher-finalisation)
+
 
 Errors are `{"error": "<message>"}` with a normal 4xx/5xx status, using the same
 `Display` text (`{:#}`) `holochain-moq-app`'s own CLI already prints for the identical
@@ -417,8 +423,8 @@ Browser -> POST /api/watch {session_id}          (no identity anywhere in the re
   1s poll it is rarely visible. It is an honesty gap in the state label, not a media leak.
 * **Allowlist changes** are not exposed through `App`/app-web (`Sharer::set_allowed` exists
   and is covered by 14F, but the running share is owned by a background task). Not added,
-  per scope: future work. The 14F rule (existing connections are not cut off; later
-  connections use the new list) is unchanged.
+  per scope: future work. Since Admission v2 a removed agent's existing connections are
+  closed at once, and later connections use the new list.
 * An unauthorized peer can still open a transient transport session before it is refused
   (already documented in `crates/realtime/src/admission.rs`); it cannot obtain media.
 
@@ -736,6 +742,8 @@ owner can stop it or keep it alive.
   reloaded page that lost its token, an old proxy's leftovers - no longer keeps an orphaned watch
   alive. A watch not started over HTTP (in-process use) has no owner, so it has no video socket
   (see below) and keeps the earlier any-contact watchdog rule.
+  The response reports `watch_owned` when an Authorization header is supplied. Diagnostics
+  report the ages of general page contact and authenticated owner contact separately.
 * **The video socket is authenticated before the upgrade.** `GET /api/watch/video` requires the
   active watch's token in `Sec-WebSocket-Protocol` (as above). Missing or malformed -> `401`;
   well-formed but not the active watch's (wrong, a previous watch's, a stopped watch's, or no
@@ -748,5 +756,6 @@ owner can stop it or keep it alive.
 * Ownership lives in this process, not in a proxy: a dev proxy that restarts forgets nothing, and
   the page that started the watch can still stop it with the token it holds. If the owner itself
   disappears (browser killed, token lost), the watchdog ends the watch after its idle limit.
-* Clients keep the token in memory only and should send a best-effort
-  `fetch(..., { keepalive: true })` stop on `pagehide`; the watchdog remains the fallback.
+* Browser clients store the grant in the owning tab's session storage. On reload they validate it
+  with authenticated state polling and reopen video on the same watch. Leave and loss of ownership
+  clear the grant. Closing the browser leaves cleanup to the watchdog.

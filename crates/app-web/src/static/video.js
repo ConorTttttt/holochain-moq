@@ -409,8 +409,10 @@
       this.firstRecvAt = null;
       this.firstKeyRecvAt = null;
       this.firstDecodedAt = null;
+      this.lastDecodedAt = null;
       this.firstDisplayAt = null;
       this.lastDisplayAt = null;
+      this.isRefreshRecovery = false;
       this.ring = [];
     }
 
@@ -451,6 +453,7 @@
       const t = this.now();
       this.decoded++;
       if (this.firstDecodedAt === null) this.firstDecodedAt = t;
+      this.lastDecodedAt = t;
       if (frame && typeof frame.timestamp === "number") {
         const e = this._entry(Math.round(frame.timestamp / 1000));
         if (e && e.decoded === null) e.decoded = t;
@@ -498,11 +501,13 @@
         discarded_old_epoch: this.discardedOldEpoch,
         discarded_waiting_for_keyframe: this.discardedNoKeyframe,
         receive_fps: rate(this.received, this.firstRecvAt, lastRecv),
+        decode_fps: rate(this.decoded, this.firstDecodedAt, this.lastDecodedAt),
         display_fps: rate(this.displayed, this.firstDisplayAt, this.lastDisplayAt),
         time_to_first_keyframe_ms: since(this.firstKeyRecvAt, this.startedAt),
         time_to_first_decoded_ms: since(this.firstDecodedAt, this.startedAt),
         time_to_first_display_ms: since(this.firstDisplayAt, this.startedAt),
         time_to_first_display_from_request_ms: since(this.firstDisplayAt, this.requestedAt),
+        refresh_recovery_ms: this.isRefreshRecovery ? since(this.firstDisplayAt, this.startedAt) : null,
         avg_recv_to_decoded_ms: avg(stages.recv_to_decoded_ms),
         avg_decoded_to_displayed_ms: avg(stages.decoded_to_displayed_ms),
         avg_recv_to_displayed_ms: avg(stages.recv_to_displayed_ms),
@@ -781,8 +786,52 @@
     /// The browser-side media counters and timings (Stage 17A measurement; see `MediaStats`).
     mediaStats() {
       return Object.assign(this.media.snapshot(this.frameSlot.replaced), {
+        width: this.width,
+        height: this.height,
+        render_backlog: this.frameSlot.pending ? 1 : 0,
         frame_times: this.media.frames(),
       });
+    }
+
+    /// Build a `POST /api/watch/{watch_id}/telemetry` payload from current browser measurements.
+    telemetryPayload(seq, wsGeneration = null) {
+      const m = this.media.snapshot(this.frameSlot.replaced);
+      const st = this.machine.snapshot();
+      const waitingForKeyframe =
+        st.state === STATE.WAITING_INITIAL_KEYFRAME ||
+        st.state === STATE.WAITING_KEYFRAME ||
+        st.state === STATE.ERROR;
+      const perfMem = typeof performance !== "undefined" && performance.memory ? performance.memory : null;
+      return {
+        seq,
+        ws_generation: wsGeneration,
+        epoch: st.epoch,
+        chunks_received: m.frames_received,
+        decoder_inputs: m.frames_submitted_to_decoder,
+        frames_decoded: m.frames_decoded,
+        frames_rendered: m.frames_displayed,
+        dropped_before_render: m.dropped_before_display,
+        decoder_errors: m.decoder_errors,
+        waiting_for_keyframe: waitingForKeyframe,
+        discarded_waiting_for_keyframe: m.discarded_waiting_for_keyframe,
+        discarded_old_epoch: m.discarded_old_epoch,
+        render_backlog: this.frameSlot.pending ? 1 : 0,
+        width: this.width,
+        height: this.height,
+        decode_fps: m.decode_fps > 0 ? m.decode_fps : null,
+        render_fps: m.display_fps > 0 ? m.display_fps : null,
+        first_decoded_ms: m.time_to_first_decoded_ms,
+        first_rendered_ms: m.time_to_first_display_ms,
+        refresh_recovery_ms: m.refresh_recovery_ms,
+        avg_decode_ms: m.avg_recv_to_decoded_ms,
+        avg_render_delay_ms: m.avg_decoded_to_displayed_ms,
+        js_heap_used_mb: perfMem ? perfMem.usedJSHeapSize / 1048576 : null,
+        js_heap_limit_mb: perfMem ? perfMem.jsHeapSizeLimit / 1048576 : null,
+        hardware_concurrency:
+          typeof navigator !== "undefined" && typeof navigator.hardwareConcurrency === "number"
+            ? navigator.hardwareConcurrency
+            : null,
+      };
     }
 
     _onFrame(frame) {

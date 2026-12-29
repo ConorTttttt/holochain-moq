@@ -1015,3 +1015,44 @@ test("the watch token is offered as a socket sub-protocol and re-read on every a
   w._attachSocket();
   assert.deepEqual(seen, [["moq-watch.v1", "moq-watch-token.t1"], ["moq-watch.v1", "moq-watch-token.t2"]]);
 });
+
+test("Sprint2: VideoWatch.telemetryPayload separates received, submitted, decoded, rendered, and dimensions", () => {
+  let clock = 1000;
+  const sockets = [];
+  const decoders = [];
+  const w = new VideoWatch({
+    canvas: null,
+    wsUrl: "ws://example.invalid/api/watch/video",
+    now: () => clock,
+    createWebSocket: () => { const s = { close() {} }; sockets.push(s); return s; },
+    createDecoder: (onOutput, onError) => { const d = { onOutput, onError, configure() {}, decode() {}, close() {} }; decoders.push(d); return d; },
+    makeChunk: (i) => i,
+  });
+  w.start();
+  clock = 1050;
+  sockets[0].onmessage({ data: mediaMessage({ randomAccess: false, epoch: 0, timestampMs: 0, payload: [1] }) });
+  clock = 1100;
+  sockets[0].onmessage({ data: mediaMessage({ randomAccess: true, epoch: 0, timestampMs: 66, payload: [2, 3] }) });
+  clock = 1120;
+  decoders[0].onOutput({ close() {}, timestamp: 66_000, displayWidth: 1280, displayHeight: 720 });
+  // Simulate canvas draw of the pending frame
+  w.frameSlot.takeAndDraw((frame) => {
+    w.width = frame.displayWidth;
+    w.height = frame.displayHeight;
+    clock = 1130;
+    w.media.onDisplayed(frame);
+  });
+  const payload = w.telemetryPayload(7, 2);
+  assert.equal(payload.seq, 7);
+  assert.equal(payload.ws_generation, 2);
+  assert.equal(payload.chunks_received, 2);
+  assert.equal(payload.discarded_waiting_for_keyframe, 1);
+  assert.equal(payload.decoder_inputs, 1);
+  assert.equal(payload.frames_decoded, 1);
+  assert.equal(payload.frames_rendered, 1);
+  assert.equal(payload.width, 1280);
+  assert.equal(payload.height, 720);
+  assert.equal(payload.first_decoded_ms, 120);
+  assert.equal(payload.first_rendered_ms, 130);
+  assert.equal(payload.render_backlog, 0);
+});

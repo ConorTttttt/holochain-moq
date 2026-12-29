@@ -3,6 +3,7 @@
 //! the same Share behavior, not a second implementation of it.
 
 use crate::routes::ApiError;
+use crate::stream_config::ResolvedStreamConfig;
 use holochain_moq_app::ShareSource;
 #[cfg(test)]
 use holochain_moq_playback::MemoryVideoSink;
@@ -11,51 +12,67 @@ use holochain_moq_screen_linux::{ScreenConfig, ScreenSource};
 use holochain_moq_screenshare::{Progress, ProgressSink};
 use holochain_moq_screenshare::{ShareConfig, DEFAULT_SESSION_TTL};
 use holochain_moq_video::{SyntheticVideoFrameSource, VideoFrameSource};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::time::Duration;
 
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 720;
-const FPS: u32 = 15;
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+pub enum SyntheticProfile {
+    #[default]
+    Standard,
+    Compact,
+}
 
-/// Same bind/cert-dir defaults `crates/app`'s CLI and `screenshare`'s own CLI use.
-pub fn share_config(title: Option<String>) -> ShareConfig {
+pub const DEFAULT_MEDIA_PORT: u16 = 4443;
+pub const DEFAULT_MEDIA_BIND: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+    DEFAULT_MEDIA_PORT,
+);
+
+/// Same cert-dir default as the CLI. The media socket is independent of the HTTP listener.
+pub fn share_config(
+    title: Option<String>,
+    bind: SocketAddr,
+    resolved: &ResolvedStreamConfig,
+) -> ShareConfig {
     ShareConfig {
-        bind: "127.0.0.1:4443".parse().unwrap(),
+        bind,
         cert_dir: PathBuf::from("dev/certs"),
-        av1: holochain_moq_codec_av1::Av1Config {
-            fps: FPS,
-            ..Default::default()
-        },
+        av1: resolved.av1.clone(),
         title,
         session_ttl: DEFAULT_SESSION_TTL,
     }
 }
 
-/// `"screen"` / `"synthetic"` -> the matching existing `VideoFrameSource`, exactly as
-/// `crates/app/src/main.rs`'s own `run_share` already constructs them. Any other string
-/// is a client error, not a state to invent.
-pub fn build_video_source(
-    source: &str,
+/// `"screen"` / `"synthetic"` -> the matching existing `VideoFrameSource`, configured with
+/// the validated `ResolvedStreamConfig`.
+pub async fn build_video_source(
+    resolved: &ResolvedStreamConfig,
 ) -> Result<(ShareSource, Box<dyn VideoFrameSource>), ApiError> {
-    match source {
+    match resolved.source {
         "synthetic" => Ok((
             ShareSource::Synthetic,
             Box::new(
-                SyntheticVideoFrameSource::new(WIDTH as usize, HEIGHT as usize, FPS, u64::MAX)
-                    .paced(),
+                SyntheticVideoFrameSource::new(
+                    resolved.width as usize,
+                    resolved.height as usize,
+                    resolved.fps,
+                    u64::MAX,
+                )
+                .paced(),
             ),
         )),
         "screen" => {
             let capture = ScreenSource::open(ScreenConfig {
-                width: WIDTH,
-                height: HEIGHT,
-                fps: FPS,
+                width: resolved.width,
+                height: resolved.height,
+                fps: resolved.fps,
                 display: None,
             })
+            .await
             .map_err(|e| ApiError::bad_request(format!("opening the screen source: {e:#}")))?;
             Ok((ShareSource::Screen, Box::new(capture)))
         }

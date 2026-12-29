@@ -48,6 +48,9 @@ sha2 = { workspace = true }
 getrandom = "0.3"
 
 [dev-dependencies]
+# Test-only: the soak/hardening suites make far more than 8 proofs per minute for one session; they
+# lift the PRODUCTION signer budget through the test-only hook (production limits are unchanged).
+holochain-moq-realtime = { workspace = true, features = ["test-insecure"] }
 # Stage 15.5: paused-clock tests (`start_paused`) decide timeouts deterministically, with no sleeping.
 tokio = { workspace = true, features = ["test-util"] }
 # Test-only: drive the axum `Router` in-process (no real TCP listener) via

@@ -7,11 +7,8 @@
 //! stop behavior, or mutual exclusion), it gets there by calling `App::start_share`/
 //! `start_watch` directly with an ephemeral-port `ShareConfig` - bypassing `POST
 //! /api/share`/`/api/watch` for *setup only* - so most of this suite never binds the
-//! fixed port `crate::config::share_config()` uses. Exactly one test
-//! (`post_share_via_http_reaches_live_and_stop_drains_it`) exercises `POST /api/share`
-//! itself end-to-end and so does bind that fixed address, matching what a real deployment
-//! actually does (`crates/app`'s own `main.rs` does the same, and is tested the same way
-//! there - see its `share_config()`).
+//! default media port. Tests that exercise it through `POST /api/share` serialize
+//! access to that port.
 
 use crate::routes::{router, AppHandle};
 use crate::view::{AppStateView, SessionView};
@@ -318,6 +315,272 @@ async fn share_stop_drains_the_session_before_reporting_ready() {
     assert!(session.ended_at.is_some());
 }
 
+mod publisher_finalisation {
+    use super::*;
+    use crate::routes::share::{share_inner, ShareRequest};
+    use holochain_moq_app::{lifecycle::OpKind, AppState};
+    use holochain_moq_node::SessionDirectory;
+    use std::time::Duration;
+
+    type Handle = AppHandle<InMemoryPeerDirectory>;
+
+    async fn publisher() -> Handle {
+        let media_bind = std::net::UdpSocket::bind(loopback())
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        AppHandle {
+            media_bind,
+            synthetic_profile: crate::config::SyntheticProfile::Compact,
+            ..AppHandle::new(ready_app().await)
+        }
+    }
+
+    fn screen_request() -> ShareRequest {
+        ShareRequest {
+            source: "screen".into(),
+            access: None,
+            allowed_agents: vec![],
+            title: None,
+            stream_config: None,
+        }
+    }
+
+    async fn wait_ready(handle: &Handle) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(handle.app.lock().await.state(), AppState::Ready { .. }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("media completed but the app stayed in Sharing");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unattended_capture_failure_finalises_the_publisher() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let op = handle
+            .lifecycle
+            .begin(OpKind::Share, "test capture termination");
+        let capture: Box<dyn VideoFrameSource> = Box::new(
+            SyntheticVideoFrameSource::new(64, 64, 30, u64::MAX)
+                .paced()
+                .fail_after(4, "capture subprocess exited"),
+        );
+        let started = share_inner(handle.clone(), screen_request(), op.clone(), async {
+            Ok((ShareSource::Screen, capture))
+        })
+        .await
+        .unwrap()
+        .0;
+        let id: SessionId = started.share.unwrap().session_id.unwrap().parse().unwrap();
+
+        // No HTTP requests or browser polling since the share started.
+        wait_ready(&handle).await;
+        let ended = handle
+            .app
+            .lock()
+            .await
+            .node()
+            .directory()
+            .find_session(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ended.is_live());
+        let listener = std::net::UdpSocket::bind(handle.media_bind)
+            .expect("publisher UDP port was not released");
+        drop(listener);
+        let snapshot = handle.lifecycle.snapshot(&op).unwrap();
+        assert_eq!(snapshot.terminal, Some("share.failed"));
+        assert_eq!(snapshot.failure_kind, Some("capture_failed"));
+        assert!(handle.app.lock().await.share_op().is_none());
+
+        let r = router(handle);
+        for _ in 0..2 {
+            let state = json_body(get(&r, "/api/state").await).await;
+            assert_eq!(state["state"], "ready");
+            assert_eq!(state["last_error_kind"], "capture_failed");
+            assert!(state["last_error"]
+                .as_str()
+                .unwrap()
+                .contains("capture subprocess exited"));
+        }
+        assert_eq!(json_body(get(&r, "/api/sessions").await).await, json!([]));
+
+        let restarted = post(&r, "/api/share", json!({"source": "synthetic"})).await;
+        assert_eq!(restarted.status(), StatusCode::OK);
+        let restarted = json_body(restarted).await;
+        assert!(restarted["last_error"].is_null());
+        assert_ne!(restarted["share"]["session_id"], id.to_string());
+        assert_eq!(
+            post(&r, "/api/share/stop", json!({})).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn encoder_failure_finalises_and_a_racing_stop_reports_the_same_error() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let op = handle
+            .lifecycle
+            .begin(OpKind::Share, "test encoder termination");
+        // Even, valid I420 dimensions below the encoder's minimum video size.
+        let capture: Box<dyn VideoFrameSource> =
+            Box::new(SyntheticVideoFrameSource::new(2, 2, 30, 3).paced());
+        let _ = share_inner(handle.clone(), screen_request(), op.clone(), async {
+            Ok((ShareSource::Screen, capture))
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !handle
+                .lifecycle
+                .snapshot(&op)
+                .unwrap()
+                .events
+                .iter()
+                .any(|event| event.name == "share.ending")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("encoder failure did not begin publisher drain");
+
+        let r = router(handle.clone());
+        let stop = post(&r, "/api/share/stop", json!({})).await;
+        assert_eq!(stop.status(), StatusCode::OK);
+        let stopped = json_body(stop).await;
+        assert_eq!(stopped["state"], "ready");
+        assert_eq!(stopped["last_error_kind"], "encoder_failed");
+        let later = json_body(get(&r, "/api/state").await).await;
+        assert_eq!(later["last_error"], stopped["last_error"]);
+        assert_eq!(later["last_error_kind"], stopped["last_error_kind"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn normal_source_end_and_picker_cancellation_both_allow_a_new_share() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let r = router(handle.clone());
+        let picker = handle
+            .lifecycle
+            .begin(OpKind::Share, "test picker cancellation");
+        let (opened, opening) = tokio::sync::oneshot::channel();
+        let pending_picker = tokio::spawn(share_inner(
+            handle.clone(),
+            screen_request(),
+            picker,
+            async {
+                opened.send(()).unwrap();
+                std::future::pending().await
+            },
+        ));
+        opening.await.unwrap();
+        let cancelled = post(&r, "/api/share/stop", json!({})).await;
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        assert_eq!(json_body(cancelled).await["state"], "ready");
+        assert!(pending_picker.await.unwrap().is_err());
+
+        let op = handle
+            .lifecycle
+            .begin(OpKind::Share, "test normal source end");
+        let capture: Box<dyn VideoFrameSource> =
+            Box::new(SyntheticVideoFrameSource::new(64, 64, 30, 2).paced());
+        let _ = share_inner(handle.clone(), screen_request(), op.clone(), async {
+            Ok((ShareSource::Screen, capture))
+        })
+        .await
+        .unwrap();
+        wait_ready(&handle).await;
+        let state = json_body(get(&r, "/api/state").await).await;
+        assert!(state["last_error"].is_null());
+        assert_eq!(
+            handle.lifecycle.snapshot(&op).unwrap().terminal,
+            Some("share.ended")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_and_publisher_completion_share_the_same_finalisation() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let r = router(handle.clone());
+        assert_eq!(
+            post(&r, "/api/share", json!({"source": "synthetic"}))
+                .await
+                .status(),
+            StatusCode::OK,
+        );
+        let op = handle.app.lock().await.share_op().unwrap();
+
+        let (clean, stopped) = tokio::join!(
+            crate::routes::shutdown_app(&handle, Duration::from_secs(5)),
+            post(&r, "/api/share/stop", json!({})),
+        );
+        assert!(clean);
+        assert_eq!(stopped.status(), StatusCode::OK);
+        assert_eq!(json_body(stopped).await["state"], "ready");
+        let event = handle
+            .lifecycle
+            .snapshot(&op)
+            .unwrap()
+            .events
+            .into_iter()
+            .find(|event| event.name == "share.ended")
+            .unwrap();
+        assert_eq!(event.detail.as_deref(), Some("stopped"));
+        assert_eq!(
+            post(&r, "/api/share", json!({"source": "synthetic"}))
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn five_broadcasts_survive_concurrent_stops_and_a_stale_stop_is_harmless() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let r = router(handle.clone());
+        let mut previous = None;
+        for _ in 0..5 {
+            let started = post(&r, "/api/share", json!({"source": "synthetic"})).await;
+            assert_eq!(started.status(), StatusCode::OK);
+            let id = json_body(started).await["share"]["session_id"].clone();
+            let op = handle.app.lock().await.share_op().unwrap();
+            if let Some(previous) = previous {
+                let late = post(&r, "/api/share/stop", json!({"session_id": previous})).await;
+                assert_eq!(late.status(), StatusCode::OK);
+                assert_eq!(json_body(late).await["share"]["session_id"], id);
+            }
+
+            let (first, second) = tokio::join!(
+                post(&r, "/api/share/stop", json!({"session_id": id})),
+                post(&r, "/api/share/stop", json!({"session_id": id})),
+            );
+            for stopped in [first, second] {
+                assert_eq!(stopped.status(), StatusCode::OK);
+                let stopped = json_body(stopped).await;
+                assert_eq!(stopped["state"], "ready");
+                assert!(stopped["last_error"].is_null());
+            }
+            assert_eq!(
+                handle.lifecycle.snapshot(&op).unwrap().terminal,
+                Some("share.ended")
+            );
+            previous = Some(id);
+        }
+    }
+}
+
 #[tokio::test]
 async fn share_stop_with_nothing_active_is_a_bad_request() {
     let app = ready_app().await;
@@ -507,12 +770,6 @@ async fn static_routes_serve_the_frontend() {
 
 // ---- end-to-end through the real POST /api/share endpoint ----
 
-/// The only test in this suite that exercises `POST /api/share` itself (not just
-/// `App::start_share` directly), and so the only one that binds
-/// `crate::config::share_config()`'s real fixed address - exactly what a real deployment
-/// does (see `crates/app`'s own `main.rs`, which is not independently tested against its
-/// own fixed port either, for the same reason: `crates/app`'s test suite calls
-/// `App::start_share` with its own ephemeral-port test config instead).
 #[tokio::test]
 async fn post_share_via_http_reaches_live_and_stop_drains_it() {
     let _port = SHARE_PORT.lock().await;
@@ -541,6 +798,58 @@ async fn post_share_via_http_reaches_live_and_stop_drains_it() {
     // uses, resolved against this test binary's own working directory (the crate root) -
     // clean up what this test caused to be generated there, best-effort, rather than
     // leaving it in the source tree for the next run to silently reuse.
+    let _ = std::fs::remove_dir_all("dev");
+}
+
+#[tokio::test]
+async fn post_share_advertises_the_configured_address_with_the_publisher_identity() {
+    let _port = SHARE_PORT.lock().await;
+    let bind = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let advertised = SocketAddr::new(crate::config::DEFAULT_MEDIA_BIND.ip(), bind.port());
+    let publisher = ready_app().await;
+    let directory = publisher.node().directory().as_agent("bob");
+    let handle = AppHandle {
+        media_bind: bind,
+        media_advertise: Some(advertised),
+        synthetic_profile: crate::config::SyntheticProfile::Compact,
+        ..AppHandle::new(publisher)
+    };
+    let publisher = router(handle.clone());
+    let res = post(&publisher, "/api/share", json!({ "source": "synthetic" })).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let session = handle.app.lock().await.share_session().unwrap().session_id;
+
+    let mut viewer = App::starting(RealtimeNode::new(directory));
+    viewer.connect().await.unwrap();
+    let endpoint = viewer
+        .node()
+        .discover_endpoint(&"alice".into())
+        .await
+        .unwrap();
+    assert_eq!(endpoint.address, advertised.to_string());
+    let viewer_handle = AppHandle::new(viewer);
+    let viewer = router(viewer_handle.clone());
+    let watch = post(
+        &viewer,
+        "/api/watch",
+        json!({ "session_id": session.to_string() }),
+    )
+    .await;
+    assert_eq!(watch.status(), StatusCode::OK);
+    let (addr, server) = private_sessions::serve(&viewer).await;
+    let mut ws = private_sessions::ws_connect_as(&viewer_handle, addr).await;
+    private_sessions::first_keyframe(&mut ws).await;
+    assert_eq!(
+        stop_as_owner(&viewer_handle, &viewer).await.status(),
+        StatusCode::OK
+    );
+    server.abort();
+
+    let stop = post(&publisher, "/api/share/stop", json!({})).await;
+    assert_eq!(stop.status(), StatusCode::OK);
     let _ = std::fs::remove_dir_all("dev");
 }
 
@@ -1009,7 +1318,7 @@ mod private_sessions {
     use ed25519_dalek::{Signer, SigningKey};
     use futures::StreamExt;
     use holochain_moq_app::AccessConfig;
-    use holochain_moq_realtime::AdmissionSigner;
+    use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1019,6 +1328,9 @@ mod private_sessions {
     /// 3-byte prefix, 32 key bytes and a 4-byte location; the location is not checked
     /// by the admission code, see `agent_verifying_key`).
     pub(super) fn keypair(seed: u8) -> (SigningKey, String) {
+        // These suites sign far more than 8 proofs per minute for one session: lift the signer
+        // budget (test-only hook; production limits are constants).
+        holochain_moq_realtime::admission::relax_signer_budget_for_tests();
         let key = SigningKey::from_bytes(&[seed; 32]);
         let mut raw = vec![0x84, 0x20, 0x24];
         raw.extend_from_slice(key.verifying_key().as_bytes());
@@ -1060,7 +1372,10 @@ mod private_sessions {
     ) -> Viewer {
         let proofs = Arc::new(AtomicUsize::new(0));
         let mut app = App::starting(RealtimeNode::new(dir.as_agent(agent)))
-            .with_admission_signer(signer(key, agent.to_string(), proofs.clone()));
+            .with_admission_identity(AdmissionIdentity::new(
+                agent.to_string(),
+                signer(key, agent.to_string(), proofs.clone()),
+            ));
         app.connect().await.unwrap();
         let handle = AppHandle::new(app);
         Viewer {
@@ -1132,6 +1447,25 @@ mod private_sessions {
         .await
         .is_ok();
         (frames, closed)
+    }
+
+    pub(super) async fn close_code(
+        ws: &mut (impl futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+                  + Unpin),
+        limit: Duration,
+    ) -> Option<u16> {
+        tokio::time::timeout(limit, async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Close(Some(frame)))) => return Some(frame.code.into()),
+                    Some(Ok(WsMessage::Close(None))) | None | Some(Err(_)) => return None,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub(super) async fn first_keyframe(
@@ -1446,6 +1780,12 @@ mod private_sessions {
             assert_eq!(res.status(), StatusCode::BAD_REQUEST);
             let msg = json_body(res).await["error"].as_str().unwrap().to_string();
             assert!(msg.contains(needle), "{msg}");
+            // The quoted input (an agent key) goes to the caller only, not into diagnostics.
+            let diagnostics = json_body(get(&r, "/api/diagnostics").await)
+                .await
+                .to_string();
+            assert!(diagnostics.contains("invalid_input"), "{diagnostics}");
+            assert!(!diagnostics.contains(&other), "{diagnostics}");
             // ...and the app was never disturbed.
             assert_eq!(
                 json_body(get(&r, "/api/state").await).await["state"],
@@ -1517,12 +1857,11 @@ mod private_sessions {
                 holochain_moq_screenshare::NAMESPACE,
                 holochain_moq_screenshare::TRACK,
                 Default::default(),
-                session_id,
-                self_agent.to_string(),
-                Arc::new({
-                    let acl = acl.clone();
-                    move || Some(acl.clone())
-                }),
+                holochain_moq_realtime::AccessControl::new(
+                    session_id,
+                    self_agent.to_string(),
+                    holochain_moq_realtime::AccessPolicy::private(acl.iter().cloned()),
+                ),
             ) {
                 Ok(p) => {
                     publication = Some(p);
@@ -1877,9 +2216,10 @@ mod lifecycle {
             // The QUIC port really was released: a leak would make this bind fail.
             std::net::UdpSocket::bind("127.0.0.1:4443")
                 .unwrap_or_else(|e| panic!("cycle {i}: UDP 4443 still held after stop: {e}"));
-            // ...and a double stop is a clean error, not a stuck state.
+            // A repeated Stop observes the completed operation.
             let res = post(&r, "/api/share/stop", json!({})).await;
-            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(json_body(res).await["state"], "ready");
         }
         let _ = std::fs::remove_dir_all("dev");
     }
@@ -2394,8 +2734,8 @@ mod lifecycle {
 mod observability {
     use super::lifecycle_support::*;
     use super::private_sessions::{
-        first_keyframe, frames_until_close, keypair, publisher, serve, start_raw_private_publisher,
-        stop_watch, viewer, wait_finished, ws_connect_as,
+        close_code, first_keyframe, frames_until_close, keypair, publisher, serve,
+        start_raw_private_publisher, stop_watch, viewer, wait_finished, ws_connect_as,
     };
     use super::*;
     use holochain_moq_app::lifecycle::{OpKind, OpSnapshot};
@@ -2594,16 +2934,16 @@ mod observability {
 
         // Leave while the socket is still open (the page has not closed it yet).
         stop_watch(&v).await;
-        let (_f, closed) = frames_until_close(&mut ws, Duration::from_secs(10)).await;
-        assert!(
-            closed,
-            "the server must close a socket whose watch was left"
+        assert_eq!(
+            close_code(&mut ws, Duration::from_secs(10)).await,
+            Some(4001),
+            "the server closes a left watch with the watch-ended code"
         );
         let end = wait_terminal(&v, watch_id).await;
         poll_event(&v, &end.id, "ws.closed").await;
         let end = v.handle.lifecycle.snapshot(&end.id).unwrap();
         assert!(
-            has_detail(&end, "ws.closed", "watch_not_current"),
+            has_detail(&end, "ws.closed", "watch_ended"),
             "{:?}",
             detail_of(&end, "ws.closed")
         );
@@ -2688,7 +3028,9 @@ mod observability {
             })
         };
         let mut app =
-            App::starting(RealtimeNode::new(dir.as_agent(&carol))).with_admission_signer(signer);
+            App::starting(RealtimeNode::new(dir.as_agent(&carol))).with_admission_identity(
+                holochain_moq_realtime::AdmissionIdentity::new(carol.clone(), signer),
+            );
         app.connect().await.unwrap();
         let handle = AppHandle::new(app);
         let r = router(handle.clone());
@@ -3031,7 +3373,10 @@ mod observability {
         .await;
         let watch_id = newest(&v, OpKind::Watch).id;
 
-        let end = wait_terminal(&v, watch_id).await; // no page polls, no socket: abandoned
+        wait_terminal(&v, watch_id.clone()).await; // no page polls, no socket: abandoned
+                                                   // The request to leave is recorded right after the terminal event, not with it.
+        poll_event(&v, &watch_id, "watch.leave_requested").await;
+        let end = v.handle.lifecycle.snapshot(&watch_id).unwrap();
         assert_eq!(end.terminal, Some("watch.abandoned"));
         assert_eq!(end.failure_kind, Some("abandoned"));
         let why = detail_of(&end, "watch.abandoned").join(" ");
@@ -3658,7 +4003,8 @@ mod hardening {
         let handle = AppHandle::new(app);
         let r = router(handle.clone());
         // Idle: nothing to end, returns promptly and clean.
-        assert!(crate::routes::shutdown_app(&handle, std::time::Duration::from_secs(5)).await);
+        let idle = AppHandle::new(ready_app().await);
+        assert!(crate::routes::shutdown_app(&idle, std::time::Duration::from_secs(5)).await);
 
         let res = post(
             &r,
@@ -3689,8 +4035,8 @@ mod hardening {
 mod resources {
     use super::lifecycle_support::*;
     use super::private_sessions::{
-        first_keyframe, frames_until_close, keypair, publisher, serve, start_raw_private_publisher,
-        stop_watch, viewer, wait_finished, ws_connect_as, Viewer,
+        close_code, first_keyframe, frames_until_close, keypair, publisher, serve,
+        start_raw_private_publisher, stop_watch, viewer, wait_finished, ws_connect_as, Viewer,
     };
     use super::*;
     use crate::diag::ResourceView;
@@ -3782,7 +4128,11 @@ mod resources {
                 live.runtime_tasks > baseline,
                 "cycle {i}: a live watch owns tasks"
             );
-            let after = settle(&v, baseline, &format!("cycle {i}")).await;
+            // The warm-up can still include draining QUIC tasks. If the first
+            // measured cycle settles lower, wait for that same ceiling before
+            // sampling later cycles, including the final comparison below.
+            let ceiling = settled.first().copied().unwrap_or(baseline);
+            let after = settle(&v, ceiling, &format!("cycle {i}")).await;
             settled.push(after.runtime_tasks);
             assert_eq!(
                 stats.session_count().min(1),
@@ -4196,8 +4546,11 @@ mod resources {
             began.elapsed() < SHUTDOWN_LIMIT,
             "shutdown used its whole deadline"
         );
-        let (_, closed) = frames_until_close(&mut ws, Duration::from_secs(10)).await;
-        assert!(closed, "the socket is closed once the watch is gone");
+        assert_eq!(
+            close_code(&mut ws, Duration::from_secs(10)).await,
+            Some(4001),
+            "graceful shutdown retires the watch and closes its socket with the watch-ended code"
+        );
         settle(&v, baseline, "after shutdown while watching").await;
         server.abort();
         publ.request_stop();
@@ -4874,17 +5227,25 @@ mod soak {
                 "attach {i}: closing must not end the Watch"
             );
         }
-        // Nobody is reading now: the queue fills, then drops its oldest, and stays bounded.
+        // Let more than a full queue of video arrive with no browser attached.
+        let queue = v.handle.app.lock().await.encoded_video_queue().unwrap();
+        let before = queue.media_snapshot();
+        let target = before.objects_received + before.queue_capacity as u64 + 1;
         tokio::time::timeout(Duration::from_secs(30), async {
-            while res(&v).await.encoded_queue_dropped == 0 {
+            while queue.media_snapshot().objects_received < target {
+                assert!(
+                    queue.is_empty(),
+                    "an absent browser must not fill the queue"
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("an unread queue never started dropping its oldest items");
+        .expect("subscriber stopped receiving when the video socket closed");
         let unread = res(&v).await;
-        assert!(
-            unread.encoded_queue_depth <= unread.encoded_queue_capacity,
+        assert_eq!(unread.encoded_queue_depth, 0, "{unread:?}");
+        assert_eq!(
+            unread.encoded_queue_dropped, before.queue_dropped,
             "{unread:?}"
         );
         // ...and a replacement socket attaches normally afterwards.
@@ -4901,7 +5262,7 @@ mod soak {
         stop_watch(&v).await;
         settle(&v, baseline, "after churn").await;
         eprintln!(
-            "SOAK socket churn: attaches={} queue depth<=cap ({}/{}) dropped={}",
+            "SOAK socket churn: attaches={} detached queue depth={}/{} dropped={}",
             CHURN + 1,
             unread.encoded_queue_depth,
             unread.encoded_queue_capacity,
@@ -5246,7 +5607,7 @@ mod ownership {
 
         // The OWNER polling with its token keeps the watch (a hidden tab's timers included).
         for _ in 0..25 {
-            post_get_bearer(&v, &tok).await;
+            assert_eq!(get_as_owner(&v, &tok).await["watch_owned"], true);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(
@@ -5275,7 +5636,7 @@ mod ownership {
         publ.finish_share().await.unwrap();
     }
 
-    async fn post_get_bearer(v: &private_sessions::Viewer, token: &str) {
+    async fn get_as_owner(v: &private_sessions::Viewer, token: &str) -> Value {
         let res = v
             .router
             .clone()
@@ -5289,6 +5650,8 @@ mod ownership {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        json_body(res).await
     }
 
     type WsErr = tokio_tungstenite::tungstenite::Error;
@@ -5461,6 +5824,79 @@ mod ownership {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn refreshing_an_owner_reuses_its_watch_and_starts_video_at_a_fresh_keyframe() {
+        let (_ak, alice) = keypair(1);
+        let (bk, bob) = keypair(2);
+        let dir = InMemoryPeerDirectory::new(alice.clone());
+        let (mut publ, sid) = publisher(&dir, &alice, "ws-refresh", AccessConfig::Public).await;
+        let v = viewer(&dir, bk, &bob).await;
+        let (addr, server) = serve(&v.router).await;
+        let (id, token) = start(&v, &sid.to_string()).await;
+        let mut old = ws_connect_as(&v.handle, addr).await;
+        first_keyframe(&mut old).await;
+        old.close(None).await.unwrap();
+        drop(old);
+
+        let queue = v.handle.app.lock().await.encoded_video_queue().unwrap();
+        let before = queue.media_snapshot().objects_received;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while v.handle.liveness.video_sockets_open() > 0
+                || queue.media_snapshot().objects_received < before + 3
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the subscriber kept receiving with no browser attached");
+        assert!(
+            queue.is_empty(),
+            "a detached browser must not leave a backlog"
+        );
+        let edge = queue.media_snapshot().media_time_ms;
+        let last_received = queue.media_timings().last().unwrap().media_ts_ms;
+
+        let foreign = state(&v).await;
+        assert_eq!(foreign["watch"]["watch_id"], id);
+        assert!(foreign.get("watch_owned").is_none());
+        assert!(foreign.get("watch_token").is_none());
+        assert_eq!(
+            get_as_owner(&v, &"0".repeat(64)).await["watch_owned"],
+            false
+        );
+        let restored = get_as_owner(&v, &token).await;
+        assert_eq!(restored["watch_owned"], true);
+        assert_eq!(restored["watch"]["watch_id"], id);
+        assert!(restored.get("watch_token").is_none());
+
+        let mut refreshed = try_ws(addr, Some(&token)).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match refreshed.next().await {
+                    Some(Ok(WsMessage::Binary(bytes))) if bytes[0] == 1 => break bytes,
+                    Some(Ok(_)) => {}
+                    other => panic!("socket closed before the first refreshed frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("refreshed socket never received media");
+        assert_eq!(
+            first[1] & 1,
+            1,
+            "the first replacement frame must be a keyframe"
+        );
+        let ts = u64::from_be_bytes(first[6..14].try_into().unwrap());
+        assert!(ts > last_received, "stale frame {ts} at live edge {edge}");
+        assert_eq!(state(&v).await["watch"]["watch_id"], id);
+
+        assert_eq!(stop(&v, &id, &token).await.status(), StatusCode::OK);
+        assert_eq!(get_as_owner(&v, &token).await["watch_owned"], false);
+        server.abort();
+        publ.request_stop();
+        publ.finish_share().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_owner_can_reconnect_and_only_then_is_the_old_socket_replaced() {
         let (_ak, alice) = keypair(1);
         let (bk, bob) = keypair(2);
@@ -5562,4 +5998,468 @@ mod ownership {
         publ.request_stop();
         publ.finish_share().await.unwrap();
     }
+}
+
+mod streaming_quality_config {
+    use super::*;
+    use crate::stream_config::HostCapabilities;
+
+    async fn handle_with_ephemeral_bind() -> AppHandle<InMemoryPeerDirectory> {
+        let mut handle = AppHandle::new(ready_app().await);
+        handle.media_bind = loopback();
+        handle
+    }
+
+    #[tokio::test]
+    async fn capabilities_endpoint_exposes_profiles_encoders_and_limits() {
+        let handle = handle_with_ephemeral_bind()
+            .await
+            .with_capabilities(HostCapabilities {
+                cpu_cores: 8,
+                svt_version: None,
+                svt_error: Some("libSvtAv1Enc.so.2 missing".into()),
+            });
+        let r = router(handle);
+        let resp = get(&r, "/api/capabilities").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["default_profile"], "standard");
+        assert_eq!(body["default_encoder"], "rav1e");
+        let profiles = body["profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 5);
+        assert_eq!(profiles[4]["id"], "high_performance");
+        assert_eq!(profiles[4]["exploratory"], true);
+        let encoders = body["encoders"].as_array().unwrap();
+        assert_eq!(encoders[0]["id"], "rav1e");
+        assert_eq!(encoders[0]["available"], true);
+        assert_eq!(encoders[1]["id"], "svt_av1");
+        assert_eq!(encoders[1]["available"], false);
+    }
+
+    #[tokio::test]
+    async fn invalid_stream_config_fails_cleanly_without_reserving_publisher() {
+        let handle = handle_with_ephemeral_bind()
+            .await
+            .with_capabilities(HostCapabilities {
+                cpu_cores: 4,
+                svt_version: None,
+                svt_error: Some("not installed".into()),
+            });
+        let r = router(handle.clone());
+
+        for invalid in [
+            json!({ "source": "synthetic", "stream_config": { "width": 1282, "height": 720 } }),
+            json!({ "source": "synthetic", "stream_config": { "width": 1280, "height": 721 } }),
+            json!({ "source": "synthetic", "stream_config": { "fps": 0 } }),
+            json!({ "source": "synthetic", "stream_config": { "profile": "high_performance" } }),
+            json!({ "source": "synthetic", "stream_config": { "encoder": "svt_av1" } }),
+            json!({ "source": "synthetic", "stream_config": { "preset": 99 } }),
+            json!({ "source": "synthetic", "stream_config": { "quality": 300 } }),
+            json!({ "source": "synthetic", "stream_config": { "keyframe_interval_ms": 500, "keyframe_interval_frames": 10 } }),
+            json!({ "source": "synthetic", "stream_config": { "in_flight": 2 } }),
+            json!({ "source": "bogus_source" }),
+        ] {
+            let resp = post(&r, "/api/share", invalid.clone()).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {invalid}"
+            );
+            // Publisher must still be Ready with zero effective config / reservation.
+            let state = json_body(get(&r, "/api/state").await).await;
+            assert_eq!(state["state"], "ready", "state mutated on {invalid}");
+            assert!(handle.effective_stream_config().is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configured_share_exposes_effective_config_in_state_and_diagnostics_and_clears_on_stop()
+    {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = handle_with_ephemeral_bind().await;
+        let r = router(handle.clone());
+
+        let resp = post(
+            &r,
+            "/api/share",
+            json!({
+                "source": "synthetic",
+                "title": "Low BW Test",
+                "stream_config": {
+                    "profile": "low_bandwidth",
+                    "encoder": "rav1e",
+                    "preset": 9,
+                    "quality": 70,
+                    "keyframe_interval_ms": 1000
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["state"], "sharing");
+        let eff = &body["share"]["effective_config"];
+        assert_eq!(eff["profile"], "low_bandwidth");
+        assert_eq!(eff["width"], 640);
+        assert_eq!(eff["height"], 360);
+        assert_eq!(eff["fps"], 15);
+        assert_eq!(eff["encoder"], "rav1e");
+        assert_eq!(eff["preset"], 9);
+        assert_eq!(eff["quality_mode"], "quantizer");
+        assert_eq!(eff["quality_value"], 70);
+        assert_eq!(eff["keyframe_interval_frames"], 15);
+        assert_eq!(eff["keyframe_interval_ms"], 1000);
+        assert_eq!(eff["exploratory"], false);
+
+        // Visible in GET /api/state and GET /api/diagnostics.
+        let state = json_body(get(&r, "/api/state").await).await;
+        assert_eq!(state["share"]["effective_config"], *eff);
+        let diag = json_body(get(&r, "/api/diagnostics").await).await;
+        assert_eq!(diag["effective_config"], *eff);
+
+        // Cleared cleanly after stop.
+        let stopped = post(&r, "/api/share/stop", json!({})).await;
+        assert_eq!(stopped.status(), StatusCode::OK);
+        let state_after = json_body(get(&r, "/api/state").await).await;
+        assert_eq!(state_after["state"], "ready");
+        let diag_after = json_body(get(&r, "/api/diagnostics").await).await;
+        assert!(diag_after["effective_config"].is_null());
+    }
+}
+
+mod diagnostics_sprint2 {
+    use super::private_sessions::{keypair, publisher, viewer};
+    use super::*;
+    use holochain_moq_app::AccessConfig;
+
+    async fn post_telemetry(
+        router: &axum::Router,
+        watch_id: &str,
+        token: Option<&str>,
+        body: serde_json::Value,
+    ) -> axum::http::Response<axum::body::Body> {
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/watch/{watch_id}/telemetry"))
+            .header("content-type", "application/json")
+            .header("host", "127.0.0.1:4480")
+            .header("origin", "http://127.0.0.1:4480");
+        if let Some(tok) = token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        router
+            .clone()
+            .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_telemetry_is_owner_scoped_populates_watch_view_and_never_leaks_tokens() {
+        let (_ak, alice) = keypair(10);
+        let (bk, bob) = keypair(11);
+        let dir = InMemoryPeerDirectory::new(alice.clone());
+        let (mut publ, sid) = publisher(&dir, &alice, "diag-telem", AccessConfig::Public).await;
+        let v = viewer(&dir, bk, &bob).await;
+
+        let res = post(
+            &v.router,
+            "/api/watch",
+            json!({ "session_id": sid.to_string() }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let started = json_body(res).await;
+        let watch_id = started["watch"]["watch_id"].as_str().unwrap().to_string();
+        let token = started["watch_token"].as_str().unwrap().to_string();
+
+        let payload = json!({
+            "seq": 1,
+            "ws_generation": 1,
+            "epoch": 2,
+            "chunks_received": 42,
+            "decoder_inputs": 40,
+            "frames_decoded": 39,
+            "frames_rendered": 38,
+            "dropped_before_render": 1,
+            "decoder_errors": 0,
+            "waiting_for_keyframe": false,
+            "discarded_waiting_for_keyframe": 2,
+            "discarded_old_epoch": 0,
+            "render_backlog": 0,
+            "width": 1280,
+            "height": 720,
+            "decode_fps": 15.0,
+            "render_fps": 14.9,
+            "first_decoded_ms": 110.0,
+            "first_rendered_ms": 125.0
+        });
+
+        // Missing token -> 401; wrong token -> 403; unknown watch -> 404.
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, None, payload.clone())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, Some(&"0".repeat(64)), payload.clone())
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_telemetry(&v.router, "no-such-watch", Some(&token), payload.clone())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Valid owner telemetry -> 204 and populates /api/state WatchView + /api/diagnostics.
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, Some(&token), payload.clone())
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+
+        // Stale sequence (seq=1 repeated) -> 409 Conflict.
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, Some(&token), payload.clone())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        let st = json_body(get(&v.router, "/api/state").await).await;
+        assert_eq!(st["watch"]["pictures"], 39);
+        assert_eq!(st["watch"]["epoch"], 2);
+        assert_eq!(st["watch"]["width"], 1280);
+        assert_eq!(st["watch"]["height"], 720);
+
+        let diag = json_body(get(&v.router, "/api/diagnostics").await).await;
+        assert_eq!(diag["media"]["browser"]["frames_decoded"], 39);
+        assert_eq!(diag["media"]["browser"]["frames_rendered"], 38);
+        assert_eq!(diag["media"]["browser"]["width"], 1280);
+        assert_eq!(diag["media"]["browser"]["height"], 720);
+        assert!(diag["media"]["viewer"]["discards"].is_object());
+        assert_eq!(diag["liveness"]["stale_telemetry_rejected"], 1);
+        assert!(!diag["build"]["git_sha"].as_str().unwrap().is_empty());
+        assert!(!diag["build"]["version"].as_str().unwrap().is_empty());
+        assert!(
+            !diag.to_string().contains(&token),
+            "watch_token must never appear in /api/diagnostics"
+        );
+
+        // Stopping the watch clears telemetry and rejects subsequent posts (404).
+        let stop_res = v
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/watch/{watch_id}/stop"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("host", "127.0.0.1:4480")
+                    .header("origin", "http://127.0.0.1:4480")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_res.status(), StatusCode::OK);
+        assert_eq!(
+            post_telemetry(&v.router, &watch_id, Some(&token), json!({ "seq": 2 }))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        publ.request_stop();
+        publ.finish_share().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_stop_records_single_finalisation_timing_and_build_info() {
+        let dir = InMemoryPeerDirectory::new("alice-diag".to_string());
+        let mut app = App::starting(RealtimeNode::new(dir));
+        app.connect().await.unwrap();
+        let handle = AppHandle::new(app);
+        let r = router(handle);
+
+        let started = post(&r, "/api/share", json!({ "source": "synthetic" })).await;
+        assert_eq!(started.status(), StatusCode::OK);
+        let stopped = post(&r, "/api/share/stop", json!({})).await;
+        assert_eq!(stopped.status(), StatusCode::OK);
+
+        let diag = json_body(get(&r, "/api/diagnostics").await).await;
+        assert!(!diag["build"]["git_short_sha"].as_str().unwrap().is_empty());
+        assert!(diag["media"]["process"]["uptime_seconds"].as_f64().unwrap() >= 0.0);
+        let recent = diag["recent"].as_array().unwrap();
+        let share_op = recent
+            .iter()
+            .find(|op| op["kind"] == "share")
+            .expect("share operation recorded in recent");
+        assert_eq!(share_op["finalisation_attempts"], 1, "{share_op}");
+        assert_eq!(share_op["duplicate_finalisation"], false, "{share_op}");
+        assert!(
+            share_op["finalisation_duration_ms"].as_u64().is_some(),
+            "{share_op}"
+        );
+        let names: Vec<&str> = share_op["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        for expected in [
+            "share.capture_established",
+            "share.finalisation_started",
+            "share.directory_removed",
+            "share.transport_cleaned",
+            "share.capture_cleaned",
+            "share.finalisation_completed",
+            "share.ready",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing lifecycle event {expected} in {names:?}"
+            );
+        }
+    }
+}
+
+#[path = "tests_sprint2_integration.rs"]
+mod tests_sprint2_integration;
+
+/// A directory whose session listing never answers, like a conductor stuck in a slow DHT read.
+/// (`async_trait` is not a dependency here, so the futures are passed through by hand.)
+mod stalled_conductor {
+    use super::*;
+    use holochain_moq_node::{DirectoryError, PeerDirectory, SessionDirectory};
+    use holochain_moq_protocol::{AgentPubKeyB64, Peer, PeerEndpoint, Stream, StreamId};
+    use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+    type Fut<'t, T> = Pin<Box<dyn Future<Output = Result<T, DirectoryError>> + Send + 't>>;
+
+    struct Stalled {
+        inner: InMemoryPeerDirectory,
+        listing: Arc<tokio::sync::Notify>,
+    }
+
+    impl PeerDirectory for Stalled {
+        fn local_identity<'a, 't>(&'a self) -> Fut<'t, AgentPubKeyB64>
+        where
+            'a: 't,
+        {
+            self.inner.local_identity()
+        }
+        fn find_peer<'a, 'b, 't>(&'a self, agent: &'b AgentPubKeyB64) -> Fut<'t, Option<Peer>>
+        where
+            'a: 't,
+            'b: 't,
+        {
+            self.inner.find_peer(agent)
+        }
+        fn find_stream<'a, 'b, 't>(&'a self, id: &'b StreamId) -> Fut<'t, Option<Stream>>
+        where
+            'a: 't,
+            'b: 't,
+        {
+            self.inner.find_stream(id)
+        }
+        fn list_streams<'a, 't>(&'a self) -> Fut<'t, Vec<Stream>>
+        where
+            'a: 't,
+        {
+            self.inner.list_streams()
+        }
+        fn publish_endpoint<'a, 't>(&'a self, endpoint: PeerEndpoint) -> Fut<'t, ()>
+        where
+            'a: 't,
+        {
+            self.inner.publish_endpoint(endpoint)
+        }
+        fn publish_stream<'a, 't>(&'a self, stream: Stream) -> Fut<'t, ()>
+        where
+            'a: 't,
+        {
+            self.inner.publish_stream(stream)
+        }
+    }
+
+    impl SessionDirectory for Stalled {
+        fn publish_session<'a, 't>(&'a self, session: Session) -> Fut<'t, ()>
+        where
+            'a: 't,
+        {
+            self.inner.publish_session(session)
+        }
+        fn find_session<'a, 'b, 't>(&'a self, id: &'b SessionId) -> Fut<'t, Option<Session>>
+        where
+            'a: 't,
+            'b: 't,
+        {
+            self.inner.find_session(id)
+        }
+        fn list_live_sessions<'a, 't>(&'a self) -> Fut<'t, Vec<Session>>
+        where
+            'a: 't,
+        {
+            Box::pin(async move {
+                self.listing.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    /// The page polls the session list while it watches, and both media sockets take the app lock
+    /// on every tick: a listing that is waiting for the conductor must not hold it.
+    #[tokio::test]
+    async fn a_slow_session_listing_does_not_hold_the_app_lock() {
+        let listing = Arc::new(tokio::sync::Notify::new());
+        let mut app = App::starting(RealtimeNode::new(Stalled {
+            inner: InMemoryPeerDirectory::new("alice"),
+            listing: listing.clone(),
+        }));
+        app.connect().await.unwrap();
+        let handle = AppHandle::new(app);
+        let r = router(handle.clone());
+        let poll = tokio::spawn(async move { get(&r, "/api/sessions").await });
+        tokio::time::timeout(Duration::from_secs(5), listing.notified())
+            .await
+            .expect("the listing reached the directory");
+        assert!(
+            handle.app.try_lock().is_ok(),
+            "media delivery would wait for the conductor"
+        );
+        poll.abort();
+    }
+}
+
+/// No other page may put the control page in a frame, on success and on error answers alike.
+#[tokio::test]
+async fn every_response_forbids_framing() {
+    let r = router(AppHandle::new(ready_app().await));
+    for path in ["/", "/api/state", "/no-such-page"] {
+        let res = get(&r, path).await;
+        assert_eq!(res.headers()["x-frame-options"], "DENY", "{path}");
+        assert_eq!(
+            res.headers()["content-security-policy"],
+            "frame-ancestors 'none'",
+            "{path}"
+        );
+    }
+    // The guard's own refusals pass through the same layer.
+    let refused = r
+        .oneshot(
+            Request::get("/")
+                .header("host", "attacker.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(refused.headers()["x-frame-options"], "DENY");
 }

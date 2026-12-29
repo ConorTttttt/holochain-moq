@@ -27,6 +27,9 @@ use holochain_moq_protocol::{
 use serde::{de::DeserializeOwned, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 
+pub mod social;
+pub use social::{HolochainSocialDirectory, DEFAULT_SOCIAL_ROLE_NAME, SOCIAL_ZOME_NAME};
+
 /// Name of the coordinator zome in `dna/` (`dna/workdir/dna.yaml`).
 pub const ZOME_NAME: &str = "moq_directory";
 /// Role name in `dna/workdir/happ.yaml`.
@@ -251,6 +254,14 @@ impl HolochainPeerDirectory {
         self.caller.local_agent().to_string()
     }
 
+    /// This connection's own agent, as the `AgentPubKeyB64` text admission proofs claim. Host-side
+    /// only (no zome or signing change): callers pair it with
+    /// [`Self::sign_admission_proof`] in an `AdmissionIdentity` so the viewer knows who it is
+    /// BEFORE it signs, and `sign_admission_proof` still verifies the signer's returned agent.
+    pub fn local_agent(&self) -> AgentPubKeyB64 {
+        self.local()
+    }
+
     /// Stage 14F: prove this agent's admission to `session_id` over `challenge`, via a
     /// real zome call to the `sign_admission_proof` coordinator function.
     ///
@@ -279,12 +290,13 @@ impl HolochainPeerDirectory {
             .await?;
         let local = self.local();
         if output.agent != local {
+            // Agent keys are identity data: debug level only, never in the error text (the error
+            // reaches `warn!` logs through the subscriber and the reconnect loop).
+            tracing::debug!(signed_as = %output.agent, local = %local, "signer returned a different agent");
             return Err(DirectoryError::InvalidResponse {
                 call: "sign_admission_proof",
-                reason: format!(
-                    "signed as {}, but this connection's own agent is {local}",
-                    output.agent
-                ),
+                reason: "the signer answered as a different agent than this connection's own"
+                    .to_string(),
             });
         }
         let bytes = output.signature;
@@ -399,10 +411,8 @@ impl HolochainPeerDirectory {
             if ad.peer_endpoint.agent != *agent {
                 return Err(DirectoryError::InvalidResponse {
                     call: "get_endpoint_advertisements",
-                    reason: format!(
-                        "asked for {agent}, got an advertisement for {}",
-                        ad.peer_endpoint.agent
-                    ),
+                    // No agent keys: this text reaches `warn!` logs through the reconnect loop.
+                    reason: "got an advertisement for a different agent".to_string(),
                 });
             }
             ad.validate().map_err(|e| DirectoryError::InvalidResponse {
@@ -427,7 +437,7 @@ impl PeerDirectory for HolochainPeerDirectory {
         match peer {
             Some(p) if p.agent != *agent => Err(DirectoryError::InvalidResponse {
                 call: "get_peer",
-                reason: format!("asked for {agent}, got a record for {}", p.agent),
+                reason: "got a record for a different agent".to_string(),
             }),
             // `get_peer` lists endpoints newest first.
             Some(mut p) => {

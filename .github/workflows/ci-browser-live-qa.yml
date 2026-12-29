@@ -1,0 +1,224 @@
+name: CI — Browser Live QA (Chromium & Firefox)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches:
+      - main
+      - integration/sprint2-streaming-foundation
+      - integration/sprint25-alpha2-convergence
+      - integration/sprint3-browser-audio-foundation
+      - integration/sprint36-media-performance
+      - fix/sprint3-ci-activation
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "dna/**"
+      - "dnas/**"
+      - "frontend/**"
+      - "scripts/live-qa/**"
+      - "scripts/ci/**"
+      - ".github/workflows/ci-browser-live-qa.yml"
+  schedule:
+    - cron: "30 5 * * *"
+  workflow_dispatch:
+    inputs:
+      synthetic_profile:
+        description: "Synthetic AV1 profile (compact or standard)"
+        required: false
+        default: "compact"
+        type: choice
+        options:
+          - compact
+          - standard
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-browser-live-qa-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.99.0"
+  NODE_VERSION: "22.22.0"
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  build-app-web:
+    name: Build holochain-moq-app-web for Browser Live QA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev cmake nasm pkg-config perl libssl-dev
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: linux-browser-qa-bin-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-browser-qa-bin-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Build holochain-moq-app-web (--locked)
+        run: cargo build --locked -p holochain-moq-app-web
+
+      - name: Upload app-web binary for browser QA jobs
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: holochain-moq-app-web-linux
+          path: target/debug/holochain-moq-app-web
+          if-no-files-found: error
+          retention-days: 1
+
+  browser-qa-chromium:
+    name: Browser Live QA — Chromium
+    needs: build-app-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download holochain-moq-app-web binary
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: holochain-moq-app-web-linux
+          path: target/debug
+
+      - name: Mark app-web binary executable
+        run: chmod +x target/debug/holochain-moq-app-web
+
+      - name: Install SHA-256-verified Holochain and local bootstrap tools
+        run: bash scripts/ci/install-holochain-linux.sh --with-bootstrap
+
+      - name: Install frontend and Live QA dependencies (locked)
+        run: |
+          npm ci --prefix frontend
+          npm ci --prefix scripts/live-qa
+
+      - name: Run two-conductor Live QA (Chromium)
+        env:
+          QA_BROWSER: chromium
+          # The runner's Chrome package uses Ubuntu's AppArmor profile for this
+          # path. Playwright still launches it with the Chromium sandbox enabled.
+          QA_BROWSER_BIN: /opt/google/chrome/chrome
+          QA_APP_WEB: ${{ github.workspace }}/target/debug/holochain-moq-app-web
+          QA_SYNTHETIC_PROFILE: ${{ inputs.synthetic_profile || 'compact' }}
+          QA_ARTIFACT_ROOT: ${{ runner.temp }}/qa-artifacts-chromium
+        run: |
+          "${QA_BROWSER_BIN}" --version
+          export TMPDIR="${RUNNER_TEMP}"
+          mkdir -p "${QA_ARTIFACT_ROOT}"
+          node scripts/live-qa/run.mjs
+
+      - name: Upload sanitized Chromium Live QA evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: browser-live-qa-chromium-evidence
+          path: |
+            ${{ runner.temp }}/qa-artifacts-chromium/*/results.json
+            ${{ runner.temp }}/qa-artifacts-chromium/*/browser-version.txt
+            ${{ runner.temp }}/qa-artifacts-chromium/*/browser-capabilities.json
+            ${{ runner.temp }}/qa-artifacts-chromium/*/browser-console.json
+            ${{ runner.temp }}/qa-artifacts-chromium/*/browser-video-recovery.json
+            ${{ runner.temp }}/qa-artifacts-chromium/*/browser-refresh.json
+            ${{ runner.temp }}/qa-artifacts-chromium/*/profile-discovery.json
+            ${{ runner.temp }}/qa-artifacts-chromium/*/synthetic-profile.txt
+            ${{ runner.temp }}/qa-artifacts-chromium/*/*.log
+          retention-days: 14
+
+  browser-qa-firefox:
+    name: Browser Live QA — Firefox
+    needs: build-app-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download holochain-moq-app-web binary
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: holochain-moq-app-web-linux
+          path: target/debug
+
+      - name: Mark app-web binary executable
+        run: chmod +x target/debug/holochain-moq-app-web
+
+      - name: Install SHA-256-verified Holochain and local bootstrap tools
+        run: bash scripts/ci/install-holochain-linux.sh --with-bootstrap
+
+      - name: Install frontend and Live QA dependencies (locked)
+        run: |
+          npm ci --prefix frontend
+          npm ci --prefix scripts/live-qa
+
+      - name: Install Playwright Firefox with OS deps
+        run: node scripts/live-qa/node_modules/playwright-core/cli.js install --with-deps firefox
+
+      - name: Run two-conductor Live QA (Firefox)
+        env:
+          QA_BROWSER: firefox
+          QA_APP_WEB: ${{ github.workspace }}/target/debug/holochain-moq-app-web
+          QA_SYNTHETIC_PROFILE: ${{ inputs.synthetic_profile || 'compact' }}
+          QA_ARTIFACT_ROOT: ${{ runner.temp }}/qa-artifacts-firefox
+        run: |
+          export TMPDIR="${RUNNER_TEMP}"
+          mkdir -p "${QA_ARTIFACT_ROOT}"
+          node scripts/live-qa/run.mjs
+
+      - name: Upload sanitized Firefox Live QA evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: browser-live-qa-firefox-evidence
+          path: |
+            ${{ runner.temp }}/qa-artifacts-firefox/*/results.json
+            ${{ runner.temp }}/qa-artifacts-firefox/*/browser-version.txt
+            ${{ runner.temp }}/qa-artifacts-firefox/*/browser-capabilities.json
+            ${{ runner.temp }}/qa-artifacts-firefox/*/browser-console.json
+            ${{ runner.temp }}/qa-artifacts-firefox/*/browser-video-recovery.json
+            ${{ runner.temp }}/qa-artifacts-firefox/*/browser-refresh.json
+            ${{ runner.temp }}/qa-artifacts-firefox/*/profile-discovery.json
+            ${{ runner.temp }}/qa-artifacts-firefox/*/synthetic-profile.txt
+            ${{ runner.temp }}/qa-artifacts-firefox/*/*.log
+          retention-days: 14

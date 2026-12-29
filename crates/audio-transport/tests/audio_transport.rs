@@ -207,16 +207,20 @@ fn assert_metadata(frames: &[AudioFrame], spf: usize) {
 /// SNR (dB) of decoded frames against the deterministic source they came from,
 /// compensating the Opus lookahead. Frames are judged independently, skipping the
 /// first `warmup` frames after (re)start and any frame whose predecessor is missing.
-fn snr_db(frames: &[AudioFrame], warmup: usize) -> f64 {
+/// Pass real frames only (see [`real_frames`]): concealment is not a copy of the source.
+/// Fails if fewer than `min_scored` frames remain: a few good frames prove nothing about the rest.
+fn snr_db(frames: &[AudioFrame], warmup: usize, min_scored: usize) -> f64 {
     let lookahead = AudioEncoder::new(cfg()).unwrap().lookahead_samples() as u64;
     let (mut sig, mut err, mut n) = (0f64, 0f64, 0u64);
     let mut run = 0usize;
+    let mut scored = 0usize;
     for (k, f) in frames.iter().enumerate() {
         let contiguous = k > 0 && f.sequence == frames[k - 1].sequence + 1;
         run = if contiguous { run + 1 } else { 0 };
         if run < warmup {
             continue;
         }
+        scored += 1;
         let spf = f.samples_per_channel();
         for i in 0..spf {
             let pos = f.start_sample + i as u64;
@@ -233,7 +237,19 @@ fn snr_db(frames: &[AudioFrame], warmup: usize) -> f64 {
         }
     }
     assert!(n > 0, "nothing to compare");
+    assert!(scored >= min_scored, "only {scored} frames scored");
     10.0 * (sig / err.max(1e-9)).log10()
+}
+
+/// The frames decoded from received packets. A viewer that falls behind skips objects before its
+/// queue sees them (documented transport behaviour) and the receiver conceals the gap; those
+/// synthetic frames say nothing about whether the received audio is intact.
+fn real_frames(audio: &[ReceivedAudio]) -> Vec<AudioFrame> {
+    audio
+        .iter()
+        .filter(|r| !r.concealed)
+        .map(|r| r.frame.clone())
+        .collect()
 }
 
 async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
@@ -265,7 +281,7 @@ async fn a_subscriber_receives_and_decodes_the_stream_with_continuous_metadata()
     assert_metadata(&frames, 960);
     let s = a.rx.stats();
     assert_eq!((s.out_of_order, s.decode_errors), (0, 0));
-    let snr = snr_db(&frames, 4);
+    let snr = snr_db(&frames, 4, 60);
     println!(
         "single subscriber: {} frames, {} skipped, {} bytes on the wire, SNR {snr:.1} dB",
         frames.len(),
@@ -286,8 +302,8 @@ async fn three_subscribers_share_the_stream_and_a_slow_one_sheds_without_blockin
     live.go();
 
     let fast = |mut s: Sub| async move {
-        let (frames, end) = s.drain().await;
-        (s, frames, end)
+        let (audio, end) = s.drain_audio().await;
+        (s, audio, end)
     };
     let slow = async move {
         let first = c.rx.next_audio().await.unwrap().expect("first frame");
@@ -296,7 +312,7 @@ async fn three_subscribers_share_the_stream_and_a_slow_one_sheds_without_blockin
         out.insert(0, first);
         (c, out, end)
     };
-    let ((a, a_frames, a_end), (b, b_frames, b_end), (c, c_out, c_end)) =
+    let ((a, a_out, a_end), (b, b_out, b_end), (c, c_out, c_end)) =
         tokio::join!(fast(a), fast(b), slow);
     let published = (&mut live.task).await.unwrap().unwrap();
 
@@ -304,7 +320,8 @@ async fn three_subscribers_share_the_stream_and_a_slow_one_sheds_without_blockin
         published.frames_published, 700,
         "the publisher was never held back"
     );
-    for (name, s, frames, end) in [("A", &a, &a_frames, &a_end), ("B", &b, &b_frames, &b_end)] {
+    for (name, s, out, end) in [("A", &a, &a_out, &a_end), ("B", &b, &b_out, &b_end)] {
+        let frames: &Vec<AudioFrame> = &out.iter().map(|r| r.frame.clone()).collect();
         assert!(end.is_ok(), "{name}: {end:?}");
         assert!(frames.len() >= 650, "{name} got {}", frames.len());
         assert_metadata(frames, 240);
@@ -314,7 +331,15 @@ async fn three_subscribers_share_the_stream_and_a_slow_one_sheds_without_blockin
             "{name} shed nothing"
         );
         assert_eq!(s.rx.stats().out_of_order, 0);
-        assert!(snr_db(frames, 4) > 20.0, "{name}");
+        let real = real_frames(out);
+        assert!(real.len() >= 600, "{name} received only {}", real.len());
+        let snr = snr_db(&real, 4, 300);
+        assert!(
+            snr > 20.0,
+            "{name}: {snr:.1} dB over {} received frames, {:?}",
+            real.len(),
+            s.rx.stats()
+        );
     }
     // The slow one shed old objects (bounded queue), stayed ordered, its gaps are
     // visible, and it concealed only a bounded span of each - no synthetic backlog.
@@ -466,7 +491,10 @@ async fn one_missing_packet_is_concealed_and_the_next_real_packet_decodes() {
         .expect("the packet after the gap");
     assert!(!after.concealed && after.frame.samples.len() == 960 * CH as usize);
     let frames: Vec<AudioFrame> = out.iter().map(|r| r.frame.clone()).collect();
-    assert!(snr_db(&frames, 5) > 20.0, "quality recovers after the gap");
+    assert!(
+        snr_db(&frames, 5, 1) > 20.0,
+        "quality recovers after the gap"
+    );
     // Concealed frames are not network objects.
     assert_eq!(
         s.received as usize,
@@ -669,13 +697,19 @@ async fn delivery_timing_never_touches_the_audio_clock() {
     let mut a = subscribe(&live).await;
     live.go();
 
-    let mut frames: Vec<AudioFrame> = vec![];
+    let mut audio: Vec<ReceivedAudio> = vec![];
     let mut arrivals = vec![];
-    while let Some(f) = a.next().await.unwrap() {
+    while let Some(r) = tokio::time::timeout(Duration::from_secs(20), a.rx.next_audio())
+        .await
+        .expect("timed out waiting for audio")
+        .unwrap()
+    {
         arrivals.push(std::time::Instant::now());
-        frames.push(f);
+        audio.push(r);
     }
-    assert!(frames.len() >= 60, "received {}", frames.len());
+    let frames: Vec<AudioFrame> = audio.iter().map(|r| r.frame.clone()).collect();
+    let received = real_frames(&audio).len();
+    assert!(received >= 60, "received {received}");
     for f in &frames {
         assert_eq!(
             (f.sample_rate, f.channels, f.samples_per_channel()),
@@ -722,6 +756,9 @@ async fn delivery_timing_never_touches_the_audio_clock() {
         spread >= Duration::from_millis(3),
         "arrival jitter was only {spread:?}"
     );
-    assert!(snr_db(&frames, 4) > 25.0, "the audio itself is intact");
+    assert!(
+        snr_db(&real_frames(&audio), 4, 30) > 25.0,
+        "the audio itself is intact"
+    );
     live.stop();
 }

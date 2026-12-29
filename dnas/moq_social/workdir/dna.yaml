@@ -1,0 +1,15 @@
+---
+manifest_version: "0"
+name: moq_social
+integrity:
+  network_seed: ~
+  properties: ~
+  zomes:
+    - name: moq_social_integrity
+      path: ../target/wasm32-unknown-unknown/release/moq_social_integrity.wasm
+coordinator:
+  zomes:
+    - name: moq_social_coordinator
+      path: ../target/wasm32-unknown-unknown/release/moq_social_coordinator.wasm
+      dependencies:
+        - name: moq_social_integrity

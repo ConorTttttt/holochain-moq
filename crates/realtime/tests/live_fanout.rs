@@ -2,14 +2,18 @@
 //! history policy of `MoqLivePublication` (latest object only; slow
 //! subscribers skip, never queue). Real QUIC/TLS/MoQ throughout.
 
+#[path = "support/impaired_path.rs"]
+mod impaired_path;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use holochain_moq_protocol::TransportIdentity;
 use holochain_moq_realtime::{
     certs, publish_frames, transport::Subscription, FrameSource, GeneratedFrame, LiveStats,
     MoqLivePublication, MoqSubscribeNode, MoqSubscription, SequenceReport, SubscribeTransport,
-    SyntheticFrameSource, SUBSCRIPTION_QUEUE_CAPACITY,
+    SyntheticFrameSource, SUBSCRIPTION_QUEUE_CAPACITY, SUBSCRIPTION_QUEUE_MAX_BYTES,
 };
+use impaired_path::{ImpairedUdpProxy, ImpairmentConfig};
 use std::{
     net::SocketAddr,
     sync::{
@@ -134,7 +138,11 @@ struct Sub {
 }
 
 async fn subscribe(src: &Source) -> Sub {
-    let url = url::Url::parse(&format!("https://{}", src.addr)).unwrap();
+    subscribe_at(src, src.addr).await
+}
+
+async fn subscribe_at(src: &Source, address: SocketAddr) -> Sub {
+    let url = url::Url::parse(&format!("https://{address}")).unwrap();
     let mut node = MoqSubscribeNode::new_with_pinned_identity(url, "alice", src.identity).unwrap();
     node.connect().await.unwrap();
     let sub = node.subscribe("generated").await.unwrap();
@@ -514,11 +522,38 @@ async fn dropping_subscriptions_is_harmless_in_any_state_and_any_order() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_queue_stale() {
+    if std::env::var_os("MOQ_FANOUT_TRACE").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                "moq_transport::session::subscribed=trace,moq_transport::session::subscriber=trace",
+            )
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .try_init();
+    }
     // ~2000 frames at 2 ms against ~40 reads: the slow subscriber's
     // 256-object queue overflows many times over.
     let mut src = Source::start("sustained-slow", 2, None).await;
     let mut fast = subscribe(&src).await;
-    let mut slow = subscribe(&src).await;
+    // Keep the original workload as the default and the fast viewer direct.
+    let path = if std::env::var_os("MOQ_FANOUT_IMPAIRED").is_some() {
+        Some(
+            ImpairedUdpProxy::start(
+                src.addr,
+                ImpairmentConfig {
+                    latency: Duration::from_millis(10),
+                    loss_every: Some(100),
+                    downstream_bits_per_second: Some(4_000_000.0),
+                    max_queued_packets: 64,
+                    ..Default::default()
+                },
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let mut slow = subscribe_at(&src, path.as_ref().map_or(src.addr, |relay| relay.addr)).await;
 
     let (fast_stop, mut fast_stop_rx) = oneshot::channel::<()>();
     let fast_task = tokio::spawn(async move {
@@ -537,8 +572,26 @@ async fn a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_q
     let mut slow_seqs = vec![];
     let end = tokio::time::Instant::now() + Duration::from_secs(4);
     while tokio::time::Instant::now() < end {
-        let seq = slow.next_seq().await;
+        let frame = slow.frame().await.unwrap().expect("track ended");
+        let seq = frame.sequence;
         let generated_now = src.generated.load(Ordering::SeqCst);
+        let age_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            .saturating_sub(u128::from(frame.timestamp_ms));
+        let slow_stats = slow.sub.stats();
+        let publication = src.stats.snapshot();
+        eprintln!(
+            "slow seq={seq} generated={generated_now} published={} age_ms={age_ms} queue_depth={} queue_bytes={} received={} received_bytes={} dropped={} stale_dropped={}",
+            publication.objects_published,
+            slow_stats.queue_depth,
+            slow.sub.queue_bytes(),
+            slow_stats.objects_received,
+            slow_stats.bytes_received,
+            slow_stats.objects_dropped_overflow,
+            slow.sub.stale_dropped(),
+        );
         assert!(
             generated_now - seq <= SUBSCRIPTION_QUEUE_CAPACITY as u64 + 100,
             "slow subscriber received seq {seq} when {generated_now} had been generated: \
@@ -554,6 +607,9 @@ async fn a_persistently_slow_subscriber_stays_bounded_and_is_never_more_than_a_q
     );
     let _ = fast_stop.send(());
     let (fast, fast_seqs) = fast_task.await.unwrap();
+    if let Some(path) = path {
+        assert!(path.stats().packets_dropped_loss > 0);
+    }
 
     let fast_report = SequenceReport::of(&fast_seqs);
     let slow_report = SequenceReport::of(&slow_seqs);
@@ -671,5 +727,143 @@ async fn finish_does_not_return_until_the_drain_has_actually_completed() {
         src.stats.session_count(),
         0,
         "sessions already closed when finish() returned"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_subscriber_clean_finish_after_stale_evictions_drains_and_conserves_accounting() {
+    let mut src = Source::start("slow-clean-finish", 5, None).await;
+    let mut slow = subscribe(&src).await;
+
+    // Activate live age-eviction with an initial read, then read slowly for ~1.5s
+    // so age-based evictions occur well below the 256-object count cap (200 Hz -> ~100 objs/500ms).
+    let mut delivered = vec![slow.next_seq().await];
+    let end = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let seq = slow.next_seq().await;
+        assert!(slow.sub.stats().queue_depth <= SUBSCRIPTION_QUEUE_CAPACITY);
+        assert!(slow.sub.queue_bytes() <= SUBSCRIPTION_QUEUE_MAX_BYTES);
+        delivered.push(seq);
+    }
+    assert!(
+        slow.sub.stale_dropped() > 0,
+        "expected age-based evictions below count cap, got stale={} total_dropped={}",
+        slow.sub.stale_dropped(),
+        slow.sub.overflow_dropped()
+    );
+
+    // Publisher finishes cleanly; slow subscriber drains remaining tail and sees Ok(None).
+    src.stop();
+    let (tail, outcome) = slow.drain().await;
+    assert_eq!(
+        outcome,
+        Ok(()),
+        "clean finish must remain Ok(None) after stale evictions"
+    );
+    delivered.extend(tail);
+    let report = SequenceReport::of(&delivered);
+    assert!(
+        report.monotonic && report.duplicates == 0,
+        "delivered frames must remain strictly monotonic: {report:?}"
+    );
+
+    let stats = slow.sub.stats();
+    assert_eq!(stats.queue_depth, 0);
+    assert_eq!(slow.sub.queue_bytes(), 0);
+    assert!(slow.sub.stale_dropped() <= stats.objects_dropped_overflow);
+    assert_eq!(
+        stats.objects_received,
+        delivered.len() as u64 + stats.objects_dropped_overflow,
+        "transport conservation: received == delivered + dropped + depth(0)"
+    );
+    drop(slow);
+    wait_for_zero_sessions(&src.stats).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn impaired_slow_subscriber_stays_bounded_and_preserves_fast_peer_and_accounting() {
+    // Realistic high-rate media cadence (10 ms = 100 fps) over a lossy/paced/delayed
+    // path while pinned moq-transport 0.16.2 keeps sequential subgroup reads (avoiding
+    // ServeError::Cancel session teardowns).
+    let mut src = Source::start("impaired-slow", 10, None).await;
+    let proxy = ImpairedUdpProxy::start(
+        src.addr,
+        ImpairmentConfig {
+            latency: Duration::from_millis(10),
+            loss_every: Some(50), // 2% deterministic downstream loss
+            downstream_bits_per_second: Some(4_000_000.0),
+            max_queued_packets: 64,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let mut fast = subscribe(&src).await;
+    let mut slow = subscribe_at(&src, proxy.addr).await;
+
+    let (fast_stop, mut fast_stop_rx) = oneshot::channel::<()>();
+    let fast_task = tokio::spawn(async move {
+        let mut seqs = vec![];
+        loop {
+            tokio::select! {
+                _ = &mut fast_stop_rx => break,
+                seq = fast.next_seq() => seqs.push(seq),
+            }
+        }
+        (fast, seqs)
+    });
+
+    let mut slow_seqs = vec![];
+    let end = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < end {
+        let frame = slow.frame().await.unwrap().expect("track ended");
+        let generated_now = src.generated.load(Ordering::SeqCst);
+        assert!(
+            generated_now - frame.sequence <= SUBSCRIPTION_QUEUE_CAPACITY as u64 + 100,
+            "impaired slow subscriber received seq {} when {generated_now} had been generated",
+            frame.sequence
+        );
+        assert!(slow.sub.stats().queue_depth <= SUBSCRIPTION_QUEUE_CAPACITY);
+        assert!(slow.sub.queue_bytes() <= SUBSCRIPTION_QUEUE_MAX_BYTES);
+        slow_seqs.push(frame.sequence);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let _ = fast_stop.send(());
+    let (fast, fast_seqs) = fast_task.await.unwrap();
+    assert_eq!(fast.sub.overflow_dropped(), 0, "fast peer must not drop");
+    let fast_report = SequenceReport::of(&fast_seqs);
+    assert!(fast_report.monotonic && fast_report.duplicates == 0);
+
+    let proxy_stats = proxy.stats();
+    assert!(
+        proxy_stats.packets_dropped_loss > 0,
+        "impaired proxy must have dropped packets: {proxy_stats:?}"
+    );
+    assert!(proxy_stats.packets_forwarded_downstream > 0);
+
+    src.stop();
+    let (tail, outcome) = slow.drain().await;
+    if let Err(err) = &outcome {
+        // Under lossy/delayed QUIC with pinned moq-transport 0.16.2, a late subgroup
+        // or finish() timeout may surface as TransportLost; never an unclassified error.
+        assert!(
+            err.contains("connection to the publisher was lost"),
+            "unexpected non-transport error on impaired drain: {err}"
+        );
+    }
+    slow_seqs.extend(tail);
+    let slow_report = SequenceReport::of(&slow_seqs);
+    assert!(slow_report.monotonic && slow_report.duplicates == 0);
+    assert!(slow_report.skipped > 0);
+
+    let slow_stats = slow.sub.stats();
+    assert_eq!(slow_stats.queue_depth, 0);
+    assert_eq!(slow.sub.queue_bytes(), 0);
+    assert_eq!(
+        slow_stats.objects_received,
+        slow_seqs.len() as u64 + slow_stats.objects_dropped_overflow,
+        "impaired slow transport conservation must hold exactly"
     );
 }

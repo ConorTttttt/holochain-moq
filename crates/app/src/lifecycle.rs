@@ -96,6 +96,16 @@ pub struct OpSnapshot {
     pub terminal: Option<&'static str>,
     /// A stable classification when the operation ended abnormally.
     pub failure_kind: Option<&'static str>,
+    /// Monotonic timestamp (since operation start) when `share.finalisation_started` first fired.
+    pub finalisation_started: Option<Duration>,
+    /// Monotonic timestamp (since operation start) when `share.finalisation_completed` first fired.
+    pub finalisation_completed: Option<Duration>,
+    /// Monotonic duration of finalisation (`completed - started`), once both have occurred.
+    pub finalisation_duration: Option<Duration>,
+    /// How many times `share.finalisation_started` was recorded for this operation.
+    pub finalisation_attempts: u32,
+    /// True when finalisation was entered more than once for the same operation.
+    pub duplicate_finalisation: bool,
     pub events: Vec<LifecycleEvent>,
 }
 
@@ -134,6 +144,9 @@ struct Op {
     phase_since: Duration,
     terminal: Option<&'static str>,
     failure_kind: Option<&'static str>,
+    finalisation_started: Option<Duration>,
+    finalisation_completed: Option<Duration>,
+    finalisation_attempts: u32,
     events: VecDeque<LifecycleEvent>,
 }
 
@@ -204,6 +217,9 @@ impl Lifecycle {
                 phase_since: now,
                 terminal: None,
                 failure_kind: None,
+                finalisation_started: None,
+                finalisation_completed: None,
+                finalisation_attempts: 0,
                 events: VecDeque::new(),
             });
         }
@@ -236,6 +252,14 @@ impl Lifecycle {
                 at,
                 detail: detail.clone(),
             });
+            if name == "share.finalisation_started" {
+                o.finalisation_attempts = o.finalisation_attempts.saturating_add(1);
+                if o.finalisation_started.is_none() {
+                    o.finalisation_started = Some(at);
+                }
+            } else if name == "share.finalisation_completed" && o.finalisation_completed.is_none() {
+                o.finalisation_completed = Some(at);
+            }
             o.phase = name;
             o.phase_since = now;
             at
@@ -315,6 +339,10 @@ impl Lifecycle {
 }
 
 fn snap(o: &Op, now: Duration) -> OpSnapshot {
+    let finalisation_duration = match (o.finalisation_started, o.finalisation_completed) {
+        (Some(start), Some(end)) => Some(end.saturating_sub(start)),
+        _ => None,
+    };
     OpSnapshot {
         id: o.id.clone(),
         kind: o.kind,
@@ -324,6 +352,11 @@ fn snap(o: &Op, now: Duration) -> OpSnapshot {
         phase_age: now.saturating_sub(o.phase_since),
         terminal: o.terminal,
         failure_kind: o.failure_kind,
+        finalisation_started: o.finalisation_started,
+        finalisation_completed: o.finalisation_completed,
+        finalisation_duration,
+        finalisation_attempts: o.finalisation_attempts,
+        duplicate_finalisation: o.finalisation_attempts > 1,
         events: o.events.iter().cloned().collect(),
     }
 }
@@ -464,6 +497,30 @@ mod tests {
         assert!(line.contains("phase=watch.connect_started"), "{line}");
         assert!(line.contains("session=8dccdfb5"), "{line}");
         assert!(line.len() < 400, "{line}");
+    }
+
+    #[test]
+    fn finalisation_duration_and_duplicate_finalisation_are_measured_monotonically() {
+        let (lc, ms) = manual();
+        let op = lc.begin(OpKind::Share, "POST /api/share");
+        ms.store(10_000, Ordering::SeqCst);
+        lc.event(&op, "share.finalisation_started", None);
+        ms.store(10_420, Ordering::SeqCst);
+        lc.event(&op, "share.finalisation_completed", None);
+        let s = lc.snapshot(&op).unwrap();
+        assert_eq!(s.finalisation_started, Some(Duration::from_millis(10_000)));
+        assert_eq!(s.finalisation_completed, Some(Duration::from_millis(10_420)));
+        assert_eq!(s.finalisation_duration, Some(Duration::from_millis(420)));
+        assert_eq!(s.finalisation_attempts, 1);
+        assert!(!s.duplicate_finalisation);
+
+        // A second finalisation start on the same operation is flagged as duplicate.
+        ms.store(11_000, Ordering::SeqCst);
+        lc.event(&op, "share.finalisation_started", None);
+        let s2 = lc.snapshot(&op).unwrap();
+        assert_eq!(s2.finalisation_attempts, 2);
+        assert!(s2.duplicate_finalisation);
+        assert_eq!(s2.finalisation_duration, Some(Duration::from_millis(420)));
     }
 }
 

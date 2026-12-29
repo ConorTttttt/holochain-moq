@@ -5,70 +5,36 @@
 //! client would, using only the publisher's discovered (address, identity) - nothing
 //! here goes through `screenshare`'s `watch()`/`find_joinable_session` at all.
 
-use anyhow::Result;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ed25519_dalek::{Signer, SigningKey};
-use holochain_moq_protocol::{
-    signing_payload, AgentPubKeyB64, Challenge, SessionId, TransportIdentity,
-};
+//! The security boundary at the layer that actually enforces it (ported to Admission v2): no
+//! `screenshare`, no Holochain conductor, real QUIC/TLS/MoQT throughout. This is the "hostile
+//! client bypasses the normal path" proof: every viewer here talks straight to
+//! `MoqLivePublication` via `MoqSubscribeNode` (or, where a hostile proof must reach the publisher,
+//! a raw viewer), using only the publisher's discovered (address, identity) - nothing here goes
+//! through `screenshare`'s `watch()`/`find_joinable_session` at all.
+//!
+//! Every scenario of the v1 version of this file is kept; the ones whose v1 mechanics no longer
+//! exist (a viewer signing for a different session, a forged signature) are expressed against v2
+//! semantics. See the per-test notes where the expected outcome is v2-specific (a viewer that
+//! never presents a proof now meets the publisher's admission deadline: `0x4146`, retryable).
+
+mod support;
+
+use ed25519_dalek::Signer;
+use holochain_moq_protocol::{signing_payload, AgentPubKeyB64, Challenge, SessionId};
 use holochain_moq_realtime::{
     certs,
+    quic_transport::PreAdmissionLimits,
+    refusal_reason, retryable_admission_code,
     transport::{Publication, Subscription},
-    MoqLivePublication, MoqSubscribeNode, SubscribeTransport,
+    AccessPolicy, AdmissionIdentity, MoqLivePublication, RefusalReason,
 };
 use std::{sync::Arc, time::Duration};
+use support::{identity as signer, keypair, refusal_of, try_join, wait_until, T};
 use tokio::time::timeout;
 
-const T: Duration = Duration::from_secs(20);
-const AGENT_PREFIX: [u8; 3] = [0x84, 0x20, 0x24];
-
-/// Session-guard decrement happens on the *server's* per-session task ending, which
-/// is not guaranteed to have already happened just because a *client's* `try_join`
-/// future has resolved (the two sides tear down independently) - so
-/// `stats().session_count()` settling is polled, not asserted instantaneously. Same
-/// pattern as `live_fanout.rs`'s `wait_until`.
-async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !cond() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-}
-
-/// A real Ed25519 keypair and the `AgentPubKeyB64` Holochain would print for it -
-/// built by hand from the documented wire format (`holochain_moq_protocol::admission`'s
-/// module docs), since there is no conductor here to mint one.
-fn keypair(seed: u8) -> (SigningKey, AgentPubKeyB64) {
-    let signing = SigningKey::from_bytes(&[seed; 32]);
-    let mut raw = Vec::with_capacity(39);
-    raw.extend_from_slice(&AGENT_PREFIX);
-    raw.extend_from_slice(signing.verifying_key().as_bytes());
-    raw.extend_from_slice(&[0; 4]);
-    (signing, format!("u{}", URL_SAFE_NO_PAD.encode(raw)))
-}
-
-/// A real `AdmissionSigner`, signing exactly the bytes `holochain_moq_protocol`
-/// documents - what a real Holochain-agent-key-backed viewer would produce.
-fn signer(signing: SigningKey, agent: AgentPubKeyB64) -> holochain_moq_realtime::AdmissionSigner {
-    Arc::new(move |session_id: SessionId, challenge: Challenge| {
-        let (signing, agent) = (signing.clone(), agent.clone());
-        Box::pin(async move {
-            let key = signing.verifying_key();
-            let payload = signing_payload(session_id, &challenge, &key);
-            let sig = signing.sign(&payload).to_bytes();
-            Ok((agent, sig))
-        })
-    })
-}
-
-struct Server {
-    _dir: std::path::PathBuf,
-    publication: MoqLivePublication,
-    addr: std::net::SocketAddr,
-    identity: TransportIdentity,
-}
+/// Server wrapper with a SHORT admission deadline (1.5 s): a viewer that never presents a proof is
+/// closed at that deadline, and these tests would otherwise each wait the production 5 s.
+type Server = support::Server;
 
 fn bind_private(
     label: &str,
@@ -76,49 +42,16 @@ fn bind_private(
     self_agent: &AgentPubKeyB64,
     allowed: Vec<AgentPubKeyB64>,
 ) -> Server {
-    let dir = std::env::temp_dir().join(format!(
-        "moq-admission-{label}-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&dir).unwrap();
-    let publication = MoqLivePublication::bind_with_access_control(
-        "127.0.0.1:0".parse().unwrap(),
-        &cert,
-        &key,
-        "alice",
-        "t",
-        Default::default(),
+    support::bind_private_with(
+        label,
         session_id,
-        self_agent.clone(),
-        Arc::new(move || Some(allowed.clone())),
+        self_agent,
+        allowed,
+        PreAdmissionLimits {
+            admission_deadline: Duration::from_millis(1500),
+            ..PreAdmissionLimits::default()
+        },
     )
-    .unwrap();
-    let addr = publication.local_addr();
-    Server {
-        _dir: dir,
-        publication,
-        addr,
-        identity,
-    }
-}
-
-/// Connect and subscribe, with an optional admission signer (mirroring exactly what a
-/// hostile client bypassing `screenshare` could do: dial the publisher directly, with
-/// or without a proof).
-async fn try_join(
-    addr: std::net::SocketAddr,
-    identity: TransportIdentity,
-    session_id: SessionId,
-    signer: Option<holochain_moq_realtime::AdmissionSigner>,
-) -> Result<holochain_moq_realtime::MoqSubscription> {
-    let url = url::Url::parse(&format!("https://{addr}")).unwrap();
-    let mut node = MoqSubscribeNode::new_with_pinned_identity(url, "alice", identity)?;
-    if let Some(sign) = signer {
-        node = node.with_admission_proof(session_id, sign);
-    }
-    node.connect().await?;
-    node.subscribe("t").await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -303,17 +236,6 @@ async fn a_public_session_is_unaffected_and_needs_no_proof() {
 
 use holochain_moq_realtime::{is_admission_refused, is_transport_lost};
 
-/// What a viewer's `recv` yields for a join that ends without media.
-async fn refusal_of(joined: Result<holochain_moq_realtime::MoqSubscription>) -> anyhow::Error {
-    match joined {
-        Err(e) => e,
-        Ok(mut sub) => match timeout(Duration::from_secs(10), sub.recv()).await {
-            Ok(Err(e)) => e,
-            other => panic!("expected the join to end in an error, got {other:?}"),
-        },
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_viewer_learns_it_was_refused_not_that_the_transport_was_lost() {
     let session_id = SessionId(uuid::Uuid::new_v4());
@@ -353,12 +275,20 @@ async fn a_viewer_with_no_proof_or_a_bad_proof_is_refused_definitively_too() {
         vec![bob_agent.clone()],
     );
 
-    // No proof at all (a hostile client bypassing every application layer).
+    // No proof at all (a hostile client bypassing every application layer). v2: nothing marks
+    // this viewer as refused except the publisher's admission deadline, which closes with the
+    // RETRYABLE code `0x4146 hm-admission/deadline` (v1 closed it `0x4144` after its own timeout).
+    // The invariant that matters is unchanged: it is closed and receives zero media.
     let none = timeout(T, try_join(server.addr, server.identity, session_id, None))
         .await
         .expect("hung");
     let err = refusal_of(none).await;
-    assert!(is_admission_refused(&err), "no-proof: {err:#}");
+    assert_eq!(
+        retryable_admission_code(&err),
+        Some(0x4146),
+        "no-proof: {err:#}"
+    );
+    assert!(!is_admission_refused(&err), "no-proof: {err:#}");
 
     // Bob's genuine key, but the proof is bound to a DIFFERENT session id (replay).
     let other_session = SessionId(uuid::Uuid::new_v4());
@@ -417,4 +347,311 @@ async fn an_admitted_viewer_whose_publisher_dies_sees_transport_lost_not_a_refus
         !is_admission_refused(&err),
         "an ordinary loss must never be reported as a refusal: {err:#}"
     );
+}
+
+#[tokio::test]
+async fn empty_allowlist_denies_all_non_publisher_viewers_with_zero_media_objects() {
+    let (pub_key, pub_agent) = keypair(10);
+    let (viewer_key, viewer_agent) = keypair(11);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+
+    // Empty allowlist: private session where ONLY the publisher itself is allowed.
+    let mut srv = bind_private("empty-allowlist", session_id, &pub_agent, vec![]);
+    let addr = srv.addr;
+    let identity = srv.identity;
+
+    let send_task = tokio::spawn(async move {
+        for i in 0..40u64 {
+            let _ = srv
+                .publication
+                .send(bytes::Bytes::from(format!("secret-{i}")))
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        srv
+    });
+
+    // External viewer with a valid Ed25519 proof for its own identity is refused with 0 objects.
+    let joined = try_join(
+        addr,
+        identity,
+        session_id,
+        Some(signer(viewer_key, viewer_agent)),
+    )
+    .await;
+    let err = refusal_of(joined).await;
+    assert!(
+        is_admission_refused(&err),
+        "empty allowlist must refuse non-publisher definitively: {err:#}"
+    );
+
+    // Publisher itself is still admitted.
+    let mut self_sub = try_join(addr, identity, session_id, Some(signer(pub_key, pub_agent)))
+        .await
+        .expect("publisher itself must still be admitted on empty allowlist");
+    let first = timeout(T, self_sub.recv())
+        .await
+        .expect("timed out")
+        .expect("recv failed")
+        .expect("expected object");
+    assert!(first.starts_with(b"secret-"));
+    drop(self_sub);
+
+    let srv = send_task.await.unwrap();
+    srv.publication.finish(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn forged_identity_and_revoked_allowlist_on_reconnect_deliver_zero_objects() {
+    let (_pub_key, pub_agent) = keypair(20);
+    let (bob_key, bob_agent) = keypair(21);
+    let (mallory_key, _mallory_agent) = keypair(22);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+
+    let server = bind_private("revoke", session_id, &pub_agent, vec![bob_agent.clone()]);
+    let (addr, identity, access) = (server.addr, server.identity, server.access.clone());
+    let mut publication = server.publication;
+
+    let send_task = tokio::spawn(async move {
+        for i in 0..80u64 {
+            let _ = publication
+                .send(bytes::Bytes::from(format!("frame-{i}")))
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        publication
+    });
+
+    // 1. Forged identity: Mallory signs with her own key while claiming Bob's allowed agent ID.
+    //    (a) The library viewer refuses to even send such a proof (self-verification): terminal,
+    //        local, nothing sent.
+    let forged_signer: holochain_moq_realtime::AdmissionSigner = {
+        let mallory_key = mallory_key.clone();
+        let claimed_bob = bob_agent.clone();
+        let bob_vk = bob_key.verifying_key();
+        Arc::new(move |sid: SessionId, challenge: Challenge| {
+            let (mk, claimed) = (mallory_key.clone(), claimed_bob.clone());
+            Box::pin(async move {
+                let payload = signing_payload(sid, &challenge, &bob_vk);
+                let sig = mk.sign(&payload).to_bytes();
+                Ok((claimed, sig))
+            })
+        })
+    };
+    let local_err = refusal_of(
+        try_join(
+            addr,
+            identity,
+            session_id,
+            Some(AdmissionIdentity::new(bob_agent.clone(), forged_signer)),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        holochain_moq_realtime::admission_setup_error(&local_err),
+        Some(holochain_moq_realtime::AdmissionSetupError::SelfVerifyFailed),
+        "{local_err:#}"
+    );
+    //    (b) A RAW hostile viewer that bypasses the library and sends the forged proof anyway is
+    //        refused definitively by the publisher.
+    let mut raw = support::RawViewer::connect(&format!("https://{addr}"), identity)
+        .await
+        .unwrap();
+    let forged = support::build_proof(
+        &bob_agent,
+        &bob_key.verifying_key(),
+        &mallory_key,
+        session_id,
+        &identity,
+        raw.pinned.binding().exporter(),
+    );
+    raw.send_control(forged);
+    raw.announce_control();
+    let closed = raw
+        .closed_within(T)
+        .await
+        .expect("forged proof not refused");
+    assert_eq!(
+        closed,
+        (0x4144, "hm-admission/invalid-proof".to_string()),
+        "forged identity claim must be refused definitively"
+    );
+    drop(raw);
+
+    // 2. Bob connects while allowed -> receives media.
+    let mut bob_sub = try_join(
+        addr,
+        identity,
+        session_id,
+        Some(signer(bob_key.clone(), bob_agent.clone())),
+    )
+    .await
+    .expect("bob must be admitted while on allowlist");
+    let obj = timeout(T, bob_sub.recv())
+        .await
+        .expect("timed out")
+        .expect("recv failed")
+        .expect("expected object");
+    assert!(obj.starts_with(b"frame-"));
+    drop(bob_sub);
+
+    // 3. Revoke Bob from allowlist -> reconnect attempt with fresh valid proof is refused with 0 objects.
+    access.set_policy(AccessPolicy::private([]));
+    let revoked_err =
+        refusal_of(try_join(addr, identity, session_id, Some(signer(bob_key, bob_agent))).await)
+            .await;
+    assert!(
+        is_admission_refused(&revoked_err),
+        "revoked viewer must be refused on reconnect: {revoked_err:#}"
+    );
+    assert_eq!(
+        refusal_reason(&revoked_err),
+        Some(RefusalReason::NotAllowed)
+    );
+
+    let publication = send_task.await.unwrap();
+    publication.finish(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn multi_subscriber_isolation_allowed_viewer_unaffected_by_rejected_attackers() {
+    let (_pub_key, pub_agent) = keypair(30);
+    let (alice_key, alice_agent) = keypair(31);
+    let (eve_key, eve_agent) = keypair(32);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+
+    let mut srv = bind_private(
+        "isolation",
+        session_id,
+        &pub_agent,
+        vec![alice_agent.clone()],
+    );
+    let addr = srv.addr;
+    let identity = srv.identity;
+
+    let send_task = tokio::spawn(async move {
+        for i in 0..80u64 {
+            let _ = srv
+                .publication
+                .send(bytes::Bytes::from(format!("media-{i}")))
+                .await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        srv
+    });
+
+    // Allowed subscriber Alice starts receiving.
+    let mut alice_sub = try_join(
+        addr,
+        identity,
+        session_id,
+        Some(signer(alice_key, alice_agent)),
+    )
+    .await
+    .expect("alice must be admitted");
+    let first = timeout(T, alice_sub.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(first.starts_with(b"media-"));
+
+    // Concurrent unauthorised attackers (wrong agent + no proof) are rejected with 0 objects.
+    let (eve_res, anon_res) = tokio::join!(
+        refusal_of(try_join(addr, identity, session_id, Some(signer(eve_key, eve_agent))).await),
+        refusal_of(try_join(addr, identity, session_id, None).await),
+    );
+    assert!(is_admission_refused(&eve_res));
+    // The anonymous viewer never presents a proof: closed at the deadline (retryable, 0x4146).
+    assert_eq!(retryable_admission_code(&anon_res), Some(0x4146));
+
+    // Alice continues receiving uninterrupted media objects.
+    let mut received = 0usize;
+    while received < 5 {
+        if let Some(obj) = timeout(T, alice_sub.recv()).await.unwrap().unwrap() {
+            assert!(obj.starts_with(b"media-"));
+            received += 1;
+        } else {
+            break;
+        }
+    }
+    assert!(
+        received >= 5,
+        "allowed subscriber must continue uninterrupted"
+    );
+    drop(alice_sub);
+
+    let srv = send_task.await.unwrap();
+    srv.publication.finish(Duration::from_millis(50)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_admitted_subscriber_cannot_bypass_revocation_on_reconnect() {
+    let (_pub_key, pub_agent) = keypair(40);
+    let (bob_key, bob_agent) = keypair(41);
+    let session_id = SessionId(uuid::Uuid::new_v4());
+
+    let server = bind_private(
+        "slow-revoke",
+        session_id,
+        &pub_agent,
+        vec![bob_agent.clone()],
+    );
+    let (addr, identity, access) = (server.addr, server.identity, server.access.clone());
+    let mut publication = server.publication;
+
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let send_task = tokio::spawn(async move {
+        let mut i = 0u64;
+        let mut ticker = tokio::time::interval(Duration::from_millis(5));
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = ticker.tick() => {
+                    let _ = publication
+                        .send(bytes::Bytes::from(format!("private-frame-{i}")))
+                        .await;
+                    i += 1;
+                }
+            }
+        }
+        publication
+    });
+
+    // Bob connects while allowed and reads slowly enough to trigger stale-age eviction.
+    let mut bob_sub = try_join(
+        addr,
+        identity,
+        session_id,
+        Some(signer(bob_key.clone(), bob_agent.clone())),
+    )
+    .await
+    .expect("bob must be admitted initially");
+    let first = timeout(T, bob_sub.recv()).await.unwrap().unwrap().unwrap();
+    assert!(first.starts_with(b"private-frame-"));
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let second = timeout(T, bob_sub.recv()).await.unwrap().unwrap().unwrap();
+    assert!(second.starts_with(b"private-frame-"));
+    assert!(
+        bob_sub.overflow_dropped() > 0,
+        "slow admitted subscriber should have shed stale backlog"
+    );
+
+    // Revoke Bob from allowlist and drop his old session.
+    access.set_policy(AccessPolicy::private([]));
+    drop(bob_sub);
+
+    // Any reconnect attempt by Bob must be refused with AdmissionRefused and 0 objects.
+    let revoked_err =
+        refusal_of(try_join(addr, identity, session_id, Some(signer(bob_key, bob_agent))).await)
+            .await;
+    assert!(
+        is_admission_refused(&revoked_err),
+        "revoked slow viewer must be refused on reconnect: {revoked_err:#}"
+    );
+
+    let _ = stop_tx.send(());
+    let publication = send_task.await.unwrap();
+    publication.finish(Duration::from_millis(50)).await;
 }

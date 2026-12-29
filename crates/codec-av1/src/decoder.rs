@@ -19,6 +19,19 @@ pub struct DecodedFrame {
     pub luma: Vec<u8>,
 }
 
+/// Decoded 8-bit planar YUV 4:2:0 (I420) picture for full-colour verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedI420Frame {
+    pub width: usize,
+    pub height: usize,
+    /// Luma plane (`width * height`).
+    pub y: Vec<u8>,
+    /// Cb chroma plane (`(width / 2) * (height / 2)`).
+    pub u: Vec<u8>,
+    /// Cr chroma plane (`(width / 2) * (height / 2)`).
+    pub v: Vec<u8>,
+}
+
 pub struct Decoder {
     ctx: Option<rav1d::include::dav1d::dav1d::Dav1dContext>,
     /// Set if the underlying decoder ever panicked on input: its state can no
@@ -178,6 +191,120 @@ impl Decoder {
                 width: w,
                 height: h,
                 luma,
+            });
+        }
+    }
+
+    /// Feed one access unit and return decoded 8-bit planar I420 frames (Y, U, V)
+    /// for full-colour verification. Leaves [`Decoder::decode`] (luma-only) unchanged.
+    pub fn decode_i420(&mut self, access_unit: &[u8]) -> Result<Vec<DecodedI420Frame>> {
+        if self.poisoned {
+            bail!("the AV1 decoder panicked earlier and is no longer usable");
+        }
+        validate_access_unit(access_unit)?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.decode_i420_inner(access_unit)
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                self.poisoned = true;
+                bail!("the AV1 decoder panicked on this input and is no longer usable")
+            }
+        }
+    }
+
+    fn decode_i420_inner(&mut self, access_unit: &[u8]) -> Result<Vec<DecodedI420Frame>> {
+        let ctx = self
+            .ctx
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("decoder closed"))?;
+        let mut data = Dav1dData::default();
+        // SAFETY: `data` is valid to write; the returned buffer has `len` bytes.
+        let buf = unsafe { dav1d::dav1d_data_create(NonNull::new(&mut data), access_unit.len()) };
+        if buf.is_null() {
+            bail!("dav1d_data_create failed");
+        }
+        // SAFETY: `buf` points to `access_unit.len()` writable bytes just allocated.
+        unsafe { std::ptr::copy_nonoverlapping(access_unit.as_ptr(), buf, access_unit.len()) };
+
+        let mut frames = vec![];
+        let mut result: Result<()> = Ok(());
+        while data.sz > 0 {
+            // SAFETY: `ctx` is an open context and `data` an initialised buffer.
+            let r = unsafe { dav1d::dav1d_send_data(Some(ctx.clone()), NonNull::new(&mut data)) };
+            if r.0 != 0 && r.0 != -11 {
+                result = Err(anyhow::anyhow!("dav1d_send_data failed: {}", r.0));
+                break;
+            }
+            if let Err(e) = self.drain_i420(&ctx, &mut frames) {
+                result = Err(e);
+                break;
+            }
+        }
+        if let Err(e) = self.drain_i420(&ctx, &mut frames) {
+            result = result.and(Err(e));
+        }
+        // SAFETY: `data` is initialised (possibly already consumed); unref is idempotent.
+        unsafe { dav1d::dav1d_data_unref(NonNull::new(&mut data)) };
+        result.map(|()| frames)
+    }
+
+    fn drain_i420(
+        &mut self,
+        ctx: &rav1d::include::dav1d::dav1d::Dav1dContext,
+        out: &mut Vec<DecodedI420Frame>,
+    ) -> Result<()> {
+        use rav1d::include::dav1d::headers::DAV1D_PIXEL_LAYOUT_I420;
+        loop {
+            let mut pic = Dav1dPicture::default();
+            // SAFETY: `ctx` is open; `pic` is a valid default-initialised picture.
+            let r = unsafe { dav1d::dav1d_get_picture(Some(ctx.clone()), NonNull::new(&mut pic)) };
+            if r.0 == -11 {
+                return Ok(());
+            }
+            if r.0 != 0 {
+                bail!("dav1d_get_picture failed: {}", r.0);
+            }
+            if pic.p.bpc != 8 {
+                unsafe { dav1d::dav1d_picture_unref(NonNull::new(&mut pic)) };
+                bail!(
+                    "expected 8-bit decoded picture for I420 output, got {} bpc",
+                    pic.p.bpc
+                );
+            }
+            if pic.p.layout != DAV1D_PIXEL_LAYOUT_I420 {
+                let layout = pic.p.layout;
+                unsafe { dav1d::dav1d_picture_unref(NonNull::new(&mut pic)) };
+                bail!("expected I420 pixel layout (1), got {layout}");
+            }
+            let (w, h) = (pic.p.w as usize, pic.p.h as usize);
+            let (cw, ch) = (w / 2, h / 2);
+            let y_stride = pic.stride[0];
+            let uv_stride = pic.stride[1];
+            let y_src = pic.data[0].expect("decoded picture has Y plane").as_ptr() as *const u8;
+            let u_src = pic.data[1].expect("decoded picture has U plane").as_ptr() as *const u8;
+            let v_src = pic.data[2].expect("decoded picture has V plane").as_ptr() as *const u8;
+
+            let mut y = Vec::with_capacity(w * h);
+            let mut u = Vec::with_capacity(cw * ch);
+            let mut v = Vec::with_capacity(cw * ch);
+            for row in 0..h {
+                let ptr = unsafe { y_src.offset(row as isize * y_stride) };
+                y.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, w) });
+            }
+            for row in 0..ch {
+                let u_ptr = unsafe { u_src.offset(row as isize * uv_stride) };
+                let v_ptr = unsafe { v_src.offset(row as isize * uv_stride) };
+                u.extend_from_slice(unsafe { std::slice::from_raw_parts(u_ptr, cw) });
+                v.extend_from_slice(unsafe { std::slice::from_raw_parts(v_ptr, cw) });
+            }
+            unsafe { dav1d::dav1d_picture_unref(NonNull::new(&mut pic)) };
+            out.push(DecodedI420Frame {
+                width: w,
+                height: h,
+                y,
+                u,
+                v,
             });
         }
     }

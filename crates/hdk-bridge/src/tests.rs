@@ -747,3 +747,40 @@ async fn a_conductor_failure_signing_the_proof_is_a_typed_error_not_a_panic() {
         .unwrap_err();
     assert!(matches!(err, DirectoryError::BackendConnectionFailed(_)));
 }
+
+#[tokio::test]
+async fn a_signer_answering_as_another_agent_is_refused_without_putting_keys_in_the_error() {
+    // The scripted zome signs as agent 2 while this connection's own agent is agent 1.
+    let (signing, other) = signing_keypair(2);
+    let (_s, local) = signing_keypair(1);
+    let other_b64 = other.to_string();
+    let local_b64 = local.to_string();
+    let other_for_handler = other.clone();
+    let d = dir_as(
+        local,
+        Box::new(move |_f, payload| {
+            let input: SignAdmissionProofInput = payload.decode().unwrap();
+            let agent_b64 = other_for_handler.to_string();
+            let vk = agent_verifying_key(&agent_b64).unwrap();
+            let sig = signing
+                .sign(&signing_payload(input.session_id, &input.challenge, &vk))
+                .to_bytes();
+            Ok(ExternIO::encode(SignAdmissionProofOutput {
+                agent: agent_b64,
+                signature: sig,
+            })
+            .unwrap())
+        }),
+    );
+    let err = d
+        .sign_admission_proof(SessionId(uuid::Uuid::from_u128(1)), [1u8; 32])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DirectoryError::InvalidResponse { .. }));
+    for text in [err.to_string(), format!("{err:?}"), format!("{err:#}")] {
+        assert!(
+            !text.contains(&other_b64) && !text.contains(&local_b64),
+            "{text}"
+        );
+    }
+}

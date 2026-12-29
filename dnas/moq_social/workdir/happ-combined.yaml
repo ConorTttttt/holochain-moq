@@ -1,0 +1,27 @@
+---
+manifest_version: "0"
+name: holochain_moq
+description: Combined control-plane (moq_directory) and durable social-plane (moq_social) hApp
+roles:
+  - name: moq_directory
+    provisioning:
+      strategy: create
+      deferred: false
+    dna:
+      path: ../../../dna/workdir/moq_directory.dna
+      modifiers:
+        network_seed: ~
+        properties: ~
+      installed_hash: ~
+      clone_limit: 0
+  - name: moq_social
+    provisioning:
+      strategy: create
+      deferred: false
+    dna:
+      path: ./moq_social.dna
+      modifiers:
+        network_seed: ~
+        properties: ~
+      installed_hash: ~
+      clone_limit: 0
