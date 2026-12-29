@@ -197,6 +197,7 @@ impl WatchingState {
             WatchError::Discovery(_)
             | WatchError::SessionNotFound(_)
             | WatchError::SessionNotLive { .. }
+            | WatchError::NoLongerShared(_)
             | WatchError::Session(_) => None,
         }
     }
@@ -214,6 +215,7 @@ pub fn classify_watch_error(err: &WatchError) -> &'static str {
         WatchError::SessionExpired { .. } => "expired",
         WatchError::SessionNotLive { .. } => "ended",
         WatchError::SessionNotFound(_) => "not_found",
+        WatchError::NoLongerShared(_) => "no_longer_shared",
         WatchError::Discovery(NodeError::PeerNotFound(_) | NodeError::EndpointNotFound { .. }) => {
             "publisher_unavailable"
         }
@@ -2936,18 +2938,16 @@ mod tests {
         );
 
         // Kill the transport without ending the session record, then rebind at the same
-        // address under a fresh certificate - the same trigger
+        // address, as the same session, under a fresh certificate - the same trigger
         // `crates/screenshare`'s own reconnect test uses.
         let _ = stop_first.send(());
         first_task.await.unwrap().abort().await;
 
         let mut rebound = None;
         for _ in 0..200 {
-            match Sharer::bind(&{
-                let mut c = share_cfg("watch-reconnect-2");
-                c.bind = addr;
-                c
-            }) {
+            let mut cfg = share_cfg("watch-reconnect-2");
+            cfg.bind = addr;
+            match Sharer::bind_session(&cfg, session_id) {
                 Ok(s) => {
                     rebound = Some(s);
                     break;

@@ -28,6 +28,7 @@
 //! |---|---|
 //! | publisher finished the track | `Event::Completed`, state `Completed` - never reconnected |
 //! | transport/session failure (`TransportLost`) | reconnect, then `Event::Reconnected` |
+//! | the publisher offers another namespace (`NamespaceNotOffered`) | one more try with freshly discovered endpoints, then terminal `Err(Subscription)`, state `Failed` |
 //! | any other subscription error | terminal `Err(Subscription)`, state `Failed` |
 //! | caller called [`ReconnectingSubscriber::shutdown`] | state `ShutDown`, `next` -> `Err(ShutDown)`; nothing is reconnected |
 //! | all attempts failed | terminal `Err(Exhausted)`, state `Failed` |
@@ -39,9 +40,9 @@ use crate::{directory::PeerDirectory, error::NodeError, node::AdmissionProof, no
 use bytes::Bytes;
 use holochain_moq_protocol::{AgentPubKeyB64, Stream};
 use holochain_moq_realtime::{
-    is_admission_refused, is_transport_lost, quic_transport::SetupError, retryable_admission_code,
-    signer_budget_peek, signer_budget_wait, transport::Subscription, MoqSubscribeNode,
-    MoqSubscription, SubscriptionStats, TransportPath, ADMISSION_EXPIRED_CODE,
+    is_admission_refused, is_namespace_not_offered, is_transport_lost, quic_transport::SetupError,
+    retryable_admission_code, signer_budget_peek, signer_budget_wait, transport::Subscription,
+    MoqSubscribeNode, MoqSubscription, SubscriptionStats, TransportPath, ADMISSION_EXPIRED_CODE,
 };
 use std::{sync::Arc, time::Duration};
 use thiserror::Error;
@@ -184,6 +185,10 @@ pub const HEALTHY_SESSION: Duration = Duration::from_secs(10);
 /// Longest wait before redialling when only ONE path's signer window (its certificate, or the relay
 /// fallback share) is exhausted while the session still has budget: the direct path may be back.
 const PATH_BUDGET_RETRY: Duration = Duration::from_secs(15);
+
+/// Pause before the single retry after a publisher that offers another namespace: its newest
+/// endpoint advertisement may not have reached us yet.
+const NAMESPACE_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Limit for one connection attempt (admission check, discovery, direct dial, relay dial). Above the
 /// two dials it may contain (10 s connect and 5 s setup each); it stops a directory call that never
@@ -375,6 +380,8 @@ pub struct ReconnectingSubscriber<D: PeerDirectory> {
     /// `max_budget_wait`) or the subscriber fails. This makes `max_budget_wait` a real per-loss
     /// bound, and keeps an old deadline from failing a later, unrelated loss.
     loss_deadline: Option<tokio::time::Instant>,
+    /// The one retry for `NamespaceNotOffered` is used up; an object received clears it.
+    namespace_retried: bool,
     /// `Some` while waiting for the signer budget: additive, the main state stays `Reconnecting`.
     throttle: watch::Sender<Option<BudgetThrottle>>,
 }
@@ -479,6 +486,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             max_budget_wait: Duration::from_secs(90),
             resume_at: None,
             loss_deadline: None,
+            namespace_retried: false,
             throttle: watch::channel(None).0,
         };
         match this.establish().await {
@@ -580,6 +588,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                 Ok(Some(object)) => {
                     // The new session proved itself (signed, admitted, delivering): the loss is over.
                     self.loss_deadline = None;
+                    self.namespace_retried = false;
                     return Ok(Event::Object(object));
                 }
                 Ok(None) => {
@@ -626,6 +635,15 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
                     self.state
                         .send_replace(ConnectionState::Reconnecting { attempt: 1 });
                     return self.reconnect().await;
+                }
+                Err(e) if is_namespace_not_offered(&e) && !self.namespace_retried => {
+                    // Discovery may have given us an outdated endpoint: look it up once more.
+                    tracing::warn!("the publisher offers another namespace; trying once more");
+                    self.namespace_retried = true;
+                    self.session = None;
+                    self.state
+                        .send_replace(ConnectionState::Reconnecting { attempt: 1 });
+                    self.resume_at = Some(tokio::time::Instant::now() + NAMESPACE_RETRY_DELAY);
                 }
                 Err(e) => {
                     self.session = None;
@@ -1015,6 +1033,7 @@ mod tests {
             max_budget_wait: Duration::from_secs(90),
             resume_at: None,
             loss_deadline: None,
+            namespace_retried: false,
             throttle: watch::channel(None).0,
         };
         (sub, calls)

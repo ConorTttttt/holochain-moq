@@ -61,6 +61,7 @@ pub struct AppStateView {
 /// | `expired` | `SessionExpired` (14D) |
 /// | `ended` | `SessionNotLive` (the session was `Ended`, 14E, before it could be joined) |
 /// | `not_found` | `SessionNotFound` |
+/// | `no_longer_shared` | `NoLongerShared` (the publisher now offers another session) |
 /// | `publisher_unavailable` | `Discovery` (no usable endpoint or peer for the publisher) |
 /// | `connection_failed` | `Session` (the connection could not be (re-)established) |
 pub fn error_kind(err: &anyhow::Error) -> Option<&'static str> {
@@ -71,6 +72,7 @@ pub fn error_kind(err: &anyhow::Error) -> Option<&'static str> {
         W::SessionExpired { .. } => "expired",
         W::SessionNotLive { .. } => "ended",
         W::SessionNotFound(_) => "not_found",
+        W::NoLongerShared(_) => "no_longer_shared",
         W::Discovery(NodeError::Directory(d)) if d.is_retryable() => "directory_unavailable",
         W::Discovery(_) => "publisher_unavailable",
         W::Session(_) => "connection_failed",
@@ -372,6 +374,10 @@ mod tests {
             Some("ended")
         );
         assert_eq!(kind(WatchError::SessionNotFound(id)), Some("not_found"));
+        assert_eq!(
+            kind(WatchError::NoLongerShared(id)),
+            Some("no_longer_shared")
+        );
         assert_eq!(
             kind(WatchError::Discovery(NodeError::PeerNotFound("x".into()))),
             Some("publisher_unavailable")

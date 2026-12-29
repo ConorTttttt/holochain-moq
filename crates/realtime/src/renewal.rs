@@ -48,7 +48,8 @@ use crate::quic_transport::SetupError;
 use crate::recovery::{KeyframeRequester, RecoveryError};
 use crate::stats::SubscriptionStats;
 use crate::subscribe::{
-    MoqKeyframeRequester, MoqSubscription, ReceiveLimitExceeded, TransportLost,
+    is_namespace_not_offered, MoqKeyframeRequester, MoqSubscription, NamespaceNotOffered,
+    ReceiveLimitExceeded, TransportLost,
 };
 use crate::transport::Subscription;
 use anyhow::Result;
@@ -180,6 +181,8 @@ enum Terminal {
     Setup(AdmissionSetupError),
     /// The publisher exceeded the viewer's receive limits (not retried).
     ReceiveLimit(&'static str),
+    /// The publisher announced another namespace (not a transport loss).
+    NamespaceNotOffered,
     /// The current connection ended cleanly (the publisher finished the track).
     CleanEnd,
     Other(String),
@@ -208,6 +211,8 @@ impl Terminal {
             .find_map(|c| c.downcast_ref::<ReceiveLimitExceeded>())
         {
             Terminal::ReceiveLimit(l.what)
+        } else if is_namespace_not_offered(e) {
+            Terminal::NamespaceNotOffered
         } else {
             Terminal::Other(format!("{e:#}"))
         }
@@ -223,6 +228,7 @@ impl Terminal {
             Terminal::Cancelled => anyhow::Error::new(SetupError::Cancelled),
             Terminal::Setup(e) => anyhow::Error::new(*e),
             Terminal::ReceiveLimit(what) => anyhow::Error::new(ReceiveLimitExceeded { what }),
+            Terminal::NamespaceNotOffered => anyhow::Error::new(NamespaceNotOffered),
             Terminal::CleanEnd => anyhow::anyhow!("the subscription ended cleanly"),
             Terminal::Other(m) => anyhow::Error::new(TransportLost(m.clone())),
         }
