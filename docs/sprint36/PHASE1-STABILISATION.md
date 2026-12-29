@@ -53,7 +53,8 @@ and `0x4144` is terminal.
 
 ## 3. Architectural decision: audio and video publication
 
-Status: **PROPOSED, needs owner approval. Not implemented.**
+Status: **Approved by the owner on 2026-12-29. Not implemented yet.** Two separate connections remain an option: see decision 2 in
+[OWNER-DECISIONS.md](OWNER-DECISIONS.md).
 
 Decision: one publication and one QUIC endpoint carry video on `Session.track` and audio on `<Session.track>.audio`, under a single
 admission. The options and interfaces are in
@@ -64,7 +65,7 @@ same expiry and revocation and halves the number of signatures.
 
 Compatibility: the DNA, the `Session` record, ALPN and packet framing stay as they are. Old viewers do not ask for the audio track.
 A new viewer on an old publisher gets no audio track, and the implementation must report that as "no audio" and keep the video:
-today a failed subscribe ends the session. The track name is a new wire convention, which is why approval is needed.
+today a failed subscribe ends the session. The track name is a new wire convention, which is why it needed approval.
 
 Conditions before implementation: settle how a viewer of A is kept from B (section 1); close the audio socket when the video ends
 even if audio keeps arriving (`audio_ws.rs` waits for an empty queue, unreachable today); share receive limits so that audio
