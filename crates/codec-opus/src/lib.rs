@@ -136,7 +136,8 @@ impl OpusConfig {
         self
     }
 
-    fn validate(&self) -> Result<(), OpusError> {
+    /// Does Opus support this sample rate and channel count?
+    pub fn validate(&self) -> Result<(), OpusError> {
         if ![8_000, 12_000, 16_000, 24_000, 48_000].contains(&self.sample_rate) {
             return Err(OpusError::UnsupportedSampleRate(self.sample_rate));
         }
