@@ -270,6 +270,10 @@ async fn main() -> Result<()> {
             // private one. The proof is re-signed fresh for every (re)connect attempt,
             // never cached.
             let directory = node.directory().clone();
+            directory
+                .prepare_signing()
+                .await
+                .context("creating the credential for joining private sessions")?;
             let agent = directory.local_agent();
             let sign: AdmissionSigner = Arc::new(move |session_id, challenge| {
                 let directory = directory.clone();

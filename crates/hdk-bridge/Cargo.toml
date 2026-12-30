@@ -10,9 +10,13 @@ holochain-moq-protocol = { workspace = true }
 holochain-moq-node = { workspace = true }
 
 holochain_client = "=0.9.3"
+holochain_conductor_api = "=0.7.3"
 holo_hash = "=0.7.3"
 holochain_zome_types = "=0.7.3"
 holochain_serialized_bytes = "0.0.57"
+# For the keys and secrets of our credentials; the versions holochain_client uses.
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+rand = "0.8"
 
 async-trait = { workspace = true }
 serde = { workspace = true }
@@ -22,6 +26,3 @@ tracing = { workspace = true }
 [dev-dependencies]
 uuid = { workspace = true }
 tokio = { workspace = true }
-# Test-only: a real Ed25519 keypair, to simulate the `sign_admission_proof` zome
-# function's real signing behaviour (see `tests.rs`) without a conductor.
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
