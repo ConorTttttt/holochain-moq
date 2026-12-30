@@ -35,6 +35,7 @@ pub async fn get_state<D: SessionDirectory + Send + Sync + 'static>(
     let mut view = AppStateView::from_app(&app)
         .with_watch_id(watch_id)
         .with_browser_telemetry(browser_telemetry.as_ref())
+        .with_watch_sound(handle.watch_sound_live())
         .with_diag(diag)
         .with_effective_config(if app.share_op().is_some() {
             handle.effective_stream_config()

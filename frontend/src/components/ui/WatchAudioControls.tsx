@@ -26,14 +26,17 @@ export const WatchAudioControls: React.FC<WatchAudioControlsProps> = ({
   state,
   isMuted,
   canUnmute,
+  available,
   volume,
   changeVolume,
   unmute,
   mute,
   retry,
 }) => {
-  const label = AUDIO_STATE_LABELS[state] ?? state;
-  const isRetryableError = state === 'temporarily_unavailable' || state === 'autoplay_suspended';
+  const label =
+    !available && isMuted ? 'No sound in this share' : AUDIO_STATE_LABELS[state] ?? state;
+  const isRetryableError =
+    available && (state === 'temporarily_unavailable' || state === 'autoplay_suspended');
 
   const handleClick = () => {
     if (isRetryableError) {

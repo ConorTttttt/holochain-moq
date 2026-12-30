@@ -182,6 +182,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             .active_queue()
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_audio_bridge(
         &self,
         watch_id: String,
@@ -191,6 +192,21 @@ impl<D: SessionDirectory + Send + Sync + 'static> AppHandle<D> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .bind_watch(watch_id, state);
+    }
+
+    pub(crate) fn bind_watch_sound(&self, watch_id: String, sound: crate::audio_queue::WatchSound) {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bind_sound(watch_id, sound);
+    }
+
+    /// Whether the watched share is sending sound now.
+    pub(crate) fn watch_sound_live(&self) -> bool {
+        self.audio_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_live()
     }
 
     pub(crate) fn clear_audio_bridge(&self) {
@@ -751,6 +767,7 @@ pub fn router_with_policy<D: SessionDirectory + Send + Sync + 'static>(
         .route("/api/sessions", get(watch::get_sessions::<D>))
         .route("/api/share", post(share::post_share::<D>))
         .route("/api/share/stop", post(share::post_share_stop::<D>))
+        .route("/api/share/sound", post(share::post_share_sound::<D>))
         .route("/api/watch", post(watch::post_watch::<D>))
         // Scoped to ONE watch and authorised by that watch's bearer token (see `ownership`).
         .route(

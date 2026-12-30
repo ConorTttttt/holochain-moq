@@ -15,6 +15,8 @@ import { EmptyState } from './ui/EmptyState';
 import { StreamGridSkeleton } from './ui/SkeletonCard';
 import { StreamCard } from './ui/StreamCard';
 import { VideoPlayerStage } from './ui/VideoPlayerStage';
+import { ShareSoundControl } from './ui/ShareSoundControl';
+import { WatchAudioControls } from './ui/WatchAudioControls';
 import { AppShell } from './ui/AppShell';
 import { SettingsView } from './SettingsView';
 
@@ -298,4 +300,40 @@ test('Sprint 2.5 Convergence — RealBackendPanel preserves Sprint 2 capabilitie
   assert.match(src, /postWatchTelemetry/);
   assert.match(src, /effective_config/);
   assert.match(src, /allow_exploratory/);
+});
+
+test('ShareSoundControl says whether the microphone can be heard', () => {
+  const render = (state: 'starting' | 'live' | 'ended', muted: boolean, error: string | null = null) =>
+    renderToStaticMarkup(
+      React.createElement(ShareSoundControl, { sound: { state, muted, error }, onSetMuted: noop })
+    );
+  assert.match(render('live', false), /Microphone live.*Mute microphone/);
+  assert.match(render('live', true), /Microphone muted.*Unmute microphone/);
+  const ended = render('ended', false, 'the device was unplugged');
+  assert.match(ended, /Microphone stopped, the video continues/);
+  assert.match(ended, /the device was unplugged/);
+  assert.doesNotMatch(ended, /<button/);
+});
+
+test('WatchAudioControls offers sound only for a share that has it', () => {
+  const render = (available: boolean, isMuted: boolean) =>
+    renderToStaticMarkup(
+      React.createElement(WatchAudioControls, {
+        state: isMuted ? 'muted' : 'playing',
+        telemetry: null,
+        isMuted,
+        available,
+        canUnmute: available || !isMuted,
+        volume: 1,
+        changeVolume: noop,
+        unmute: async () => {},
+        mute: noop,
+        retry: async () => {},
+        evaluateVideoFrame: () => ({ action: 'present' as const, skewMs: null }),
+      })
+    );
+  assert.match(render(false, true), /<button[^>]*disabled.*No sound in this share/);
+  assert.doesNotMatch(render(true, true), /<button[^>]*disabled/);
+  assert.match(render(true, true), /Unmute audio/);
+  assert.match(render(false, false), /Mute audio/);
 });

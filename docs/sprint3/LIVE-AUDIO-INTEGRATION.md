@@ -1,5 +1,8 @@
 # Live browser audio integration
 
+> **Done.** This is the plan from before the integration; Gate A2 is passed. How it works now: "Sound" in
+> [`crates/app-web/README.md`](../../crates/app-web/README.md) and [the audio contract](../sprint25/AUDIO-CONTRACT.md).
+
 Phase A adds a deterministic timing fixture. Production attachment remains **BLOCKED** at Gate A2. Baseline `516fafa273fca0c25f2fcda9c96298e6b2cc9c1b` unconditionally binds `AudioBridgeState::NoAudioTrack` when creating a browser watch. The existing bridge can forward a prepared queue and the frontend can decode raw Opus once admitted packets arrive.
 
 ## Source audit and integration order

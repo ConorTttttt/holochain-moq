@@ -1,5 +1,7 @@
+import type { VideoPresentationAction } from '../audio/avSync';
 import { WatchTelemetryCollector } from '../engine/watchTelemetry';
 import type { BrowserTelemetryReport } from './types';
+import { FramePacer } from './framePacer';
 import { AV1_CODEC, readVideoMessage } from './watchVideoProtocol';
 import { openWatchVideoWorker, type ExperimentalWatchVideo } from './watchVideoWorker';
 
@@ -12,14 +14,25 @@ interface WatchVideoOptions {
   token: string;
   ownsWatch: () => boolean;
   drawFrame: (frame: VideoFrame) => void;
+  /** When to show a decoded frame relative to the sound. Omitted: always at once. */
+  evaluateVideoFrame?: (timestampMs: number, epoch: number) => VideoPresentationAction;
   setStatus: (status: string) => void;
   onTelemetry?: (report: BrowserTelemetryReport) => void;
   isRefreshRecovery?: boolean;
   experimentalWorker?: ExperimentalWatchVideo;
 }
 
+/** Timestamp in µs, width and height, as the telemetry takes them. */
+function frameFacts(frame: VideoFrame): [number, number, number] {
+  return [
+    typeof frame.timestamp === 'number' ? frame.timestamp : 0,
+    frame.displayWidth || frame.codedWidth || 0,
+    frame.displayHeight || frame.codedHeight || 0,
+  ];
+}
+
 export function playWatchVideo({
-  url, token, ownsWatch, drawFrame, setStatus, onTelemetry, isRefreshRecovery, experimentalWorker,
+  url, token, ownsWatch, drawFrame, evaluateVideoFrame, setStatus, onTelemetry, isRefreshRecovery, experimentalWorker,
 }: WatchVideoOptions): () => void {
   let active = true;
   let socket: WebSocket | undefined;
@@ -35,6 +48,16 @@ export function playWatchVideo({
   let worker: ReturnType<typeof openWatchVideoWorker>;
   let connected = false;
   let telemetrySeq = 0;
+
+  const pacer = new FramePacer<VideoFrame>((frame) => {
+    if (!active || !ownsWatch()) return;
+    drawFrame(frame);
+    telemetry.onFrameRendered(...frameFacts(frame));
+    if (!emittedFirstFrame) {
+      emittedFirstFrame = true;
+      emitTelemetry();
+    }
+  }, () => telemetry.onFrameDroppedBeforeRender());
 
   function report(report: BrowserTelemetryReport) {
     if (active && ownsWatch()) onTelemetry?.({ ...report, seq: ++telemetrySeq });
@@ -62,6 +85,7 @@ export function playWatchVideo({
     const previous = decoder;
     decoder = undefined;
     waitingForKey = true;
+    pacer.clear();
     if (previous && previous.state !== 'closed') previous.close();
   }
 
@@ -107,23 +131,22 @@ export function playWatchVideo({
     if (!decoder) {
       const next = new VideoDecoder({
         output(frame) {
-          try {
-            if (!isCurrent(connection) || connection.readyState !== WebSocket.OPEN || decoder !== next) return;
-            const w = frame.displayWidth || frame.codedWidth || 0;
-            const h = frame.displayHeight || frame.codedHeight || 0;
-            const tsUs = typeof frame.timestamp === 'number' ? frame.timestamp : 0;
-            telemetry.onFrameDecoded(tsUs, w, h);
-            drawFrame(frame);
-            telemetry.onFrameRendered(tsUs, w, h);
-            retryCount = 0;
-            setStatus('Decoding live AV1');
-            if (!emittedFirstFrame) {
-              emittedFirstFrame = true;
-              emitTelemetry();
-            }
-          } finally {
+          if (!isCurrent(connection) || connection.readyState !== WebSocket.OPEN || decoder !== next) {
             frame.close();
+            return;
           }
+          const facts = frameFacts(frame);
+          telemetry.onFrameDecoded(...facts);
+          retryCount = 0;
+          setStatus('Decoding live AV1');
+          const decision = evaluateVideoFrame?.(facts[0] / 1000, epoch);
+          // A late frame is only skipped for one that is already waiting to be decoded.
+          if (decision?.action === 'drop_late' && next.decodeQueueSize > 0) {
+            frame.close();
+            telemetry.onFrameDroppedBeforeRender();
+            return;
+          }
+          pacer.push(frame, decision?.action === 'hold' ? decision.holdMs : 0);
         },
         error() {
           if (!isCurrent(connection) || decoder !== next) return;

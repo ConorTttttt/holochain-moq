@@ -247,6 +247,57 @@ describe('AvSynchronizer: deterministic simulated-clock A/V sync across drift, j
     assert.equal(sync.snapshot().reanchorRecommended, false);
   });
 
+  /** `frames` pictures at 15 fps, each evaluated while the sound is `skewMs` ahead of it. */
+  function run(sync: AvSynchronizer, frames: number, skewMs: number, from = 0) {
+    return Array.from({ length: frames }, (_, i) => {
+      const videoMs = from + i * 67;
+      sync.updateAudioClock({
+        active: true,
+        clockSource: 'output_timestamp',
+        audibleMediaUs: Math.max(0, videoMs + skewMs) * 1000,
+      });
+      return sync.evaluateVideoFrame(videoMs, 1).action;
+    });
+  }
+  function aligned() {
+    const sync = new AvSynchronizer();
+    sync.configure({
+      epoch: 1,
+      hasAvAlignment: true,
+      sampleRate: 48000,
+      alignAudioStartSample: 0n,
+      alignVideoTimestampMs: 0n,
+    });
+    return sync;
+  }
+
+  it('asks to move the sound only when the picture stays out of reach', () => {
+    const late = aligned();
+    run(late, 20, 120);
+    run(late, 1, 0, 2000); // one good frame: it was only a hiccup
+    run(late, 20, 120, 3000);
+    assert.equal(late.snapshot().audioDelayChangeMs, null);
+    run(late, 10, 90, 5000);
+    assert.equal(late.snapshot().audioDelayChangeMs, 90, 'the smallest change that was enough');
+    late.onDiscontinuity();
+    assert.equal(late.snapshot().audioDelayChangeMs, null);
+
+    const early = aligned();
+    run(early, 30, -240, 1000);
+    assert.equal(early.snapshot().audioDelayChangeMs, -240);
+
+    const holdable = aligned();
+    run(holdable, 60, -100, 1000);
+    assert.equal(holdable.snapshot().audioDelayChangeMs, null);
+  });
+
+  it('never freezes the picture, however late it is', () => {
+    const actions = run(aligned(), 40, 500);
+    for (let i = 1; i < actions.length; i++) {
+      assert.ok(actions[i - 1] === 'present' || actions[i] === 'present', `frames ${i - 1}, ${i}`);
+    }
+  });
+
   it('reports honest unaligned mode (avSkewMs === null) when hasAvAlignment is false, and video_only when inactive', () => {
     const sync = new AvSynchronizer();
     sync.configure({

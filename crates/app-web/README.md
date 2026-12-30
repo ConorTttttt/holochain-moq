@@ -83,12 +83,14 @@ only while a Share or Watch is active - see `src/static/app.js`. No WebSocket, n
 | `GET /` `/app.js` `/video.js` `/style.css` | the static frontend (compiled into the binary) |
 | `GET /api/state` | the current `AppStateView` - readiness, identity, and (if active) the live Share or Watch view |
 | `GET /api/sessions` | `App::discover_sessions()`'s result - every session that is joinable *right now* (Stage 14D unchanged) |
-| `POST /api/share` | `{"source": "screen"\|"synthetic", "access": "public"\|"allowed", "allowed_agents": [...]}` - `access` defaults to public; an unknown value is a 400; `allowed_agents` are validated (see "Private sessions") |
+| `POST /api/share` | `{"source": "screen"\|"synthetic", "access": "public"\|"allowed", "allowed_agents": [...]}` - `access` defaults to public; an unknown value is a 400; `allowed_agents` are validated (see "Private sessions"). `"sound": "none"\|"microphone"` defaults to none; see "Sound" |
+| `POST /api/share/sound` | `{"session_id": "...", "muted": true\|false}` - mutes or unmutes the running share it names; `409` for any other session or a share without sound |
 | `POST /api/share/stop` | Ends the current broadcast and waits for its drain. Pass `{ "session_id": "…" }` to scope Stop to the displayed broadcast. A repeated Stop returns the resulting state. |
 | `POST /api/watch` | `{"session_id": "..."}` - Stage 14H.5: starts the **decode-free** watch (`App::start_watch_encoded`); see "Browser video" below |
 | `POST /api/watch/{watch_id}/stop` | needs `Authorization: Bearer <watch_token>`; then `request_stop_watch()` and `finish_watch()` - strictly local; never touches the publisher's session (Stage 14G.3 unchanged). Idempotent: repeating it (or a late one for an older watch) replays that watch's result and never touches a newer watch. See "Watch ownership". |
 | `POST /api/watch/stop` | **removed** (answers `410 Gone`): it stopped whatever watch was active |
 | `GET /api/watch/video` (WebSocket) | Stage 14H.5: the browser video carrier - see "Browser video" below |
+| `GET /api/watch/audio` (WebSocket) | the browser audio carrier - see "Sound" below |
 
 The server finalises a publisher after its task exits, including when every browser is closed.
 The terminal publisher error is available from `GET /api/state` until the next accepted
@@ -125,6 +127,26 @@ underlying error - never a Rust backtrace or panic payload.
   server-side (which would risk becoming a second, possibly-stale copy of an
   access-relevant fact) - the browser's own submitted form value is the only place this
   is currently remembered, for display only, never for any authorization decision.
+
+## Sound
+
+```text
+arecord -> ShareSound (Opus) -> MoqLivePublication, two more tracks -> QUIC/MoQ
+        -> EncodedVideoHalf -> WatchSound -> EncodedAudioQueue (bounded, drop-oldest)
+        -> GET /api/watch/audio (WebSocket) -> frontend/src/audio -> AudioDecoder -> AudioWorklet
+```
+
+* **Sharing.** `sound: "microphone"` opens the first microphone of this computer (Linux only;
+  `GET /api/capabilities` lists `sound_sources`). It opens after the screen is chosen and before
+  anything is announced: if it does not work, the request fails and nothing is shared. The device
+  cannot be chosen over HTTP, because an ALSA device name can also name plugins and files.
+* **While sharing.** `share.sound` in the state is `null` without sound, else
+  `{"state": "starting"|"live"|"ended", "muted": bool, "error": string|null}`. Muted sends silence,
+  so viewers stay in sync. If the microphone stops, the video goes on.
+* **Watching.** `watch.sound` says whether the share sends sound now. The page starts silent and
+  the viewer turns the sound on, as browsers require. The socket follows
+  [the audio contract](../../docs/sprint25/AUDIO-CONTRACT.md).
+* The plain page in `src/static` has no sound; the React frontend does.
 
 ## Browser video (Stage 14H.5)
 

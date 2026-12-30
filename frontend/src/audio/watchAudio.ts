@@ -26,9 +26,11 @@ import {
 } from './wire';
 import {
   createWorkletModuleUrl,
-  DEFAULT_MAX_BUFFER_MS,
   DEFAULT_PREBUFFER_MS,
   DEFAULT_WORKLET_CREDITS,
+  MAX_PREBUFFER_MS,
+  maxBufferMsFor,
+  workletCreditsFor,
   WORKLET_PROCESSOR_NAME,
   type PresentationAnchor,
 } from './workletProcessor';
@@ -189,6 +191,8 @@ export class WatchAudioController {
   private workletModuleLoad: Promise<void> | null = null;
   private workletBlobUrl: string | null = null;
   private workletCredits = DEFAULT_WORKLET_CREDITS;
+  /** How long the sound waits before it is played. Kept across reconnects: the video path is the same. */
+  private prebufferMs = DEFAULT_PREBUFFER_MS;
   private resampler: PlanarPcmResampler | null = null;
   private lastAnchor: PresentationAnchor | null = null;
 
@@ -254,11 +258,34 @@ export class WatchAudioController {
     if (this.resampler) {
       this.resampler.setDriftRatio(snap.resamplerRatio);
     }
-    if (snap.reanchorRecommended && this.workletNode) {
-      this.flushWorklet();
+    if (snap.audioDelayChangeMs !== null) {
+      this.moveSound(snap.audioDelayChangeMs);
       this.sync.onDiscontinuity();
     }
     return decision;
+  }
+
+  private maxCredits(): number {
+    return workletCreditsFor(this.prebufferMs, (this.activeConfig?.frameDurationUs ?? 20_000) / 1000);
+  }
+
+  /** Play the sound `changeMs` later (negative: earlier), as far as the buffer allows. */
+  private moveSound(changeMs: number): void {
+    if (!this.workletNode) return;
+    const wanted = Math.round(this.bufferFillMs + changeMs);
+    const prebufferMs = Math.max(DEFAULT_PREBUFFER_MS, Math.min(MAX_PREBUFFER_MS, wanted));
+    // At a limit, moving it would be heard and not help.
+    if (changeMs > 0 && this.prebufferMs === MAX_PREBUFFER_MS) return;
+    if (Math.abs(prebufferMs - this.bufferFillMs) < Math.min(20, Math.abs(changeMs))) return;
+    const before = this.maxCredits();
+    this.prebufferMs = prebufferMs;
+    this.workletCredits += this.maxCredits() - before;
+    this.lastAnchor = null;
+    this.workletNode.port.postMessage({
+      type: 'prebuffer',
+      prebufferMs,
+      maxBufferMs: maxBufferMsFor(prebufferMs),
+    });
   }
 
   /**
@@ -448,8 +475,8 @@ export class WatchAudioController {
         processorOptions: {
           sourceSampleRate: config.sampleRate,
           channels: config.channels,
-          prebufferMs: DEFAULT_PREBUFFER_MS,
-          maxBufferMs: DEFAULT_MAX_BUFFER_MS,
+          prebufferMs: this.prebufferMs,
+          maxBufferMs: maxBufferMsFor(this.prebufferMs),
         },
       };
       const node = this.opts.createWorkletNode
@@ -466,7 +493,7 @@ export class WatchAudioController {
       this.outputGain.connect(ctx.destination);
       node.port.onmessage = (ev) => this.handleWorkletMessage(ev.data);
       node.connect(this.outputGain);
-      this.workletCredits = DEFAULT_WORKLET_CREDITS;
+      this.workletCredits = this.maxCredits();
       return node;
     } catch {
       this.disconnectWorkletNode();
@@ -478,7 +505,7 @@ export class WatchAudioController {
     if (this.disposed || !raw || typeof raw !== 'object') return;
     const msg = raw as Record<string, unknown>;
     if (msg.type === 'credit' && typeof msg.count === 'number') {
-      this.workletCredits = Math.min(DEFAULT_WORKLET_CREDITS, this.workletCredits + msg.count);
+      this.workletCredits = Math.min(this.maxCredits(), this.workletCredits + msg.count);
       return;
     }
     if (msg.type === 'anchor') {
@@ -510,7 +537,7 @@ export class WatchAudioController {
         // Ignore closed port
       }
     }
-    this.workletCredits = DEFAULT_WORKLET_CREDITS;
+    this.workletCredits = this.maxCredits();
     this.lastAnchor = null;
     this.bufferFillMs = 0;
   }
@@ -706,6 +733,27 @@ export class WatchAudioController {
 
   private async applyAudioConfig(config: AudioConfigMessage): Promise<void> {
     const gen = this.socketGeneration;
+    const previous = this.activeConfig;
+    const alignment = {
+      epoch: config.epoch,
+      hasAvAlignment: config.hasAvAlignment,
+      sampleRate: config.sampleRate,
+      alignAudioStartSample: config.alignAudioStartSample,
+      alignVideoTimestampMs: config.alignVideoTimestampMs,
+    };
+    if (
+      previous && this.decoder &&
+      config.epoch === previous.epoch &&
+      config.audioGeneration === previous.audioGeneration &&
+      config.sampleRate === previous.sampleRate &&
+      config.channels === previous.channels &&
+      config.frameDurationUs === previous.frameDurationUs
+    ) {
+      // Only the relation to the video is new, usually a second after the sound started.
+      this.activeConfig = config;
+      this.sync.configure(alignment);
+      return;
+    }
 
     // Reset decoder & buffers on every new config / epoch change
     this.resetDecoderAndBuffers();
@@ -714,13 +762,7 @@ export class WatchAudioController {
     this.lastEndSample = null;
     this.consecutiveDecoderErrors = 0;
 
-    this.sync.configure({
-      epoch: config.epoch,
-      hasAvAlignment: config.hasAvAlignment,
-      sampleRate: config.sampleRate,
-      alignAudioStartSample: config.alignAudioStartSample,
-      alignVideoTimestampMs: config.alignVideoTimestampMs,
-    });
+    this.sync.configure(alignment);
 
     // Probe codec support for this exact (sampleRate, channels)
     const caps = await checkBrowserAudioCapabilities(
