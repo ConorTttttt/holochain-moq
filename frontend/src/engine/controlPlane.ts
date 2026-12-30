@@ -110,7 +110,7 @@ export const VALID_CAP_SECRET = 'cap_sec_8f91e2a4b7c03d55e1a9f4b2c8d0671e';
 export const INVALID_CAP_SECRET = 'cap_sec_00000000000000000000000000000000';
 
 /**
- * Integrity-zome validation for `PeerEndpoint` (Phase 3 DNA, hdi = 0.8.0).
+ * Integrity-zome validation for `PeerEndpoint` (Phase 3 DNA, hdi = 0.8.3).
  */
 export function validatePeerEndpointWrite(
   actionAuthor: string,
@@ -674,7 +674,7 @@ export function runControlPlaneScenario(
         title: `Alice publishes ${endpointDescription(topology)}; gossiped to Bob’s conductor`,
         zomeOrModule:
           backend === 'HolochainPeerDirectory'
-            ? 'dna/ + crates/hdk-bridge (holochain_client 0.9.0)'
+            ? 'dna/ + crates/hdk-bridge (holochain_client 0.9.3)'
             : 'crates/node (InMemoryPeerDirectory)',
         status: 'passed',
         detail: `${validation.reason} Total control-plane calls: 2 (setup only).`,

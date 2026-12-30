@@ -437,7 +437,8 @@ This supersedes the earlier "blocked" sections above (kept as history of
 Phase 2/2.5); the wasm target and `hc` were available for Phase 3.
 
 **Versions**: `hdk =0.7.0`, `hdi =0.8.0`, `holochain =0.7.0`,
-`holochain_client =0.9.0`, `holo_hash =0.7.0`, conductor/CLI 0.7.0. API
+`holochain_client =0.9.0`, `holo_hash =0.7.0`, conductor/CLI 0.7.0 at the time
+(now 0.7.3, with `hdi =0.8.3` and `holochain_client =0.9.3`). API
 differences from the sketch above, found by compiling: `FlatOp` in hdi 0.8
 is `CreateEntry(OpEntry)` / `Link(OpLink::CreateLink{..})` /
 `Update` / `Delete` (not `StoreEntry`/`RegisterCreateLink`); author comes

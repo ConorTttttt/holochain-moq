@@ -451,7 +451,7 @@ async fn live_session_lease_renewal_preserves_dna_hash_and_policy_and_blocks_res
         .expect("load committed moq_directory.dna");
     assert_eq!(
         committed_dna.dna_hash().to_string(),
-        "uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY",
+        "uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS",
         "committed moq_directory.dna integrity DnaHash must remain unchanged"
     );
 
