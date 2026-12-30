@@ -3957,11 +3957,16 @@ mod tests {
     }
 
     /// P1: pre-admission pool pressure from many distinct sources, MEASURED on loopback with the
-    /// DEFAULT limits. Prints `P1 MEASURED ...` lines (run with --nocapture).
+    /// DEFAULT limits, except a longer handshake deadline: at the default 3 s a busy host can still
+    /// be filling the pool when the first slots expire, and a later source then takes a freed slot.
+    /// Prints `P1 MEASURED ...` lines (run with --nocapture).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn p1_distinct_source_pool_pressure_and_recovery() {
         let (c, k, _id) = fixture("p1");
-        let limits = PreAdmissionLimits::default(); // pool 128, per-source 8, handshake 3 s
+        let limits = PreAdmissionLimits {
+            handshake_deadline: Duration::from_secs(12), // longer than any client below waits
+            ..Default::default()
+        };
         let pool = limits.max_preadmission_sessions;
         let hs = limits.handshake_deadline;
         let server = ServerEndpoint::bind(loopback(), &c, &k, limits).unwrap();
