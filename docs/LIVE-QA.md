@@ -52,6 +52,8 @@ QA_BROWSER=firefox node scripts/live-qa/browser-sound.mjs
 node scripts/live-qa/browser-sound.mjs 'uneven network'
 ```
 
+Firefox needs an audio device for both, for example a PulseAudio server with `module-null-sink`. Chromium does without.
+
 Neither script includes the delay of real loudspeakers or a real screen.
 
 

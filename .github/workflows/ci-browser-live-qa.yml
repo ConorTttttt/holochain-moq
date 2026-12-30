@@ -150,6 +150,7 @@ jobs:
 
       - name: Play beeps and flashes through the page's players (Chromium)
         if: ${{ !cancelled() }}
+        timeout-minutes: 5
         env:
           QA_BROWSER: chromium
           QA_BROWSER_BIN: /opt/google/chrome/chrome
@@ -212,6 +213,14 @@ jobs:
       - name: Install Playwright Firefox with OS deps
         run: node scripts/live-qa/node_modules/playwright-core/cli.js install --with-deps firefox
 
+      # Unlike Chrome, Firefox plays nothing at all without an audio device. This one is silent.
+      - name: Start a sound server without a sound card
+        run: |
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink
+          pactl info
+
       # The app finds a microphone by this name; the QA runner replaces the program that reads it.
       - name: Name a capture device
         run: sudo mkdir -p /dev/snd && sudo touch /dev/snd/pcmC0D0c
@@ -230,6 +239,7 @@ jobs:
 
       - name: Play beeps and flashes through the page's players (Firefox)
         if: ${{ !cancelled() }}
+        timeout-minutes: 5
         env:
           QA_BROWSER: firefox
         run: |

@@ -45,9 +45,11 @@ export function toneReport(recording, hz, fromMs, toMs = Infinity) {
     levels.push(amplitude(samples, sampleRate, hz, at, window));
   }
   const level = levels.toSorted((a, b) => a - b)[levels.length >> 1] ?? 0;
+  const missing = levels.flatMap((l, i) => (l < level * 0.6 ? [i * 20] : []));
   return {
     level,
     checkedMs: levels.length * 20,
-    gapMs: levels.filter(l => l < level * 0.6).length * 20,
+    gapMs: missing.length * 20,
+    firstGapAtMs: missing[0] ?? null,
   };
 }

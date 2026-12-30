@@ -742,10 +742,10 @@ async function main() {
     const soundTitle = 'Live QA Sound';
     const id = await share('public', soundTitle, [], 'microphone');
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await context.addInitScript(recordSound);
+    const page = await context.newPage();
     const evidence = {};
     try {
-      await context.addInitScript(recordSound);
-      const page = await context.newPage();
       const exceptions = [];
       page.on('pageerror', error => exceptions.push(sanitize(error.message)));
       await discover(viewer, id);
@@ -760,11 +760,14 @@ async function main() {
       // What was heard in the next seconds, after a moment for what is already on its way.
       const listen = async (ms = 5_000) => {
         await sleep(1_500, undefined, { signal: abort.signal });
-        const from = await page.evaluate(() => performance.now());
+        const from = await page.evaluate(() => {
+          window.qaSound.clear();
+          return performance.now();
+        });
         await sleep(ms, undefined, { signal: abort.signal });
         const recording = await page.evaluate(() => window.qaSound.take());
         assert.ok(recording, 'the page has no audio output');
-        return toneReport(recording, 440, from, from + ms);
+        return { from: Math.round(from), ...toneReport(recording, 440, from, from + ms) };
       };
       const setMuted = muted => expectStatus(publisher, '/share/sound', 200, { method: 'POST', body: { session_id: id, muted } });
       const heard = ({ level, gapMs, checkedMs }, what) => {
@@ -799,6 +802,7 @@ async function main() {
       assert.deepEqual(exceptions, []);
       await page.getByRole('button', { name: 'Leave Stream' }).click();
     } finally {
+      evidence.events = await page.evaluate(() => window.qaSound.events).catch(() => null);
       writeEvidence('browser-sound.json', JSON.stringify(evidence, null, 2));
       console.log(`Sound: ${JSON.stringify(evidence)}`);
       await context.close();

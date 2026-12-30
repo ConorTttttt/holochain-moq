@@ -55,8 +55,33 @@ export function recordSound() {
     }
     return result;
   };
+  // Why sound went missing: what the page told its player to do, and the player's own counters.
+  const events = [];
+  const note = (what, detail) => events.push({ at: Math.round(performance.now()), what, ...detail });
+  const post = MessagePort.prototype.postMessage;
+  MessagePort.prototype.postMessage = function (message, ...rest) {
+    if (message?.type === 'prebuffer') note('wait before playing', { ms: message.prebufferMs });
+    return post.call(this, message, ...rest);
+  };
+  const PageWorkletNode = window.AudioWorkletNode;
+  window.AudioWorkletNode = class extends PageWorkletNode {
+    constructor(...args) {
+      super(...args);
+      let last = '';
+      this.port.addEventListener('message', ({ data }) => {
+        if (data?.type !== 'anchor') return;
+        const { playing, underrunCount = 0, rebufferCount = 0 } = data;
+        const next = JSON.stringify({ playing, underrunCount, rebufferCount });
+        if (next !== last) note('player', { ...JSON.parse(next), bufferMs: Math.round(data.bufferFillMs) });
+        last = next;
+      });
+    }
+  };
   window.qaSound = {
-    /** The recording so far: samples without a break, and the page time at which the first was heard. */
+    events,
+    /** Forget what was recorded; the recording goes on. */
+    clear() { blocks = []; },
+    /** The recording since then: samples without a break, and the page time at which the first was heard. */
     take() {
       if (blocks.length === 0) return null;
       const sampleRate = context.sampleRate;
@@ -64,8 +89,9 @@ export function recordSound() {
       const samples = new Float32Array(blocks.at(-1).frame + 2048 - first);
       for (const { frame, samples: part } of blocks) samples.set(part, frame - first);
       const offset = clock.toSorted((a, b) => a - b)[clock.length >> 1];
+      const codes = Uint16Array.from(samples, s => Math.round(Math.max(-1, Math.min(1, s)) * 32767));
       let text = '';
-      for (const s of samples) text += String.fromCharCode(Math.round(Math.max(-1, Math.min(1, s)) * 32767) & 0xffff);
+      for (let i = 0; i < codes.length; i += 8192) text += String.fromCharCode(...codes.subarray(i, i + 8192));
       return { sampleRate, startMs: first / sampleRate * 1000 + offset, text };
     },
   };

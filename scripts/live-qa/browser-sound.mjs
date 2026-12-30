@@ -183,7 +183,9 @@ async function runCase(browser, base, media, { videoLate = 0, audioLate = 0, jit
       document.querySelector('button').onclick = () => void sound.unmute();
     });
     await page.getByRole('button').click();
-    const [video, sound] = await Promise.all(ready);
+    const connected = await Promise.race([Promise.all(ready), sleep(15_000)]);
+    assert.ok(connected, `the players did not connect; sound: ${await page.evaluate(() => window.sound.getState())}`);
+    const [video, sound] = connected;
     const epoch = Buffer.alloc(5);
     epoch[0] = 2;
     epoch.writeUInt32BE(1, 1);
@@ -199,7 +201,7 @@ async function runCase(browser, base, media, { videoLate = 0, audioLate = 0, jit
     ]);
     const result = await page.evaluate(() => ({
       flashes: window.flashes, paints: window.paints, recording: window.qaSound.take(),
-      report: window.sound.getTelemetry(),
+      report: window.sound.getTelemetry(), events: window.qaSound.events,
     }));
     assert.deepEqual(errors, []);
     return result;
@@ -233,7 +235,7 @@ try {
   });
   for (const [name, settings] of Object.entries(cases)) {
     if (only && !name.includes(only)) continue;
-    const { flashes, paints, recording, report } = await runCase(browser, base, media, settings);
+    const { flashes, paints, recording, report, events } = await runCase(browser, base, media, settings);
     const settled = recording.startMs + 5_000;
     const ended = recording.startMs + recording.text.length * 1000 / recording.sampleRate - 500;
     const tone = toneReport(recording, HUM_HZ, settled, ended);
@@ -246,6 +248,7 @@ try {
       `hum ${tone.level.toFixed(3)}, gaps ${tone.gapMs.toFixed(0)} ms in ${tone.checkedMs.toFixed(0)}, ` +
       `${fps.toFixed(1)} fps, longest still ${longestStill.toFixed(0)} ms, ` +
       `breaks ${report.underrun_count}, page's own offset ${report.av_skew_ms} ms`);
+    console.log(`  ${JSON.stringify(events)}`);
     try {
       assert.ok(beeps.length >= 4, 'too few beeps were heard');
       assert.ok(off.every(ms => Math.abs(ms) <= 80), 'sound and picture are more than 80 ms apart');
