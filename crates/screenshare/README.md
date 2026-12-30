@@ -86,14 +86,22 @@ a fresh `watch --session <id>` refuses with "not live".
 Use `--source screen` (default) for the real screen, `--source synthetic` for a moving test
 pattern without a display, `--source file --file PATH` for a prerecorded video (below). If `sessions` shows nothing, wait a few seconds for gossip.
 
-## Sharing the microphone
+## Sharing sound
 
 A share has no sound unless you ask for it: `share --sound microphone`, with `--microphone plughw:1,0` for a
 certain ALSA device. It needs `arecord` (package `alsa-utils`). A microphone that is missing, busy or forbidden
 is an error before the session is announced. If it fails later, the sound ends and the video continues.
 
+`--sound computer` shares what this computer plays: **every app and every notification**. It needs PulseAudio, or
+PipeWire with `pipewire-pulse`, and `parec` (package `pulseaudio-utils`). It records the default output. If the
+sound server moves the recording to an input, as PulseAudio does when the last output disappears, the sound ends
+instead of putting a microphone on air.
+
+`--sound both` mixes the two into one stereo track. If one fails later, the other goes on. Use headphones: there is
+no echo removal, so otherwise viewers hear the computer twice.
+
 Sound uses two more tracks (`screen.audio`, `screen.audio-info`) on the video's connection, so a private share's
-allow-list covers it too. `watch` and the browser do not play sound yet; `watch_encoded_with_sound` receives it.
+allow-list covers it too. `watch` does not play sound; the React frontend does.
 
 ## Sharing a prerecorded video file (Stage 16)
 

@@ -222,9 +222,32 @@ pub struct ShareView {
 pub struct ShareSoundView {
     /// `"starting"`, `"live"` or `"ended"` (the video continues without it).
     pub state: &'static str,
+    /// Whether every input is muted.
     pub muted: bool,
     /// Why the sound ended, unless it just did.
     pub error: Option<String>,
+    /// One or two. With two, one can end while the sound goes on.
+    pub inputs: Vec<SoundInputView>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct SoundInputView {
+    /// `"microphone"` or `"computer"`.
+    pub source: &'static str,
+    pub muted: bool,
+    /// In percent.
+    pub volume: u8,
+    pub ended: bool,
+    /// Why it ended, unless it just did.
+    pub error: Option<String>,
+}
+
+pub(crate) fn sound_input_name(kind: holochain_moq_screenshare::SoundInputKind) -> &'static str {
+    use holochain_moq_screenshare::SoundInputKind;
+    match kind {
+        SoundInputKind::Microphone => "microphone",
+        SoundInputKind::Computer => "computer",
+    }
 }
 
 impl From<holochain_moq_screenshare::SoundHandle> for ShareSoundView {
@@ -239,6 +262,20 @@ impl From<holochain_moq_screenshare::SoundHandle> for ShareSoundView {
             state,
             muted: sound.is_muted(),
             error,
+            inputs: sound
+                .inputs()
+                .iter()
+                .map(|input| {
+                    let ended = input.control.ended();
+                    SoundInputView {
+                        source: sound_input_name(input.kind),
+                        muted: input.control.is_muted(),
+                        volume: input.control.volume(),
+                        ended: ended.is_some(),
+                        error: ended.flatten(),
+                    }
+                })
+                .collect(),
         }
     }
 }

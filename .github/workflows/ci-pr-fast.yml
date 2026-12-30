@@ -135,6 +135,19 @@ jobs:
         if: ${{ !cancelled() && steps.workspace-check.outcome == 'success' }}
         run: cargo test --locked -p holochain-moq-app-web -- --test-threads=1
 
+      # A real sound server without a sound card, playing a tone.
+      - name: Record the computer's sound from PulseAudio
+        if: ${{ !cancelled() && steps.workspace-check.outcome == 'success' }}
+        env:
+          MOQ_EXPECT_SOUND: "1"
+        run: |
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=qa
+          pactl set-default-sink qa
+          pactl load-module module-sine sink=qa frequency=440
+          cargo test --locked -p holochain-moq-mic-alsa --test computer_sound -- --ignored --nocapture
+
       - name: Read-only WASM zome check (moq_directory)
         if: ${{ !cancelled() && steps.workspace-check.outcome == 'success' }}
         working-directory: dna

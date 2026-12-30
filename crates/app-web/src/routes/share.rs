@@ -8,7 +8,7 @@
 use super::{detached, detached_op, ensure_ready, ApiError, AppHandle, PublisherControl};
 use crate::config::{build_video_source, share_config};
 use crate::stream_config::{resolve_stream_config, StreamConfigRequest};
-use crate::view::AppStateView;
+use crate::view::{sound_input_name, AppStateView};
 use axum::extract::State;
 use axum::Json;
 use holochain_moq_app::lifecycle::{OpId, OpKind};
@@ -39,7 +39,8 @@ pub struct ShareRequest {
     /// Omitted = existing 720p15 rav1e default.
     #[serde(default)]
     pub stream_config: Option<StreamConfigRequest>,
-    /// `"none"` (default if omitted) or `"microphone"`, which is the first one of this computer.
+    /// `"none"` (default if omitted), `"microphone"` (the first one of this computer),
+    /// `"computer"` (everything it plays) or `"both"`.
     #[serde(default)]
     pub sound: Option<String>,
 }
@@ -97,21 +98,40 @@ pub async fn post_share<D: SessionDirectory + Send + Sync + 'static>(
             req,
             op,
             async move { build_video_source(&capture_cfg).await },
-            ShareSound::microphone(None),
+            open_sound,
         ),
     )
     .await
 }
 
-pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
+/// A sound that a share can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoundChoice {
+    Microphone,
+    Computer,
+    Both,
+}
+
+async fn open_sound(choice: SoundChoice) -> anyhow::Result<ShareSound> {
+    match choice {
+        SoundChoice::Microphone => ShareSound::microphone(None).await,
+        SoundChoice::Computer => ShareSound::computer().await,
+        SoundChoice::Both => ShareSound::both(None).await,
+    }
+}
+
+pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static, S>(
     handle: AppHandle<D>,
     req: ShareRequest,
     op: OpId,
     capture: impl std::future::Future<
         Output = Result<(ShareSource, Box<dyn VideoFrameSource>), ApiError>,
     >,
-    microphone: impl std::future::Future<Output = anyhow::Result<ShareSound>>,
-) -> Result<Json<AppStateView>, ApiError> {
+    open_sound: impl FnOnce(SoundChoice) -> S,
+) -> Result<Json<AppStateView>, ApiError>
+where
+    S: std::future::Future<Output = anyhow::Result<ShareSound>>,
+{
     // Validate the access choice BEFORE touching the app's state: a malformed request
     // must not be able to leave the app anywhere but `Ready`, and an unrecognized `access`
     // value must never silently degrade to `public` (a typo like "private" would otherwise
@@ -128,12 +148,15 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     };
 
     // Never guessed either: someone who asked for no sound must not be heard.
-    let with_microphone = match req.sound.as_deref() {
-        None | Some("none") => false,
-        Some("microphone") => true,
+    let sound = match req.sound.as_deref() {
+        None | Some("none") => None,
+        Some("microphone") => Some(SoundChoice::Microphone),
+        Some("computer") => Some(SoundChoice::Computer),
+        Some("both") => Some(SoundChoice::Both),
         Some(other) => {
             return Err(ApiError::bad_request(format!(
-                "unrecognized sound {other:?} (expected \"none\" or \"microphone\")"
+                "unrecognized sound {other:?} (expected \"none\", \"microphone\", \"computer\" or \
+                 \"both\")"
             )))
         }
     };
@@ -212,19 +235,18 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
         capture.await
     };
 
-    // The microphone opens last, so it is not in use while the person is still choosing a screen.
+    // The sound opens last: no microphone is in use while the person is still choosing a screen.
     let result = match result {
         Ok((source, video)) => {
             handle
                 .lifecycle
                 .event(&op, "share.capture_established", None);
-            if with_microphone {
-                microphone
+            match sound {
+                Some(choice) => open_sound(choice)
                     .await
                     .map(|sound| (source, video, Some(sound)))
-                    .map_err(ApiError::from)
-            } else {
-                Ok((source, video, None))
+                    .map_err(ApiError::from),
+                None => Ok((source, video, None)),
             }
         }
         Err(e) => Err(e),
@@ -295,15 +317,25 @@ pub(super) async fn finish_publisher<D: SessionDirectory + Send + Sync + 'static
 #[derive(Deserialize)]
 pub struct ShareSoundRequest {
     session_id: holochain_moq_protocol::SessionId,
-    muted: bool,
+    /// `"microphone"` or `"computer"`. Omitted: everything this share sends.
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default)]
+    muted: Option<bool>,
+    /// In percent, 0 to 100.
+    #[serde(default)]
+    volume: Option<u8>,
 }
 
-/// `POST /api/share/sound`: mute or unmute the sound of the running share. Names the share it is
-/// for, so a late request cannot unmute the next one.
+/// `POST /api/share/sound`: mute the sound of the running share, or change its volume. Names the
+/// share it is for, so a late request cannot unmute the next one.
 pub async fn post_share_sound<D: SessionDirectory + Send + Sync + 'static>(
     State(handle): State<AppHandle<D>>,
     Json(request): Json<ShareSoundRequest>,
 ) -> Result<Json<AppStateView>, ApiError> {
+    if request.volume.is_some_and(|volume| volume > 100) {
+        return Err(ApiError::bad_request("the volume must be 0 to 100"));
+    }
     let app = handle.app.lock().await;
     if app.share_session().map(|s| s.session_id) != Some(request.session_id) {
         return Err(ApiError::conflict("that share is not running"));
@@ -311,7 +343,26 @@ pub async fn post_share_sound<D: SessionDirectory + Send + Sync + 'static>(
     let Some(sound) = app.share_sound() else {
         return Err(ApiError::conflict("this share has no sound"));
     };
-    sound.set_muted(request.muted);
+    let wanted = request.input.as_deref();
+    let inputs: Vec<_> = sound
+        .inputs()
+        .iter()
+        .filter(|input| wanted.is_none() || wanted == Some(sound_input_name(input.kind)))
+        .collect();
+    if inputs.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "this share has no sound input {:?}",
+            wanted.unwrap_or_default()
+        )));
+    }
+    for input in inputs {
+        if let Some(muted) = request.muted {
+            input.control.set_muted(muted);
+        }
+        if let Some(volume) = request.volume {
+            input.control.set_volume(volume);
+        }
+    }
     Ok(Json(
         AppStateView::from_app(&app).with_effective_config(handle.effective_stream_config()),
     ))

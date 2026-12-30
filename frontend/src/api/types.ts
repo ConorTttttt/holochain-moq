@@ -142,11 +142,31 @@ export interface EffectiveStreamConfigView {
   exploratory: boolean;
 }
 
+export interface SoundInputView {
+  source: 'microphone' | 'computer';
+  muted: boolean;
+  /** In percent, 0 to 100. */
+  volume: number;
+  ended: boolean;
+  /** Why it ended, unless it just did. */
+  error: string | null;
+}
+
 export interface ShareSoundView {
   state: 'starting' | 'live' | 'ended';
+  /** Whether every input is muted. */
   muted: boolean;
   /** Why the sound ended, unless it just did. The video goes on without it. */
   error: string | null;
+  /** One or two. With two, one can end while the sound goes on. */
+  inputs: SoundInputView[];
+}
+
+/** A change to one input of the running share. */
+export interface SoundInputChange {
+  input: SoundInputView['source'];
+  muted?: boolean;
+  volume?: number;
 }
 
 export interface ShareView {
@@ -440,7 +460,8 @@ export interface SessionView {
   private: boolean;
 }
 
-export type SoundSource = 'none' | 'microphone';
+/** `computer`: everything the computer plays. `both`: that and the microphone. */
+export type SoundSource = 'none' | 'microphone' | 'computer' | 'both';
 
 export interface ShareRequest {
   source: 'screen' | 'synthetic';

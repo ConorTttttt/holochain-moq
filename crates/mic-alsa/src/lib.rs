@@ -1,4 +1,5 @@
-//! The one real microphone backend: ALSA capture on Linux.
+//! The sound capture of this computer on Linux: the microphone over ALSA (this page), and what the
+//! computer itself plays ([`ComputerSoundSource`]).
 //!
 //! `MicrophoneSource` implements [`holochain_moq_audio::AudioFrameSource`]. It
 //! turns the device's raw S16_LE PCM into [`AudioFrame`]s at this boundary and
@@ -61,7 +62,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{self, Read},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -69,6 +70,9 @@ use std::{
     thread::JoinHandle,
 };
 use tokio::sync::Notify;
+
+mod computer;
+pub use computer::{ComputerSoundConfig, ComputerSoundSource};
 
 /// A capture device found on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,12 +299,14 @@ impl CaptureQueue {
 
 /// Read the device stream until it ends or `stop` is set, cutting it into frames
 /// and queueing them. `Ok` only for a requested stop; an unexpected end of
-/// stream or a read error is a `DeviceDisconnected`.
+/// stream or a read error is a `DeviceDisconnected`. `check` runs after every read and before
+/// anything of it is used; its error ends the capture.
 fn capture_loop(
     mut reader: impl Read,
     cfg: &MicrophoneConfig,
     queue: &CaptureQueue,
     stop: &AtomicBool,
+    mut check: impl FnMut() -> Result<(), AudioSourceError>,
 ) -> Result<(), AudioSourceError> {
     let mut assembler = FrameAssembler::new(cfg);
     let mut buf = vec![0u8; 4096];
@@ -308,7 +314,11 @@ fn capture_loop(
         if stop.load(Ordering::SeqCst) {
             return Ok(());
         }
-        match reader.read(&mut buf) {
+        let read = reader.read(&mut buf);
+        if !stop.load(Ordering::SeqCst) {
+            check()?;
+        }
+        match read {
             Ok(0) => {
                 return if stop.load(Ordering::SeqCst) {
                     Ok(())
@@ -373,6 +383,12 @@ fn classify_failure(stderr: &str) -> AudioSourceError {
     }
 }
 
+/// What a capture process writes.
+struct Pipes {
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+}
+
 /// A physical microphone as an [`AudioFrameSource`]. See the crate docs.
 pub struct MicrophoneSource {
     queue: Arc<CaptureQueue>,
@@ -405,49 +421,69 @@ impl MicrophoneSource {
 
     /// Run `cmd` (which must write raw S16_LE PCM to stdout) as the capture process.
     fn spawn(mut cmd: Command, cfg: MicrophoneConfig) -> Result<Self, AudioSourceError> {
+        cmd.stderr(Stdio::piped());
+        Self::run(cmd, cfg, "alsa-utils", |child, cfg, queue, stop| {
+            let stdout = child.stdout.expect("piped stdout");
+            let mut stderr = child.stderr.expect("piped stderr");
+            // Keep only the tail of stderr: it is for the error message.
+            let diag = std::thread::spawn(move || {
+                let mut text = Vec::new();
+                let _ = stderr.by_ref().take(4096).read_to_end(&mut text);
+                let _ = io::copy(&mut stderr, &mut io::sink());
+                String::from_utf8_lossy(&text).into_owned()
+            });
+            let result = capture_loop(stdout, cfg, queue, stop, || Ok(()));
+            let stderr_text = diag.join().unwrap_or_default();
+            match result {
+                Err(AudioSourceError::DeviceDisconnected(m)) if !stderr_text.trim().is_empty() => {
+                    tracing::warn!(%m, "microphone capture failed");
+                    Err(classify_failure(&stderr_text))
+                }
+                result => result,
+            }
+        })
+    }
+
+    /// Start `cmd` with its output piped, and `capture` on a thread of its own. `package` is what
+    /// to install if the program is missing.
+    fn run(
+        mut cmd: Command,
+        cfg: MicrophoneConfig,
+        package: &str,
+        capture: impl FnOnce(
+                Pipes,
+                &MicrophoneConfig,
+                &CaptureQueue,
+                &AtomicBool,
+            ) -> Result<(), AudioSourceError>
+            + Send
+            + 'static,
+    ) -> Result<Self, AudioSourceError> {
+        let program = cmd.get_program().to_string_lossy().into_owned();
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound => AudioSourceError::DeviceUnavailable(
-                    "`arecord` not found (install alsa-utils)".into(),
-                ),
+                io::ErrorKind::NotFound => AudioSourceError::DeviceUnavailable(format!(
+                    "`{program}` not found (install {package})"
+                )),
                 io::ErrorKind::PermissionDenied => {
-                    AudioSourceError::PermissionDenied(format!("starting `arecord`: {e}"))
+                    AudioSourceError::PermissionDenied(format!("starting `{program}`: {e}"))
                 }
-                _ => AudioSourceError::DeviceUnavailable(format!("starting `arecord`: {e}")),
+                _ => AudioSourceError::DeviceUnavailable(format!("starting `{program}`: {e}")),
             })?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
+        let pipes = Pipes {
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+        };
 
         let queue = Arc::new(CaptureQueue::new(cfg.queue_frames));
         let stop = Arc::new(AtomicBool::new(false));
         let (q, stp) = (queue.clone(), stop.clone());
         let spawned = std::thread::Builder::new()
             .name("mic-capture".into())
-            .spawn(move || {
-                // Keep only the tail of stderr: it is for the error message.
-                let diag = std::thread::spawn(move || {
-                    let mut text = Vec::new();
-                    let _ = stderr.by_ref().take(4096).read_to_end(&mut text);
-                    let _ = io::copy(&mut stderr, &mut io::sink());
-                    String::from_utf8_lossy(&text).into_owned()
-                });
-                let result = capture_loop(stdout, &cfg, &q, &stp);
-                let stderr_text = diag.join().unwrap_or_default();
-                match result {
-                    Ok(()) => q.close(None),
-                    Err(AudioSourceError::DeviceDisconnected(m))
-                        if !stderr_text.trim().is_empty() =>
-                    {
-                        tracing::warn!(%m, "microphone capture failed");
-                        q.close(Some(classify_failure(&stderr_text)));
-                    }
-                    Err(e) => q.close(Some(e)),
-                }
-            });
+            .spawn(move || q.close(capture(pipes, &cfg, &q, &stp).err()));
         let thread = match spawned {
             Ok(t) => t,
             Err(e) => {
@@ -675,15 +711,15 @@ mod tests {
         let q = CaptureQueue::new(3);
         let stop = AtomicBool::new(false);
         assert!(matches!(
-            capture_loop(Failing, &c, &q, &stop),
+            capture_loop(Failing, &c, &q, &stop, || Ok(())),
             Err(AudioSourceError::DeviceDisconnected(_))
         ));
         assert!(matches!(
-            capture_loop(io::empty(), &c, &q, &stop),
+            capture_loop(io::empty(), &c, &q, &stop, || Ok(())),
             Err(AudioSourceError::DeviceDisconnected(_))
         ));
         stop.store(true, Ordering::SeqCst);
-        assert!(capture_loop(io::empty(), &c, &q, &stop).is_ok());
+        assert!(capture_loop(io::empty(), &c, &q, &stop, || Ok(())).is_ok());
     }
 
     #[test]

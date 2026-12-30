@@ -18,6 +18,7 @@ import {
   ShareRequest,
   SocialFollowLists,
   SocialModerationLists,
+  SoundInputChange,
   StreamCapabilitiesView,
   WatchRequest,
 } from './types';
@@ -254,11 +255,11 @@ export class RealBackendClient {
     return validateAppStateView(raw);
   }
 
-  /** Mute or unmute the sound of the share `sessionId`, which must still be running. */
-  async setShareMuted(sessionId: string, muted: boolean): Promise<AppStateView> {
+  /** Change one sound input of the share `sessionId`, which must still be running. */
+  async setShareSound(sessionId: string, change: SoundInputChange): Promise<AppStateView> {
     const raw = await this.requestJson<unknown>('/api/share/sound', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId, muted }),
+      body: JSON.stringify({ session_id: sessionId, ...change }),
     });
     return validateAppStateView(raw);
   }
