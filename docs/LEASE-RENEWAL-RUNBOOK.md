@@ -4,7 +4,7 @@ This runbook verifies that an active Ubuntu Wayland broadcast remains discoverab
 
 ---
 
-> The DNA hash below belongs to Holochain 0.7.0. Holochain 0.7.3 needs the rebuilt DNA `uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS` and a new installation, which already contains the lease renewal, so the in-place update does not apply there.
+> The DNA hash below belongs to Holochain 0.7.0. The current version needs the rebuilt DNA `uhC0kGcz8Qkz4EG5iWZAHimDo1GBpSZm6F5KTJ2oSPCNkOKPCOKs1` and a new installation, which already contains the lease renewal, so the in-place update does not apply there.
 
 ## 1. Prerequisites & DNA Compatibility Check
 

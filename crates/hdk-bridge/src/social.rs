@@ -67,6 +67,14 @@ impl HolochainSocialDirectory {
         Ok(Self::with_caller(Arc::new(caller)))
     }
 
+    /// Revoke this connection's credentials, as [`HolochainPeerDirectory::close`] does.
+    pub async fn close(&self) -> Result<(), DirectoryError> {
+        self.caller
+            .close()
+            .await
+            .map_err(|e| translate_client_error("close", e))
+    }
+
     /// Connect to BOTH `moq_directory` and `moq_social` roles within the same installed hApp,
     /// authorizing signing credentials explicitly for each cell.
     pub async fn connect_dual_role(
