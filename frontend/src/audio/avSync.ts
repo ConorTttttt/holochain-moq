@@ -6,7 +6,7 @@
  *   pair (`hasAvAlignment === true`), audio is actively playing, and the browser output clock
  *   is valid (`clockSource !== 'unavailable'`).
  *   - Alignment target: `±30 ms`
- *   - Hold early video in single latest-frame slot up to `150 ms`
+ *   - Hold early video in single latest-frame slot up to `200 ms`
  *   - Drop late video `> 45 ms` behind audio
  *   - Bounded device-clock drift resampling ratio within `±0.25%` (`[0.9975, 1.0025]`)
  *   - Request rebuffer/re-anchor if absolute error exceeds `150 ms`
@@ -25,7 +25,7 @@ export type AvSyncMode = 'audio_master' | 'unaligned' | 'video_only';
 export interface AvSyncPolicy {
   /** Target alignment deadband in µs (default 30 ms). */
   targetBandUs: number;
-  /** Maximum hold duration for an early video frame in µs (default 150 ms). */
+  /** Maximum hold duration for an early video frame in µs (default 200 ms). */
   maxEarlyHoldUs: number;
   /** Drop video frames more than this many µs behind audio (default 45 ms). */
   maxLateDropUs: number;
@@ -37,7 +37,7 @@ export interface AvSyncPolicy {
 
 export const DEFAULT_AV_SYNC_POLICY: AvSyncPolicy = {
   targetBandUs: 30_000,
-  maxEarlyHoldUs: 150_000,
+  maxEarlyHoldUs: 200_000,
   maxLateDropUs: 45_000,
   rebufferThresholdUs: 150_000,
   driftProportionalGain: 1e-8, // 100 ms skew -> 0.001 (0.1%) slew, clamped to ±0.25%
@@ -198,7 +198,7 @@ export class AvSynchronizer {
 
     this.lastShownVideoMs = videoTimestampMs;
 
-    // Video early by > 30 ms -> hold in single-frame slot (capped at 150 ms)
+    // Video early by > 30 ms -> hold in single-frame slot (capped at 200 ms)
     if (skewUs < -this.policy.targetBandUs) {
       const earlyUs = -skewUs;
       const holdMs = Math.min(earlyUs, this.policy.maxEarlyHoldUs) / 1000;
