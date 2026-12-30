@@ -34,7 +34,25 @@ The runner prints its evidence directory under `TMPDIR` by default. Set `QA_ARTI
 
 The runner uses ephemeral conductor, bootstrap, HTTP and media ports. It reserves a candidate loopback port for Vite and starts Vite with strict port binding. If another process takes that port between reservation and startup, rerun the suite. Services run in process groups created by this invocation. Cleanup closes browser contexts and sockets, signals the owned groups and removes the disposable directory. It never uses the current checkout's `.hc` state or a shared port and never matches process names.
 
-The interruption case closes the real browser media WebSocket and requires a replacement socket and new decoded frames. The native app-web reconnect test exercises a different boundary, QUIC/MoQ interruption with reconnect and renewed admission. Run both before claiming full recovery. Physical screen, camera, microphone and browser audio require separate coverage.
+The interruption case closes the real browser media WebSocket and requires a replacement socket and new decoded frames. The native app-web reconnect test exercises a different boundary, QUIC/MoQ interruption with reconnect and renewed admission. Run both before claiming full recovery. Physical screen, camera and microphone require separate coverage.
+
+## Sound
+
+The sound case shares the synthetic picture with `sound: "microphone"`, opens it in the browser, turns the sound on and records what the page sends to its audio output. It checks the level of the tone, that at most 5% of it is missing, and that muting works on both sides. The runner puts `scripts/live-qa/arecord-tone.mjs` in front of the real `arecord`, so a constant tone is captured and never a real microphone. The app still looks for a capture device first. Without one the case is skipped, or fails with `QA_REQUIRE_SOUND=1`. On a machine without a sound card, name one:
+
+```bash
+sudo mkdir -p /dev/snd && sudo touch /dev/snd/pcmC0D0c
+```
+
+That tone says nothing about the picture. A second script sends beeps and flashes made at the same moment to the same two players, over connections with different delays, and measures the time between them. It needs `ffmpeg` with libopus and libaom, takes about a minute, and starts its own Vite server.
+
+```bash
+node scripts/live-qa/browser-sound.mjs
+QA_BROWSER=firefox node scripts/live-qa/browser-sound.mjs
+node scripts/live-qa/browser-sound.mjs 'uneven network'
+```
+
+Neither script includes the delay of real loudspeakers or a real screen.
 
 
 ## Physical Wayland watch refresh

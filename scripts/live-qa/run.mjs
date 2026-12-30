@@ -10,6 +10,8 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { chromium, firefox } from 'playwright-core';
+import { toneReport } from './sound-analysis.mjs';
+import { recordSound } from './sound-tap.mjs';
 
 const repo = path.resolve(import.meta.dirname, '../..');
 const checkout = path.resolve(process.env.QA_CHECKOUT ?? repo);
@@ -26,6 +28,9 @@ const consoles = [];
 const writes = [];
 const appId = 'holochain_moq';
 const abort = new AbortController();
+// The app looks for a microphone here and then runs `arecord`, which the runner replaces by a tone.
+const hasMicrophone = fs.existsSync('/dev/snd') &&
+  fs.readdirSync('/dev/snd').some(name => /^pcmC\d+D\d+c$/.test(name));
 
 function sanitize(value) {
   return String(value)
@@ -217,7 +222,8 @@ async function mediaPort() {
 async function startApp(name, admin, extra = []) {
   const { service } = start(name, process.env.QA_APP_WEB ?? path.join(repo, 'target/debug/holochain-moq-app-web'),
     ['--admin', `127.0.0.1:${admin}`, '--app-id', appId, '--port', '0', ...extra],
-    { env: { ...process.env, RUST_LOG: 'info,quinn=warn', NO_COLOR: '1' } });
+    { env: { ...process.env, PATH: `${path.join(work, 'bin')}:${process.env.PATH}`,
+      RUST_LOG: 'info,quinn=warn', NO_COLOR: '1' } });
   return until(`${name} to bind`, () => {
     assert.ok(!service.done, `${name} exited before listening`);
     return service.log.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
@@ -270,6 +276,9 @@ const sockets = [];
 let browser;
 
 async function main() {
+  // Never a real microphone: the publisher's recorder is a constant tone.
+  fs.mkdirSync(path.join(work, 'bin'));
+  fs.symlinkSync(path.join(repo, 'scripts/live-qa/arecord-tone.mjs'), path.join(work, 'bin/arecord'));
   const { service: bootstrapService } = start('bootstrap', 'kitsune2-bootstrap-srv',
     ['--listen', '127.0.0.1:0', '--quic-bind-addr', '127.0.0.1:0']);
   const bootstrap = await until('local bootstrap', () => {
@@ -376,9 +385,9 @@ async function main() {
     }
   }
 
-  async function share(access, title, allowed_agents = []) {
+  async function share(access, title, allowed_agents = [], sound = 'none') {
     const grant = await expectStatus(publisher, '/share', 200, {
-      method: 'POST', body: { source: 'synthetic', access, title, allowed_agents },
+      method: 'POST', body: { source: 'synthetic', access, title, allowed_agents, sound },
     });
     assert.ok(grant.share?.session_id, 'share must have a session ID');
     return grant.share.session_id;
@@ -727,6 +736,83 @@ async function main() {
   await check('broadcast stops and disappears from viewer directory', () => stopShare(publicId));
   await until('viewer ready for invite-only tests', async () =>
     (await api(viewer, '/state')).json?.state === 'ready', 60_000);
+
+  const soundCheck = 'browser plays the sound of a share, and both sides can mute it';
+  async function verifySound() {
+    const soundTitle = 'Live QA Sound';
+    const id = await share('public', soundTitle, [], 'microphone');
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const evidence = {};
+    try {
+      await context.addInitScript(recordSound);
+      const page = await context.newPage();
+      const exceptions = [];
+      page.on('pageerror', error => exceptions.push(sanitize(error.message)));
+      await discover(viewer, id);
+      await page.goto(ui + '/?backend=real');
+      await page.getByText(soundTitle, { exact: true }).first().waitFor({ timeout: 20_000 });
+      await page.getByRole('button', { name: /^(watch( live)?|watch Live QA Sound by .+)$/i }).last().click({ timeout: 20_000 });
+      const button = page.getByRole('button', { name: /^(un)?mute audio/i });
+      const soundIs = (name, timeout = 20_000) =>
+        page.getByRole('button', { name, exact: true }).waitFor({ timeout }).catch(async () => {
+          throw new Error(`the page does not say "${name}", it says "${await button.getAttribute('aria-label').catch(() => null)}"`);
+        });
+      // What was heard in the next seconds, after a moment for what is already on its way.
+      const listen = async (ms = 5_000) => {
+        await sleep(1_500, undefined, { signal: abort.signal });
+        const from = await page.evaluate(() => performance.now());
+        await sleep(ms, undefined, { signal: abort.signal });
+        const recording = await page.evaluate(() => window.qaSound.take());
+        assert.ok(recording, 'the page has no audio output');
+        return toneReport(recording, 440, from, from + ms);
+      };
+      const setMuted = muted => expectStatus(publisher, '/share/sound', 200, { method: 'POST', body: { session_id: id, muted } });
+      const heard = ({ level, gapMs, checkedMs }, what) => {
+        assert.ok(level > 0.15 && level < 0.35, `${what}: the tone has the wrong level: ${level.toFixed(3)}`);
+        assert.ok(gapMs <= checkedMs * 0.05, `${what}: ${gapMs} of ${checkedMs} ms are missing`);
+      };
+
+      await until('the page to offer the sound', () => button.isEnabled(), 30_000);
+      await button.click();
+      await soundIs('Mute audio (Opus live)');
+      evidence.playing = await listen();
+      heard(evidence.playing, 'playing');
+
+      await setMuted(true);
+      evidence.sharerMuted = await listen(2_000);
+      assert.ok(evidence.sharerMuted.level < 0.005, 'the sharer is muted but still heard');
+      await setMuted(false);
+      evidence.sharerUnmuted = await listen(2_000);
+      heard(evidence.sharerUnmuted, 'after the sharer unmuted');
+
+      await button.click();
+      await soundIs('Unmute audio (Audio muted)');
+      evidence.viewerMuted = await listen(2_000);
+      assert.ok(evidence.viewerMuted.level < 0.005, 'the viewer muted the sound but still hears it');
+      await button.click();
+      await soundIs('Mute audio (Opus live)');
+      evidence.viewerUnmuted = await listen(2_000);
+      heard(evidence.viewerUnmuted, 'after the viewer unmuted');
+
+      const state = await expectStatus(publisher, '/state', 200);
+      assert.equal(state.share?.sound?.state, 'live');
+      assert.deepEqual(exceptions, []);
+      await page.getByRole('button', { name: 'Leave Stream' }).click();
+    } finally {
+      writeEvidence('browser-sound.json', JSON.stringify(evidence, null, 2));
+      console.log(`Sound: ${JSON.stringify(evidence)}`);
+      await context.close();
+      await stopShare(id);
+    }
+  }
+  if (browser && hasMicrophone) {
+    await check(soundCheck, verifySound);
+    await until('viewer ready after the sound test', async () =>
+      (await api(viewer, '/state')).json?.state === 'ready', 60_000);
+  } else {
+    results.push({ check: soundCheck, result: process.env.QA_REQUIRE_SOUND === '1' ? 'FAIL' : 'SKIP',
+      detail: browser ? 'No capture device in /dev/snd (see docs/LIVE-QA.md)' : 'Browser launch failed' });
+  }
 
   await check('invite-only rejects unauthorised remote agent', async () => {
     const id = await share('allowed', 'Live QA Denied');
