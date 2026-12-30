@@ -24,6 +24,8 @@ tracing-subscriber = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+holochain-moq-hdk-bridge = { workspace = true }
+holochain-moq-node = { workspace = true }
 holochain_client = "=0.9.3"
 holochain_zome_types = "=0.7.3"
 tempfile = "3"

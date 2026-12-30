@@ -23,7 +23,7 @@ use holochain_moq_app::{
     select_session, AccessConfig, App, AppState, ShareSource, SharingState, WatchingState,
 };
 use holochain_moq_codec_av1::Av1Config;
-use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory, CLOSE_LIMIT};
+use holochain_moq_hdk_bridge::{Admin, ConductorConfig, HolochainPeerDirectory, CLOSE_LIMIT};
 use holochain_moq_node::{RealtimeNode, RetryPolicy};
 use holochain_moq_screen_linux::{LumaDisplaySink, ScreenConfig, ScreenSource};
 use holochain_moq_screenshare::{ProgressSink, ShareConfig, DEFAULT_SESSION_TTL};
@@ -38,9 +38,14 @@ use std::{
 
 #[derive(Parser)]
 struct Args {
-    /// The conductor's admin websocket.
-    #[arg(long, default_value = "127.0.0.1:4444")]
-    admin: SocketAddr,
+    /// The `conductor-config.yaml` of your Holochain data. Holochain then runs inside this program's
+    /// own helper, without an admin port, and you are asked for the passphrase.
+    #[arg(long, required_unless_present = "admin", conflicts_with = "admin")]
+    holochain_config: Option<PathBuf>,
+    /// For tests and development: the open admin port of a conductor that already runs. Every
+    /// program on this computer can use such a port.
+    #[arg(long)]
+    admin: Option<SocketAddr>,
     /// The installed app id of the moq_directory hApp.
     #[arg(long, default_value = "moq_directory")]
     app_id: String,
@@ -424,16 +429,24 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
 
-    // Startup: connect to the already-running conductor and construct the existing
-    // Holochain-backed directory - identity provisioning and conductor/sandbox
-    // bootstrapping stay outside this binary, as 14G.1 requires.
-    let directory = HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id))
-        .await
-        .context("connecting to the Holochain conductor")?;
+    // Startup: start Holochain on existing data (or use a running conductor) and construct the
+    // Holochain-backed directory. Creating that data stays outside this binary, as 14G.1 requires.
+    let admin = Admin::from_options(
+        args.holochain_config.as_deref(),
+        args.admin,
+        std::slice::from_ref(&args.app_id),
+    )
+    .await
+    .context("starting Holochain")?;
+    let directory =
+        HolochainPeerDirectory::connect(ConductorConfig::new(admin.clone(), args.app_id))
+            .await
+            .context("connecting to the Holochain conductor")?;
     let mut app = App::starting(RealtimeNode::new(directory.clone()));
     let result = menu(&mut app).await;
     // Whichever way the menu ended.
     revoke_credentials(&directory).await;
+    admin.stop().await;
     result
 }
 

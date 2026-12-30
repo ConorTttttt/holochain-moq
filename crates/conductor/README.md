@@ -3,7 +3,13 @@
 A helper program that runs Holochain without an admin port. The application starts it and sends its admin
 requests over a private channel (`crates/conductor-channel`), so no other program has anything to connect to.
 
-**Status:** built and tested on its own. The applications do not use it yet and still need `--admin`.
+The applications start it when they get `--holochain-config <conductor-config.yaml>`, and ask for the passphrase. They
+look for it next to their own program file, so build both:
+
+```bash
+cargo build -p holochain-moq-conductor -p holochain-moq-app-web
+target/debug/holochain-moq-app-web --holochain-config <conductor-config.yaml>
+```
 
 - **Data:** `--config` names an existing `conductor-config.yaml`, for example from `hc sandbox generate
   --in-process-lair`. The admin ports in it are ignored. The keystore must run in-process.

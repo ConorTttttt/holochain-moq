@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use holochain_moq_codec_av1::Av1Config;
-use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory, CLOSE_LIMIT};
+use holochain_moq_hdk_bridge::{Admin, ConductorConfig, HolochainPeerDirectory, CLOSE_LIMIT};
 use holochain_moq_node::{PeerDirectory, RealtimeNode, RetryPolicy};
 use holochain_moq_protocol::{AgentPubKeyB64, SessionId, StreamKind};
 use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
@@ -27,9 +27,14 @@ use std::{
 
 #[derive(Parser)]
 struct Args {
-    /// The conductor's admin websocket.
-    #[arg(long, default_value = "127.0.0.1:4444")]
-    admin: SocketAddr,
+    /// The `conductor-config.yaml` of your Holochain data. Holochain then runs inside this program's
+    /// own helper, without an admin port, and you are asked for the passphrase.
+    #[arg(long, required_unless_present = "admin", conflicts_with = "admin")]
+    holochain_config: Option<PathBuf>,
+    /// For tests and development: the open admin port of a conductor that already runs. Every
+    /// program on this computer can use such a port.
+    #[arg(long)]
+    admin: Option<SocketAddr>,
     /// The installed app id of the moq_directory hApp.
     #[arg(long, default_value = "moq_directory")]
     app_id: String,
@@ -140,14 +145,23 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
-    let directory = HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id))
-        .await
-        .context("connecting to the Holochain conductor")?;
+    let admin = Admin::from_options(
+        args.holochain_config.as_deref(),
+        args.admin,
+        std::slice::from_ref(&args.app_id),
+    )
+    .await
+    .context("starting Holochain")?;
+    let directory =
+        HolochainPeerDirectory::connect(ConductorConfig::new(admin.clone(), args.app_id))
+            .await
+            .context("connecting to the Holochain conductor")?;
     let node = RealtimeNode::new(directory);
     let directory = node.directory().clone();
     let result = run(node, args.command).await;
     // Whichever way the command ended.
     revoke_credentials(&directory).await;
+    admin.stop().await;
     result
 }
 

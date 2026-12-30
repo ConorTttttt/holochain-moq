@@ -15,6 +15,8 @@ use holochain_client::{AllowedOrigins, AppWebsocket, ClientAgentSigner};
 use holochain_moq_conductor_channel::{
     AdminRequest, AdminResponse, ConductorError, ConductorProcess,
 };
+use holochain_moq_hdk_bridge::{Admin, ConductorConfig as BridgeConfig, HolochainPeerDirectory};
+use holochain_moq_node::PeerDirectory;
 use holochain_zome_types::capability::GrantZomeCallCapabilityGrant;
 use holochain_zome_types::prelude::{
     GrantConstraint, GrantZomeCallCapabilityPayload, GrantedFunctions, ZomeCallGrant,
@@ -345,4 +347,28 @@ async fn the_helper_ends_when_the_application_is_killed() {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// The way the applications use it: every connection, credential and cleanup without an admin port.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bridge_works_through_the_helper() {
+    let data = Data::create();
+    let helper = Arc::new(data.start(PASSPHRASE).await.unwrap());
+    let admin = Admin::Helper(helper.clone());
+
+    let directory = HolochainPeerDirectory::connect(BridgeConfig::new(admin.clone(), APP_ID))
+        .await
+        .unwrap();
+    assert!(directory.list_streams().await.unwrap().is_empty());
+    directory.prepare_signing().await.unwrap();
+    assert_eq!(active_grants(&helper).await, 2, "reading and signing");
+
+    directory.close().await.unwrap();
+    assert_eq!(active_grants(&helper).await, 0);
+
+    admin.stop().await;
+    let after = helper.request(&AdminRequest::ListAppInterfaces).await;
+    assert!(matches!(after, Err(ConductorError::Stopped)), "{after:?}");
+    // Holochain has really ended: its data is free at once.
+    data.start(PASSPHRASE).await.unwrap().stop().await.unwrap();
 }

@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 holochain_conductor_api = "=0.7.3"
 holochain_serialized_bytes = "0.0.57"
+# Reads the passphrase without showing it.
+rpassword = "7"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

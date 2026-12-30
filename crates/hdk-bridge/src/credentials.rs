@@ -8,14 +8,14 @@
 use std::collections::{BTreeSet, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use holo_hash::{ActionHash, AgentPubKey};
 use holochain_client::{
-    AdminWebsocket, AllowedOrigins, AppWebsocket, CellId, CellInfo, ClientAgentSigner,
-    ConductorApiError, ExternIO, GrantedFunctions, SigningCredentials, ZomeCallTarget,
+    AllowedOrigins, AppWebsocket, CellId, CellInfo, ClientAgentSigner, ConductorApiError, ExternIO,
+    GrantedFunctions, SigningCredentials, ZomeCallTarget,
 };
 use holochain_conductor_api::ExternalApiWireError;
 use holochain_moq_node::DirectoryError;
@@ -26,6 +26,7 @@ use holochain_zome_types::prelude::{
 use rand::{rngs::OsRng, RngCore};
 use tokio::sync::Mutex;
 
+use crate::admin::AdminApi;
 use crate::{connection_error, ConductorConfig, ZomeCaller, SOCIAL_ZOME_NAME, ZOME_NAME};
 
 /// Start of the tag of every grant this crate makes. No other program may use it: [`connect`]
@@ -130,7 +131,7 @@ pub(crate) fn process_run_id() -> String {
 /// Not `AdminWebsocket::authorize_signing_credentials`: that gives every program that uses the
 /// client library the same tag, and hides the action hash that revoking needs.
 pub async fn issue(
-    admin: &AdminWebsocket,
+    admin: &(impl AdminApi + ?Sized),
     cell_id: &CellId,
     zome: &str,
     scope: &Scope,
@@ -175,9 +176,9 @@ pub async fn issue(
 /// Revoke the grants that earlier runs left on this cell, for example after a crash. A copy of the
 /// program that is still running loses its credentials too, and makes new ones on its next call.
 /// Best effort: what cannot be revoked now is tried again at the next start.
-async fn revoke_other_runs(admin: &AdminWebsocket, config: &ConductorConfig, cell_id: &CellId) {
+async fn revoke_other_runs(admin: &dyn AdminApi, config: &ConductorConfig, cell_id: &CellId) {
     let listed = admin
-        .list_capability_grants(config.installed_app_id.clone(), false)
+        .list_capability_grants(config.installed_app_id.clone())
         .await;
     let cells = match listed {
         Ok(info) => info.0,
@@ -230,12 +231,14 @@ impl ScopedCaller {
         config: ConductorConfig,
         cell: &'static CellScopes,
     ) -> Result<Self, DirectoryError> {
-        let admin = AdminWebsocket::connect(config.admin_addr, Some(config.origin.clone()))
+        let admin = config
+            .admin
+            .connect(&config.origin)
             .await
             .map_err(connection_error)?;
-        let cell_id = find_cell(&admin, &config).await?;
-        revoke_other_runs(&admin, &config, &cell_id).await;
-        let first = open(&admin, &config, &cell_id, cell.zome, &cell.scopes[0])
+        let cell_id = find_cell(&*admin, &config).await?;
+        revoke_other_runs(&*admin, &config, &cell_id).await;
+        let first = open(&*admin, &config, &cell_id, cell.zome, &cell.scopes[0])
             .await
             .map_err(connection_error)?;
         let agent = first.app_ws.my_pub_key.clone();
@@ -259,8 +262,8 @@ impl ScopedCaller {
             .ok_or_else(|| unauthorized(fn_name))
     }
 
-    async fn admin(&self) -> Result<AdminWebsocket, ConductorApiError> {
-        AdminWebsocket::connect(self.config.admin_addr, Some(self.config.origin.clone())).await
+    async fn admin(&self) -> Result<Arc<dyn AdminApi>, ConductorApiError> {
+        self.config.admin.connect(&self.config.origin).await
     }
 
     /// The connection that may call `fn_name`, opened now if this is the first use of its scope.
@@ -282,7 +285,7 @@ impl ScopedCaller {
             }
         }
         let scope = open(
-            &self.admin().await?,
+            &*self.admin().await?,
             &self.config,
             &self.cell_id,
             self.cell.zome,
@@ -382,11 +385,11 @@ pub(crate) fn without_secret(fn_name: &str, e: ConductorApiError) -> ConductorAp
 }
 
 async fn find_cell(
-    admin: &AdminWebsocket,
+    admin: &dyn AdminApi,
     config: &ConductorConfig,
 ) -> Result<CellId, DirectoryError> {
     let app_info = admin
-        .list_apps(None)
+        .list_apps()
         .await
         .map_err(connection_error)?
         .into_iter()
@@ -418,7 +421,7 @@ async fn find_cell(
 
 /// Create the credential for `scope` and a connection that signs with it.
 async fn open(
-    admin: &AdminWebsocket,
+    admin: &dyn AdminApi,
     config: &ConductorConfig,
     cell_id: &CellId,
     zome: &str,
@@ -438,7 +441,7 @@ async fn open(
         Some(interface) => interface.port,
         None => {
             admin
-                .attach_app_interface(0, None, origins, Some(config.installed_app_id.clone()))
+                .attach_app_interface(origins, config.installed_app_id.clone())
                 .await?
         }
     };

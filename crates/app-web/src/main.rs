@@ -30,12 +30,13 @@ use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use holochain_moq_app::App;
 use holochain_moq_hdk_bridge::{
-    ConductorConfig, HolochainPeerDirectory, HolochainSocialDirectory, CLOSE_LIMIT,
+    Admin, ConductorConfig, HolochainPeerDirectory, HolochainSocialDirectory, CLOSE_LIMIT,
     DEFAULT_SOCIAL_ROLE_NAME,
 };
 use holochain_moq_node::{RealtimeNode, SocialDirectory};
 use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Chosen not to collide with `screenshare`/`crates/app`'s own conventions
@@ -66,9 +67,14 @@ async fn shutdown_signal() {
 
 #[derive(Parser)]
 struct Args {
-    /// The conductor's admin websocket - same meaning and default as `holochain-moq-app`.
-    #[arg(long, default_value = "127.0.0.1:4444")]
-    admin: SocketAddr,
+    /// The `conductor-config.yaml` of your Holochain data. Holochain then runs inside this program's
+    /// own helper, without an admin port, and you are asked for the passphrase.
+    #[arg(long, required_unless_present = "admin", conflicts_with = "admin")]
+    holochain_config: Option<PathBuf>,
+    /// For tests and development: the open admin port of a conductor that already runs. Every
+    /// program on this computer can use such a port.
+    #[arg(long)]
+    admin: Option<SocketAddr>,
     /// The installed app id of the moq_directory hApp.
     #[arg(long, default_value = "moq_directory")]
     app_id: String,
@@ -141,17 +147,22 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.bind.is_loopback(), "--bind must be a loopback address");
     ensure!(
-        args.admin.ip().is_loopback(),
+        args.admin.is_none_or(|admin| admin.ip().is_loopback()),
         "--admin must be a loopback address"
     );
     let media_bind = args.media_bind()?;
 
-    // Startup: identical to `crates/app`'s own CLI - connect to the already-running
-    // conductor, construct the existing Holochain-backed directory, load identity, reach
-    // `Ready`. Identity provisioning and conductor/sandbox bootstrapping stay outside
-    // this binary, exactly as they do for `holochain-moq-app`.
+    // Startup: identical to `crates/app`'s own CLI - start Holochain on existing data (or use a
+    // running conductor), construct the Holochain-backed directory, load identity, reach `Ready`.
+    // Creating that data stays outside this binary, exactly as it does for `holochain-moq-app`.
+    let social_app_id = args.social_app_id.unwrap_or_else(|| args.app_id.clone());
+    let mut app_ids = vec![args.app_id.clone(), social_app_id.clone()];
+    app_ids.dedup();
+    let admin = Admin::from_options(args.holochain_config.as_deref(), args.admin, &app_ids)
+        .await
+        .context("starting Holochain")?;
     let directory =
-        HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id.clone()))
+        HolochainPeerDirectory::connect(ConductorConfig::new(admin.clone(), args.app_id))
             .await
             .context("connecting to the Holochain conductor")?;
     directory
@@ -197,10 +208,7 @@ async fn main() -> Result<()> {
     handle.media_bind = media_bind;
     handle.media_advertise = args.media_advertise;
     handle.synthetic_profile = args.synthetic_profile;
-    let mut social_cfg = ConductorConfig::new(
-        args.admin,
-        args.social_app_id.unwrap_or_else(|| args.app_id.clone()),
-    );
+    let mut social_cfg = ConductorConfig::new(admin.clone(), social_app_id);
     social_cfg.role_name = args.social_role;
     let mut social_connection = None;
     match HolochainSocialDirectory::connect(social_cfg).await {
@@ -258,5 +266,6 @@ async fn main() -> Result<()> {
     if tokio::time::timeout(CLOSE_LIMIT, revoke).await.is_err() {
         tracing::warn!("shutdown: gave up revoking credentials after {CLOSE_LIMIT:?}");
     }
+    admin.stop().await;
     result
 }
