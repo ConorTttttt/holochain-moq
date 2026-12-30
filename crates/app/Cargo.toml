@@ -19,11 +19,12 @@ holochain-moq-av-reconnect = { workspace = true }
 # view type meant for exactly this (a UI displaying live progress), not a dependency on
 # QUIC/MoQ/admission internals - `crates/app` never calls `holochain_moq_realtime` itself.
 holochain-moq-realtime = { workspace = true }
-# For the two existing video sources `screenshare`'s own CLI already offers (screen,
-# synthetic) - constructing one is the shell's job, exactly as `screenshare::main.rs`
+# For the existing video sources the Share flow offers (screen, camera, synthetic) -
+# constructing one is the shell's job, exactly as `screenshare::main.rs`
 # already does; encoding/publishing them stays in `Sharer`/`screenshare`.
 holochain-moq-video = { workspace = true }
 holochain-moq-screen-linux = { workspace = true }
+holochain-moq-camera-v4l = { workspace = true }
 holochain-moq-codec-av1 = { workspace = true }
 # For the `VideoSink` trait bound `App::start_watch` is generic over - the existing
 # decoded-media boundary `screenshare::ProgressSink`/`LumaDisplaySink` already implement;

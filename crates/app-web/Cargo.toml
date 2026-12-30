@@ -23,11 +23,12 @@ holochain-moq-playback = { workspace = true }
 # start_watch_encoded`'s queue yields, which `src/video_ws.rs` frames onto the browser
 # WebSocket wire format. This crate still never decodes it or touches QUIC/MoQ itself.
 holochain-moq-realtime = { workspace = true }
-# For the two existing video sources the Share flow offers (screen, synthetic) -
+# For the existing video sources the Share flow offers (screen, camera, synthetic) -
 # constructing one is the caller's job, exactly as `crates/app`'s own `main.rs` already
 # does; encoding/publishing stays in `Sharer`/`screenshare`.
 holochain-moq-video = { workspace = true }
 holochain-moq-screen-linux = { workspace = true }
+holochain-moq-camera-v4l = { workspace = true }
 holochain-moq-codec-av1 = { workspace = true }
 # For the still-encoded sound `App::start_watch_encoded_with_sound` hands over: the sink trait, the
 # packet type and its wire format. This crate never decodes it.
