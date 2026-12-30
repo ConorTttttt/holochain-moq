@@ -9,7 +9,7 @@ convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STAB
 | 1 | Signer budget | Keep the fair-share model for isolated testing only | No | No |
 | 2 | Audio and video | **APPROVED 2026-12-29, publishing and receiving implemented.** One endpoint, one admission, separate tracks; implement after 5. Two separate connections remain an option | No | New track names |
 | 3 | Allowlists | **APPROVED 2026-12-29, implemented.** The list stays with the publisher; the record names nobody | No | No |
-| 4 | App credential | **APPROVED 2026-12-30, implemented.** One credential per job, revoked on exit | No | No |
+| 4 | App credential | **APPROVED 2026-12-30, implemented.** One credential per job, revoked on exit. Both DNAs rebuilt, so a new network | Yes | No |
 | 5 | Session namespaces | **APPROVED 2026-12-29, implemented.** One namespace per session, published in the existing record; viewers check it | No | New namespace value |
 | 6 | Windows pin | **APPROVED 2026-12-23, applied.** Point release 1.0.22: see [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) | No | No |
 | 7 | Holochain upgrade | **APPROVED 2026-12-29, applied.** 0.7.3 with rebuilt DNAs, so a new network | Yes | Yes, in Holochain itself |
@@ -118,6 +118,10 @@ text for a refused call contains the secret, so the bridge replaces it.
 (`HolochainPeerDirectory::close`). After a crash the next start does it: connecting revokes every grant with our tag from another run, and
 leaves other programs' grants alone. That also cuts off a second copy that is still running. It gets `BadCapGrant` on its next call, creates
 a new credential and repeats the call once; the conductor checks the grant before it runs the function, so nothing happens twice.
+
+**DNA change (owner, 2026-12-30).** Revoking a grant writes a Delete record, and both DNAs refused every Delete, which the plan had missed.
+They now accept the deletion of an agent's own capability grant and still refuse every other one. Both have new hashes: every installation
+must be made again, and old data stays on the old network.
 
 **Why revoking matters.** A stolen credential also works from another node of the network, without access to this machine
 (`a_stolen_credential_works_from_another_node_until_it_is_revoked` in `crates/holochain-e2e/tests/social_dna.rs`).

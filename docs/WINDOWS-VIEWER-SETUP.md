@@ -98,9 +98,9 @@ $State = Join-Path $env:LOCALAPPDATA 'moq-qa\physical-native'
 $Bundle = Join-Path $State 'bundle'
 if (Test-Path (Join-Path $State '.hc')) { throw 'Already provisioned. Use the run command below.' }
 $BundleHashes = @{
-  'dna/workdir/moq_directory.dna' = '5686fd6ac5698d2020bdcf49522e3b63b645c73e1eec16fa4f04cb4ffe8c9208'
-  'dna/workdir/moq_directory.happ' = '420280c8b486f9481c1bd2a1cb6710115badc0be3c69f00abfcd6c290594f282'
-  'dnas/moq_social/workdir/moq_social.dna' = '94f17b941a900b7e3ac56e745c2694f0dd9cd126cb700f0bbb3b6e22b26a491e'
+  'dna/workdir/moq_directory.dna' = 'c23afd385f4c63c4cc20189c981b2174401db1c19941fb6de89763cb7762600a'
+  'dna/workdir/moq_directory.happ' = '1782bd1139329509ddd4843cdb72e77168b6eb5aa9d0bf983d936d5d07df294a'
+  'dnas/moq_social/workdir/moq_social.dna' = '37c881491e281d035d1fc09b0695c6138e385eeddb655d85c2e377f4225c6345'
 }
 foreach ($File in $BundleHashes.Keys) {
   if ((Get-FileHash -Algorithm SHA256 $File).Hash -ne $BundleHashes[$File]) {

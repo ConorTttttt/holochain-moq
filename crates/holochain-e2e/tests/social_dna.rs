@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 /// Exact baseline DNA hash captured from `dna/workdir/moq_directory.dna` at commit
 /// `fba4ccf0e11b9840d1f0fa6636d5450fe56fb1e5`.
-const BASELINE_DIRECTORY_DNA_HASH: &str = "uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS";
+const BASELINE_DIRECTORY_DNA_HASH: &str = "uhC0kGcz8Qkz4EG5iWZAHimDo1GBpSZm6F5KTJ2oSPCNkOKPCOKs1";
 
 const COORD_ZOME: &str = "moq_social_coordinator";
 const ADV_ZOME: &str = "moq_social_adversarial_coordinator";
@@ -74,11 +74,9 @@ fn category_base_hash(slug: &str) -> ExternalHash {
     ExternalHash::from_raw_32(digest.to_vec())
 }
 
-/// Build the test-only adversarial coordinator WASM and pack a temporary DNA bundle
-/// containing `moq_social_integrity` + `moq_social_coordinator` + `moq_social_adversarial_coordinator`.
-/// This bundle lives strictly in a temp directory and is never placed in `dnas/moq_social/workdir/`.
-fn build_adversarial_test_dna() -> (PathBuf, PathBuf) {
-    let social_dir = repo_root().join("dnas/moq_social");
+/// Build the zomes of a DNA workspace, including test-only ones. Returns the wasm directory.
+fn build_zomes(workspace: &str) -> PathBuf {
+    let dir = repo_root().join(workspace);
     let status = Command::new(env!("CARGO"))
         .args([
             "build",
@@ -87,64 +85,113 @@ fn build_adversarial_test_dna() -> (PathBuf, PathBuf) {
             "--target",
             "wasm32-unknown-unknown",
         ])
-        .current_dir(&social_dir)
+        .current_dir(&dir)
         .env_remove("RUSTFLAGS")
         .status()
-        .expect("run cargo build for moq_social workspace");
-    assert!(status.success(), "building moq_social zomes failed");
+        .expect("run cargo build for a DNA workspace");
+    assert!(status.success(), "building the zomes of {workspace} failed");
+    dir.join("target/wasm32-unknown-unknown/release")
+        .canonicalize()
+        .expect("canonicalize release target dir")
+}
 
+/// Pack a temporary test DNA from an integrity zome and its coordinators, each given as its name
+/// and wasm path. The bundle lives strictly in the returned temp directory and is never placed in
+/// a `workdir/`.
+fn pack_test_dna(
+    name: &str,
+    integrity: (&str, PathBuf),
+    coordinators: &[(&str, PathBuf)],
+) -> (PathBuf, PathBuf) {
     let tmp_dir = std::env::temp_dir().join(format!(
-        "moq-social-adv-test-{}-{}",
+        "{name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&tmp_dir).expect("create temp dir for adversarial DNA");
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir for the test DNA");
 
-    let target_dir = social_dir
-        .join("target/wasm32-unknown-unknown/release")
-        .canonicalize()
-        .expect("canonicalize release target dir");
-
-    let manifest = format!(
+    let mut manifest = format!(
         r#"---
 manifest_version: "0"
-name: moq_social_adversarial_test
+name: {name}
 integrity:
   network_seed: ~
   properties: ~
   zomes:
-    - name: moq_social_integrity
-      path: {}/moq_social_integrity.wasm
+    - name: {}
+      path: {}
 coordinator:
   zomes:
-    - name: moq_social_coordinator
-      path: {}/moq_social_coordinator.wasm
-      dependencies:
-        - name: moq_social_integrity
-    - name: moq_social_adversarial_coordinator
-      path: {}/moq_social_adversarial_coordinator.wasm
-      dependencies:
-        - name: moq_social_integrity
 "#,
-        target_dir.display(),
-        target_dir.display(),
-        target_dir.display(),
+        integrity.0,
+        integrity.1.display(),
     );
-    std::fs::write(tmp_dir.join("dna.yaml"), manifest).expect("write adversarial dna.yaml");
+    for (coordinator, wasm) in coordinators {
+        manifest.push_str(&format!(
+            r#"    - name: {coordinator}
+      path: {}
+      dependencies:
+        - name: {}
+"#,
+            wasm.display(),
+            integrity.0,
+        ));
+    }
+    std::fs::write(tmp_dir.join("dna.yaml"), manifest).expect("write the test dna.yaml");
 
     let status = Command::new("hc")
         .args(["dna", "pack", "."])
         .current_dir(&tmp_dir)
         .status()
-        .expect("run hc dna pack for adversarial test DNA");
-    assert!(status.success(), "packing adversarial test DNA failed");
+        .expect("run hc dna pack for the test DNA");
+    assert!(status.success(), "packing the test DNA failed");
 
-    let dna_path = tmp_dir.join("moq_social_adversarial_test.dna");
-    assert!(dna_path.exists(), "adversarial DNA file missing");
+    let dna_path = tmp_dir.join(format!("{name}.dna"));
+    assert!(dna_path.exists(), "test DNA file missing");
     (tmp_dir, dna_path)
+}
+
+/// `moq_social_integrity` + `moq_social_coordinator` + the test-only
+/// `moq_social_adversarial_coordinator`.
+fn build_adversarial_test_dna() -> (PathBuf, PathBuf) {
+    let wasm = build_zomes("dnas/moq_social");
+    pack_test_dna(
+        "moq_social_adversarial_test",
+        (
+            "moq_social_integrity",
+            wasm.join("moq_social_integrity.wasm"),
+        ),
+        &[
+            (COORD_ZOME, wasm.join("moq_social_coordinator.wasm")),
+            (
+                ADV_ZOME,
+                wasm.join("moq_social_adversarial_coordinator.wasm"),
+            ),
+        ],
+    )
+}
+
+/// The directory zomes + the adversarial coordinator, whose `raw_delete_entry` works in any DNA.
+fn build_adversarial_directory_dna() -> (PathBuf, PathBuf) {
+    let wasm = build_zomes("dna");
+    let social_wasm = build_zomes("dnas/moq_social");
+    pack_test_dna(
+        "moq_directory_adversarial_test",
+        (
+            "moq_directory_integrity",
+            wasm.join("moq_directory_integrity.wasm"),
+        ),
+        &[
+            ("moq_directory", wasm.join("moq_directory.wasm")),
+            (
+                ADV_ZOME,
+                social_wasm.join("moq_social_adversarial_coordinator.wasm"),
+            ),
+        ],
+    )
 }
 
 fn assert_validation_rejected<T: std::fmt::Debug, E: std::fmt::Debug>(
@@ -1709,4 +1756,88 @@ async fn calls_stay_fast_after_many_revoked_credentials() {
     )
     .unwrap();
     assert!(after < Duration::from_secs(1), "{before:?} -> {after:?}");
+}
+
+/// Deleting is allowed for one thing only: an agent's own capability grant, which is how Holochain
+/// revokes a credential. In both DNAs.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_agents_own_credentials_can_be_deleted() {
+    use holochain_client::AdminWebsocket;
+    use holochain_moq_hdk_bridge::credentials::{issue, DIRECTORY, SOCIAL};
+    use holochain_moq_protocol::{Endpoint, EndpointKind, PeerEndpoint, TransportIdentity};
+
+    const APP: &str = "moq-delete-test";
+    let (dir_tmp, dir_path) = build_adversarial_directory_dna();
+    let (social_tmp, social_path) = build_adversarial_test_dna();
+    let dnas = [
+        SweetDnaFile::from_bundle(&dir_path).await.unwrap(),
+        SweetDnaFile::from_bundle(&social_path).await.unwrap(),
+    ];
+    let mut conductors = standard_conductors(2).await;
+    let apps = conductors.setup_app(APP, &dnas).await.unwrap().into_inner();
+    conductors.exchange_peer_info().await;
+    let port = conductors[0].get_arbitrary_admin_websocket_port().unwrap();
+    let admin = AdminWebsocket::connect(
+        (std::net::Ipv4Addr::LOCALHOST, port),
+        Some("delete-test".into()),
+    )
+    .await
+    .unwrap();
+
+    for (i, cell, refusal) in [
+        (0, &DIRECTORY, "deleting entries is not supported"),
+        (1, &SOCIAL, "cannot be deleted"),
+    ] {
+        let alice = &apps[0].cells()[i];
+        let bob = &apps[1].cells()[i];
+        let entry: ActionHash = if i == 0 {
+            let endpoint = PeerEndpoint {
+                agent: alice.agent_pubkey().to_string(),
+                endpoint: Endpoint {
+                    kind: EndpointKind::Direct,
+                    address: "127.0.0.1:1".into(),
+                    transport_identity: TransportIdentity {
+                        fingerprint: [1; 32],
+                    },
+                },
+            };
+            conductors[0]
+                .call(&alice.zome(cell.zome), "publish_endpoint", endpoint)
+                .await
+        } else {
+            let profile = ChannelProfile {
+                display_name: "Alice".into(),
+                bio: String::new(),
+                avatar_url: None,
+            };
+            conductors[0]
+                .call(&alice.zome(cell.zome), "publish_profile", profile)
+                .await
+        };
+        let (_, grant) = issue(&admin, alice.cell_id(), cell.zome, &cell.scopes[0], "test")
+            .await
+            .unwrap();
+        await_consistency_s(60, [alice, bob]).await.unwrap();
+
+        // Her own entry, and her grant by somebody else.
+        let res: Result<ActionHash, _> = conductors[0]
+            .call_fallible(&alice.zome(ADV_ZOME), "raw_delete_entry", entry)
+            .await;
+        assert_validation_rejected(res, refusal);
+        let res: Result<ActionHash, _> = conductors[1]
+            .call_fallible(&bob.zome(ADV_ZOME), "raw_delete_entry", grant.clone())
+            .await;
+        assert_validation_rejected(res, refusal);
+
+        // Her own grant. The other node accepts it too.
+        admin
+            .revoke_zome_call_capability(alice.cell_id().clone(), grant)
+            .await
+            .unwrap();
+        await_consistency_s(60, [alice, bob]).await.unwrap();
+    }
+    assert!(valid_runs(&admin, APP).await.is_empty());
+
+    let _ = std::fs::remove_dir_all(dir_tmp);
+    let _ = std::fs::remove_dir_all(social_tmp);
 }

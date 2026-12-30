@@ -169,7 +169,7 @@ Each conductor test takes ~40s (two real conductors + gossip).
   failure by message text from `crates/realtime` (pinned by a test).
 - Presence (`Peer.last_seen`) is refreshed only when an endpoint is
   published. Everything is append-only; no delete/update of entries or
-  links. Loopback only; no NAT traversal or relay.
+  links, except that an agent can revoke its own capability grants. Loopback only; no NAT traversal or relay.
 
 ## Phase 1: run the hello-stream demo
 
