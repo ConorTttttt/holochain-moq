@@ -26,6 +26,11 @@ holochain-moq-realtime = { workspace = true }
 holochain-moq-node = { workspace = true }
 holochain-moq-hdk-bridge = { workspace = true }
 holochain-moq-codec-av1 = { workspace = true }
+# The optional sound of a share: its source, encoder and tracks.
+holochain-moq-audio = { workspace = true }
+holochain-moq-codec-opus = { workspace = true }
+holochain-moq-audio-transport = { workspace = true }
+holochain-moq-mic-alsa = { workspace = true }
 holochain-moq-video = { workspace = true }
 holochain-moq-av-reconnect = { workspace = true }
 holochain-moq-playback = { workspace = true }
@@ -46,3 +51,4 @@ async-trait = { workspace = true }
 # without a Holochain conductor (`crates/holochain-e2e` covers the real one).
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 base64 = "0.22"
+bytes = { workspace = true }

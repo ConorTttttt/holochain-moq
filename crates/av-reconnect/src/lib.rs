@@ -13,9 +13,14 @@
 //! synchronizes anything, and nothing here calls Holochain: discovery happens
 //! inside the reconnect controller, only while establishing a session.
 //!
+//! # Sound on the video's connection
+//!
+//! [`EncodedVideoHalf`] can also carry the sound of a share: both tracks use its one session, so
+//! they reconnect together and share one epoch. See [`AvHalf::play_encoded_with_sound`].
+//!
 //! # Two sessions, two halves
 //!
-//! One MoQ session currently carries one track, so video and audio are two
+//! In [`AvReconnectSubscriber`] each session carries one track, so video and audio are two
 //! independent sessions, each with its own discovered `(agent, Stream)`, and each
 //! half reconnects on its own. They share nothing; one may reconnect, complete or
 //! fail while the other is unaffected. (A peer's endpoint discovery returns one
@@ -52,7 +57,9 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use holochain_moq_audio_transport::{AudioReceiver, AudioTransportError};
+use holochain_moq_audio_transport::{
+    audio_info_track, audio_track, AudioReceiver, AudioTransportError,
+};
 use holochain_moq_av_subscribe::{ReceivedAudio, ReceivedVideo, VideoReceiveError, VideoReceiver};
 use holochain_moq_codec_opus::OpusConfig;
 use holochain_moq_media_timeline::TimelineError;
@@ -73,7 +80,9 @@ use thiserror::Error;
 use tokio::sync::watch;
 
 mod playback;
+mod sound;
 pub use playback::{EncodedVideoSink, PlayEnd};
+pub use sound::EncodedAudioSink;
 
 pub use holochain_moq_media_timeline::{AvSkew, MediaTimeline};
 
@@ -249,10 +258,63 @@ impl<D: PeerDirectory> AvHalf<D, EncodedFeed> {
         admission: Admission,
         admission_proof: AdmissionProof,
     ) -> Result<Self, AvReconnectError> {
-        let session = ReconnectingSubscriber::connect_live_admitted_with_proof(
+        Self::connect_encoded(
             node,
             agent,
             stream,
+            vec![],
+            policy,
+            clock,
+            admission,
+            admission_proof,
+        )
+        .await
+    }
+
+    /// [`connect_live_admitted_with_proof`](Self::connect_live_admitted_with_proof) that also asks
+    /// for the sound of the share, on the same connection. Read both with
+    /// [`play_encoded_with_sound`](Self::play_encoded_with_sound). A share without sound is not an
+    /// error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_live_admitted_with_sound(
+        node: Arc<RealtimeNode<D>>,
+        agent: AgentPubKeyB64,
+        stream: Stream,
+        policy: RetryPolicy,
+        clock: Clock,
+        admission: Admission,
+        admission_proof: AdmissionProof,
+    ) -> Result<Self, AvReconnectError> {
+        let added = vec![audio_track(&stream.track), audio_info_track(&stream.track)];
+        Self::connect_encoded(
+            node,
+            agent,
+            stream,
+            added,
+            policy,
+            clock,
+            admission,
+            admission_proof,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_encoded(
+        node: Arc<RealtimeNode<D>>,
+        agent: AgentPubKeyB64,
+        stream: Stream,
+        added_tracks: Vec<String>,
+        policy: RetryPolicy,
+        clock: Clock,
+        admission: Admission,
+        admission_proof: AdmissionProof,
+    ) -> Result<Self, AvReconnectError> {
+        let session = ReconnectingSubscriber::connect_live_admitted_with_tracks(
+            node,
+            agent,
+            stream,
+            added_tracks,
             policy,
             clock,
             admission,

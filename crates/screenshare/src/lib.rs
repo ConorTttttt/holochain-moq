@@ -25,7 +25,9 @@
 //! stops new and re-joins only, never a viewer that is already connected.
 
 use anyhow::Context;
-use holochain_moq_av_reconnect::{AvReconnectError, EncodedVideoHalf, EncodedVideoSink, VideoHalf};
+use holochain_moq_av_reconnect::{
+    AvReconnectError, EncodedAudioSink, EncodedVideoHalf, EncodedVideoSink, VideoHalf,
+};
 use holochain_moq_codec_av1::{Av1Config, Av1Source, QueuePolicy};
 use holochain_moq_media_timeline::MediaTimeline;
 use holochain_moq_node::{
@@ -39,7 +41,8 @@ use holochain_moq_protocol::{
     StreamKind, StreamLifecycle,
 };
 use holochain_moq_realtime::{
-    certs, publish_media, AccessControl, AccessPolicy, LiveStats, MoqLivePublication,
+    certs, publish_media, quic_transport::PreAdmissionLimits, AccessControl, AccessPolicy,
+    LiveStats, MoqLivePublication, MAX_SUBSCRIBER_SESSIONS,
 };
 use std::{
     future::Future,
@@ -59,6 +62,9 @@ pub use lease::{
     no_lease_hook, LeaseEventHook, LeaseHandle, LeasePolicy, LeasePolicyError, LeaseRenewalTask,
     LeaseState, LeaseStatus,
 };
+mod sound;
+use sound::{SoundPublisher, TimedVideo, VideoClock};
+pub use sound::{ShareSound, SoundHandle, SoundState};
 
 /// Stage 15.4: an observer told, by name, each time a Watch crosses a lifecycle boundary
 /// (`watch.discovery_started`, `watch.session_found`, `watch.connect_started`, ...) with an
@@ -156,6 +162,9 @@ pub struct Sharer {
     /// label - the transport, track and encoder are identical for every kind.
     stream_kind: StreamKind,
     media: MediaStatsHandle,
+    /// The sound and its tracks, until [`Self::run`] takes them. A mutex only because an audio
+    /// source need not be `Sync` while `&Sharer` is used across awaits.
+    sound: std::sync::Mutex<Option<SoundPublisher>>,
 }
 
 impl Sharer {
@@ -181,27 +190,7 @@ impl Sharer {
     /// the *same* session (with a new certificate) keeps its viewers, who reconnect to it. One
     /// that comes back with [`Self::bind`] is a new session, which they do not follow.
     pub fn bind_session(cfg: &ShareConfig, session_id: SessionId) -> anyhow::Result<Self> {
-        let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&cfg.cert_dir)
-            .context("creating the transport certificate")?;
-        let namespace = session_namespace(&session_id);
-        let publication = MoqLivePublication::bind(cfg.bind, &cert, &key, &namespace, TRACK)
-            .context("binding the MoQ server")?;
-        let endpoint = Endpoint {
-            kind: EndpointKind::Direct,
-            address: publication.local_addr().to_string(),
-            transport_identity: identity,
-        };
-        Ok(Self {
-            publication,
-            endpoint,
-            av1: cfg.av1.clone(),
-            session_ttl: cfg.session_ttl,
-            session_id,
-            allowed: None,
-            access: None,
-            stream_kind: StreamKind::Screen,
-            media: MediaStatsHandle::default(),
-        })
+        Self::bind_with_sound(cfg, session_id, None, None)
     }
 
     /// Like [`Self::bind`], but the session is *private* (Stage 14F): a connecting
@@ -220,23 +209,50 @@ impl Sharer {
         self_agent: AgentPubKeyB64,
         allowed: Vec<AgentPubKeyB64>,
     ) -> anyhow::Result<Self> {
+        let session_id = SessionId(uuid::Uuid::new_v4());
+        Self::bind_with_sound(cfg, session_id, Some((self_agent, allowed)), None)
+    }
+
+    /// Bind session `session_id`, optionally with `sound`. `private` is `None` for a public session
+    /// (see [`Self::bind`]), or this node's agent and the starting allow-list (see
+    /// [`Self::bind_with_allowed`]). The sound uses two more tracks on the same connections, behind
+    /// the same admission; without it the share is video-only.
+    pub fn bind_with_sound(
+        cfg: &ShareConfig,
+        session_id: SessionId,
+        private: Option<(AgentPubKeyB64, Vec<AgentPubKeyB64>)>,
+        sound: Option<ShareSound>,
+    ) -> anyhow::Result<Self> {
         let (cert, key, identity) = certs::generate_localhost_cert_with_identity(&cfg.cert_dir)
             .context("creating the transport certificate")?;
-        let session_id = SessionId(uuid::Uuid::new_v4());
-        let access = AccessControl::new(
-            session_id,
-            self_agent,
-            AccessPolicy::private(allowed.iter().cloned()),
-        );
-        let cache = Arc::new(std::sync::Mutex::new(allowed));
-        let publication = MoqLivePublication::bind_with_access_control(
+        let (allowed, access) = match private {
+            None => (None, None),
+            Some((self_agent, allowed)) => {
+                let policy = AccessPolicy::private(allowed.iter().cloned());
+                (
+                    Some(Arc::new(std::sync::Mutex::new(allowed))),
+                    Some(AccessControl::new(session_id, self_agent, policy)),
+                )
+            }
+        };
+        let added = if sound.is_some() {
+            sound::tracks(TRACK)
+        } else {
+            vec![]
+        };
+        let (publication, handles) = MoqLivePublication::bind_with_tracks(
             cfg.bind,
             &cert,
             &key,
             &session_namespace(&session_id),
             TRACK,
+            &added,
             Default::default(),
             access.clone(),
+            PreAdmissionLimits {
+                max_admitted_sessions: MAX_SUBSCRIBER_SESSIONS,
+                ..PreAdmissionLimits::default()
+            },
         )
         .context("binding the MoQ server")?;
         let endpoint = Endpoint {
@@ -250,10 +266,11 @@ impl Sharer {
             av1: cfg.av1.clone(),
             session_ttl: cfg.session_ttl,
             session_id,
-            allowed: Some(cache),
-            access: Some(access),
+            allowed,
+            access,
             stream_kind: StreamKind::Screen,
             media: MediaStatsHandle::default(),
+            sound: std::sync::Mutex::new(sound.map(|s| SoundPublisher::new(s, handles))),
         })
     }
 
@@ -351,16 +368,36 @@ impl Sharer {
     /// objects published. The encoder is the existing AV1 pipeline: live sources
     /// drop the oldest raw frame under pressure, and viewers' keyframe requests
     /// are served by it.
+    ///
+    /// The sound the sharer was bound with, if any, is published alongside. Only the video decides
+    /// when `run` returns: sound that ends, fails or stalls leaves it running (see
+    /// [`SoundHandle::state`]).
     pub async fn run(
         &mut self,
         source: Box<dyn holochain_moq_video::VideoFrameSource>,
         stop: impl Future<Output = ()>,
     ) -> anyhow::Result<u64> {
+        let sound = self.sound.get_mut().unwrap().take();
+        let clock = VideoClock::default();
+        let source: Box<dyn holochain_moq_video::VideoFrameSource> = if sound.is_some() {
+            Box::new(TimedVideo::new(source, clock.clone()))
+        } else {
+            source
+        };
         let mut av1 =
             Av1Source::from_video_source(self.av1.clone(), source, QueuePolicy::DropOldest)?
                 .with_keyframe_requests(self.publication.keyframe_requests());
         self.media.set(av1.stats());
-        publish_media(&mut self.publication, &mut av1, stop).await
+        let video = publish_media(&mut self.publication, &mut av1, stop);
+        let Some(sound) = sound else {
+            return video.await;
+        };
+        tokio::pin!(video);
+        tokio::select! {
+            result = &mut video => return result,
+            _ = sound.publish(clock) => {}
+        }
+        video.await
     }
 
     /// End the track cleanly: viewers see the publisher finish (no reconnect).
@@ -429,13 +466,32 @@ pub async fn share_kind<D: SessionDirectory>(
     on_live: impl FnOnce(&Session),
     stop: impl Future<Output = ()>,
 ) -> anyhow::Result<u64> {
-    let sharer = match allowed {
-        None => Sharer::bind(cfg)?,
-        Some(allowed) => {
-            let self_agent = node.directory().local_identity().await?;
-            Sharer::bind_with_allowed(cfg, self_agent, allowed)?
-        }
+    share_with_sound(
+        node, cfg, advertise, allowed, kind, source, None, on_live, stop,
+    )
+    .await
+}
+
+/// [`share_kind`] with optional `sound`, which is already open: a source that cannot be opened
+/// is an error before anything is announced. See [`Sharer::run`] for how the two interact.
+#[allow(clippy::too_many_arguments)]
+pub async fn share_with_sound<D: SessionDirectory>(
+    node: &RealtimeNode<D>,
+    cfg: &ShareConfig,
+    advertise: Option<String>,
+    allowed: Option<Vec<AgentPubKeyB64>>,
+    kind: StreamKind,
+    source: Box<dyn holochain_moq_video::VideoFrameSource>,
+    sound: Option<ShareSound>,
+    on_live: impl FnOnce(&Session),
+    stop: impl Future<Output = ()>,
+) -> anyhow::Result<u64> {
+    let private = match allowed {
+        None => None,
+        Some(allowed) => Some((node.directory().local_identity().await?, allowed)),
     };
+    let session_id = SessionId(uuid::Uuid::new_v4());
+    let sharer = Sharer::bind_with_sound(cfg, session_id, private, sound)?;
     share_inner(
         node,
         sharer.with_stream_kind(kind),
@@ -960,13 +1016,44 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
     stop: impl Future<Output = ()>,
     probe: WatchProbe,
 ) -> Result<PlayEnd, WatchError> {
+    watch_encoded_with_sound(
+        node,
+        id,
+        sink,
+        None,
+        policy,
+        clock,
+        admission_proof,
+        on_connected,
+        stop,
+        probe,
+    )
+    .await
+}
+
+/// [`watch_encoded_probed`] that also gives the sound of the share, if it has any, to `sound`.
+/// The sound uses the video's connection, reconnects with it and shares its epochs. It never
+/// decides how the watch goes. `None` asks the publisher for the video only.
+#[allow(clippy::too_many_arguments)]
+pub async fn watch_encoded_with_sound<D: SessionDirectory + 'static, S: EncodedVideoSink>(
+    node: Arc<RealtimeNode<D>>,
+    id: &SessionId,
+    sink: &mut S,
+    sound: Option<&mut dyn EncodedAudioSink>,
+    policy: RetryPolicy,
+    clock: Clock,
+    admission_proof: AdmissionProof,
+    on_connected: impl FnOnce(tokio::sync::watch::Receiver<ConnectionState>),
+    stop: impl Future<Output = ()>,
+    probe: WatchProbe,
+) -> Result<PlayEnd, WatchError> {
     tokio::pin!(stop);
     probe("watch.discovery_started", None);
     let Some(session) = find_joinable_session_with_retry(
         &node,
         id,
         &clock,
-        DiscoveryRetryPolicy::default(),
+        DiscoveryRetryPolicy::joining(),
         &probe,
         &mut stop,
     )
@@ -990,24 +1077,45 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
     let admission_proof = if is_private { admission_proof } else { None };
     let result: Result<PlayEnd, AvReconnectError> = async {
         probe("watch.connect_started", None);
+        let with_sound = sound.is_some();
+        let connect = async {
+            if with_sound {
+                EncodedVideoHalf::connect_live_admitted_with_sound(
+                    node,
+                    publisher,
+                    stream,
+                    policy,
+                    clock,
+                    admission,
+                    admission_proof,
+                )
+                .await
+            } else {
+                EncodedVideoHalf::connect_live_admitted_with_proof(
+                    node,
+                    publisher,
+                    stream,
+                    policy,
+                    clock,
+                    admission,
+                    admission_proof,
+                )
+                .await
+            }
+        };
         let half_opt = tokio::select! {
             biased;
             _ = &mut stop => None,
-            connected = EncodedVideoHalf::connect_live_admitted_with_proof(
-                node,
-                publisher,
-                stream,
-                policy,
-                clock,
-                admission,
-                admission_proof,
-            ) => Some(connected?),
+            connected = connect => Some(connected?),
         };
         let Some(mut half) = half_opt else {
             return Ok(PlayEnd::Stopped);
         };
         on_connected(half.state_watch());
-        Ok(half.play_encoded(sink, stop).await?)
+        match sound {
+            Some(sound) => half.play_encoded_with_sound(sink, sound, stop).await,
+            None => half.play_encoded(sink, stop).await,
+        }
     }
     .await;
     classify_watch_result(result, id, &session_ended)

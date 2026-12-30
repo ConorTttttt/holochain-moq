@@ -146,6 +146,41 @@ async function api(base, route, { method = 'GET', body, token } = {}) {
   return { status: response.status, json };
 }
 
+// CI logs are public: print only event names, times and fixed outcome names from the
+// app's recorder. Free-form details are dropped, except a bare retry counter.
+async function printWatchEvents(name, base) {
+  try {
+    const { status, json } = await api(base, '/diagnostics');
+    const watch = json?.recent?.find(op => op.kind === 'watch');
+    if (!watch) {
+      console.error(`  ${name}: no watch recorded (diagnostics HTTP ${status})`);
+      return;
+    }
+    console.error(sanitize(`  ${name}: watch at ${watch.phase} for ${watch.phase_age_ms} ms, ` +
+      `outcome ${watch.terminal ?? 'none yet'}, failure ${watch.failure_kind ?? 'none'}`));
+    for (const event of watch.events) {
+      const attempt = /^attempt \d+$/.test(event.detail ?? '') ? ` (${event.detail})` : '';
+      console.error(sanitize(`    ${event.at_ms} ms ${event.name}${attempt}`));
+    }
+  } catch (error) {
+    // Never replace the timeout being explained.
+    console.error(`  ${name}: watch events unavailable (${error.name})`);
+  }
+}
+
+// `until` for a viewer's video: a timeout also prints what each viewer's watch did.
+async function untilVideo(description, viewers, probe, timeout) {
+  try {
+    return await until(description, probe, timeout);
+  } catch (error) {
+    if (error.message.startsWith('Timed out waiting for ')) {
+      console.error(`${error.message}; watch events:`);
+      for (const [name, base] of Object.entries(viewers)) await printWatchEvents(name, base);
+    }
+    throw error;
+  }
+}
+
 async function expectStatus(base, route, status, options) {
   const result = await api(base, route, options);
   assert.equal(result.status, status, `${options?.method ?? 'GET'} ${route.split('/').slice(0, 2).join('/')}`);
@@ -463,7 +498,7 @@ async function main() {
       secondGrant = await watch(second, publicId);
       const firstVideo = openVideo(viewer, firstGrant.token);
       const secondVideo = openVideo(second, secondGrant.token);
-      await until('both subscribers receive AV1 keyframes and media', () =>
+      await untilVideo('both subscribers receive AV1 keyframes and media', { viewer, 'second-viewer': second }, () =>
         [firstVideo, secondVideo].every(s => s.opened && s.frames >= 3 && s.keys > 0));
       await check(ownershipCheck, async () => {
         assert.ok(firstGrant.token !== secondGrant.token, 'independent watches must have distinct credentials');
@@ -474,7 +509,7 @@ async function main() {
         assert.equal(await videoUpgradeStatus(viewer, secondGrant.token), 403);
         await stop(viewer, firstGrant);
         const before = secondVideo.frames;
-        await until('second subscriber remains live after first stops', () => secondVideo.frames > before + 2);
+        await untilVideo('second subscriber remains live after first stops', { 'second-viewer': second }, () => secondVideo.frames > before + 2);
       });
     } finally {
       await stop(viewer, firstGrant);
@@ -578,7 +613,7 @@ async function main() {
       await page.getByRole('button', { name: /^(watch( live)?|watch Live QA Public AV1 by .+)$/i }).last().click({ timeout: 20_000 });
     };
     const paints = () => page.evaluate(() => window.qaVideoPaints);
-    const decode = () => until('decoded AV1 frames painted to the canvas', async () => (await paints()) >= 3, 20_000);
+    const decode = () => untilVideo('decoded AV1 frames painted to the canvas', { viewer }, async () => (await paints()) >= 3, 20_000);
     const playback = await check('browser real Browse and AV1 canvas playback', async () => {
       await page.goto(ui + '/?backend=real');
       const support = await page.evaluate(async () => ({
@@ -611,7 +646,7 @@ async function main() {
         try {
           await until('replacement video socket', async () =>
             (await page.evaluate(() => window.qaVideoSockets)) > interruption.connections, 12_000);
-          await until('new decoded frames on the replacement socket', async () =>
+          await untilVideo('new decoded frames on the replacement socket', { viewer }, async () =>
             (await paints()) >= interruption.paints + 3, 15_000);
           const after = await expectStatus(viewer, '/state', 200);
           assert.equal(after.watch?.watch_id, before.watch.watch_id, 'recovery must reuse the original watch');
@@ -629,7 +664,7 @@ async function main() {
         const started = performance.now();
         await page.reload({ waitUntil: 'domcontentloaded', timeout: 8_000 });
         assert.equal(new URL(page.url()).searchParams.get('backend'), 'real');
-        await until('decoded AV1 frames after reload', async () => (await paints()) >= 3, 8_000);
+        await untilVideo('decoded AV1 frames after reload', { viewer }, async () => (await paints()) >= 3, 8_000);
         const after = await expectStatus(viewer, '/state', 200);
         assert.equal(after.watch?.watch_id, before.watch.watch_id, 'refresh must reuse the original watch');
         const connections = await page.evaluate(() => window.qaVideoSocketStats);
@@ -661,7 +696,7 @@ async function main() {
           assert.equal(await other.getByRole('button', { name: 'Leave Stream' }).count(), 0);
           await page.bringToFront();
           const before = await paints();
-          await until('the original tab still receives video', async () => (await paints()) >= before + 3, 8_000);
+          await untilVideo('the original tab still receives video', { viewer }, async () => (await paints()) >= before + 3, 8_000);
           assert.ok((await expectStatus(viewer, '/state', 200)).watch?.watch_id === watchId, 'the original watch was replaced');
           assert.equal(await other.evaluate(() => window.qaVideoPaints), 0);
           assert.ok(!sockets.some(url => url === '/api/watch/video' || url === '/api/watch/audio'),
@@ -715,7 +750,7 @@ async function main() {
       const grant = await watch(viewer, id);
       try {
         const video = openVideo(viewer, grant.token);
-        await until('authorised viewer receives AV1 media', () => video.opened && video.frames >= 3 && video.keys > 0);
+        await untilVideo('authorised viewer receives AV1 media', { viewer }, () => video.opened && video.frames >= 3 && video.keys > 0);
       } finally {
         await stop(viewer, grant);
       }
