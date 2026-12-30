@@ -337,7 +337,10 @@ async fn the_helper_ends_when_the_application_is_killed() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match data.start(PASSPHRASE).await {
-            Ok(helper) => break drop(helper.stop().await.unwrap()),
+            Ok(helper) => {
+                helper.stop().await.unwrap();
+                break;
+            }
             Err(e) => assert!(Instant::now() < deadline, "still in use: {e}"),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
