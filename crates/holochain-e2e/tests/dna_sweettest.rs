@@ -10,6 +10,12 @@ use holochain_moq_protocol::{
     Stream, StreamId, StreamKind, StreamLifecycle,
 };
 
+#[cfg(target_os = "linux")]
+#[test]
+fn openssl_is_not_shut_down_under_conductors_at_exit() {
+    conductors::assert_openssl_survives_exit("openssl_is_not_shut_down_under_conductors_at_exit");
+}
+
 async fn call_publish_endpoint(
     net: &Network,
     i: usize,
