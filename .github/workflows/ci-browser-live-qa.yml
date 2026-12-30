@@ -85,12 +85,13 @@ jobs:
             linux-browser-qa-bin-${{ env.RUST_TOOLCHAIN }}-
 
       - name: Build holochain-moq-app-web (--locked)
-        # Without optimization the encoder manages 3 pictures a second, 2 s late: too slow to
-        # check that picture and sound are in time.
+        # rav1e's generic code is compiled into this crate. Unoptimized, it manages 3 pictures a
+        # second, 2 s late: too slow to check that picture and sound are in time.
         run: >-
           cargo build --locked -p holochain-moq-app-web
-          --config 'profile.dev.package.rav1e.opt-level=3'
-          --config 'profile.dev.package.v_frame.opt-level=3'
+          --config 'profile.dev.package.holochain-moq-codec-av1.opt-level=3'
+          --config 'profile.dev.package.holochain-moq-codec-av1.debug-assertions=false'
+          --config 'profile.dev.package.holochain-moq-codec-av1.overflow-checks=false'
 
       - name: Upload app-web binary for browser QA jobs
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
