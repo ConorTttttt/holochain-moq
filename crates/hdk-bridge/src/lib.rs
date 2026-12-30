@@ -15,10 +15,7 @@
 
 use async_trait::async_trait;
 use holo_hash::{ActionHash, AgentPubKey};
-use holochain_client::{
-    AdminWebsocket, AllowedOrigins, AppWebsocket, AuthorizeSigningCredentialsPayload, CellInfo,
-    ClientAgentSigner, ConductorApiError, DynAgentSigner, ExternIO, ZomeCallTarget,
-};
+use holochain_client::{ConductorApiError, ExternIO};
 use holochain_moq_node::{DirectoryError, PeerDirectory, SessionDirectory};
 use holochain_moq_protocol::{
     AgentPubKeyB64, Challenge, Endpoint, EndpointAdvertisement, EndpointKind, Peer, PeerEndpoint,
@@ -27,6 +24,7 @@ use holochain_moq_protocol::{
 use serde::{de::DeserializeOwned, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 
+pub mod credentials;
 pub mod social;
 pub use social::{HolochainSocialDirectory, DEFAULT_SOCIAL_ROLE_NAME, SOCIAL_ZOME_NAME};
 
@@ -44,28 +42,9 @@ pub const DEFAULT_ROLE_NAME: &str = "moq_directory";
 pub trait ZomeCaller: Send + Sync {
     fn local_agent(&self) -> AgentPubKey;
     async fn call(&self, fn_name: &str, payload: ExternIO) -> Result<ExternIO, ConductorApiError>;
-}
-
-struct AppWebsocketCaller {
-    app_ws: AppWebsocket,
-    role_name: String,
-}
-
-#[async_trait]
-impl ZomeCaller for AppWebsocketCaller {
-    fn local_agent(&self) -> AgentPubKey {
-        self.app_ws.my_pub_key.clone()
-    }
-
-    async fn call(&self, fn_name: &str, payload: ExternIO) -> Result<ExternIO, ConductorApiError> {
-        self.app_ws
-            .call_zome(
-                ZomeCallTarget::RoleName(self.role_name.clone()),
-                ZOME_NAME.into(),
-                fn_name.into(),
-                payload,
-            )
-            .await
+    /// Do now what the first call of `fn_name` would otherwise do first (create a credential).
+    async fn prepare(&self, _fn_name: &str) -> Result<(), ConductorApiError> {
+        Ok(())
     }
 }
 
@@ -138,9 +117,9 @@ impl HolochainPeerDirectory {
         Self { caller }
     }
 
-    /// Connect to a running conductor: admin websocket -> app interface +
-    /// auth token -> zome-call signing credentials for the DNA's cell ->
-    /// `AppWebsocket`. The app must already be installed and enabled.
+    /// Connect to a running conductor, with a credential that can only
+    /// read. Publishing and signing get their own credential when first used (see
+    /// [`credentials`]). The app must already be installed and enabled.
     pub async fn connect(config: ConductorConfig) -> Result<Self, DirectoryError> {
         Ok(Self::with_caller(Self::connect_zome_caller(config).await?))
     }
@@ -152,79 +131,8 @@ impl HolochainPeerDirectory {
     pub async fn connect_zome_caller(
         config: ConductorConfig,
     ) -> Result<Arc<dyn ZomeCaller>, DirectoryError> {
-        let admin = AdminWebsocket::connect(config.admin_addr, Some(config.origin.clone()))
-            .await
-            .map_err(connection_error)?;
-
-        let app_info = admin
-            .list_apps(None)
-            .await
-            .map_err(connection_error)?
-            .into_iter()
-            .find(|a| a.installed_app_id == config.installed_app_id)
-            .ok_or_else(|| {
-                DirectoryError::BackendConnectionFailed(
-                    format!("app {:?} is not installed", config.installed_app_id).into(),
-                )
-            })?;
-        let cell_id = app_info
-            .cell_info
-            .get(&config.role_name)
-            .and_then(|cells| {
-                cells.iter().find_map(|c| match c {
-                    CellInfo::Provisioned(p) => Some(p.cell_id.clone()),
-                    _ => None,
-                })
-            })
-            .ok_or_else(|| {
-                DirectoryError::BackendConnectionFailed(
-                    format!(
-                        "app has no provisioned cell for role {:?}",
-                        config.role_name
-                    )
-                    .into(),
-                )
-            })?;
-
-        let signer = ClientAgentSigner::default();
-        let credentials = admin
-            .authorize_signing_credentials(AuthorizeSigningCredentialsPayload {
-                cell_id: cell_id.clone(),
-                functions: None,
-            })
-            .await
-            .map_err(connection_error)?;
-        signer.add_credentials(cell_id.clone(), credentials);
-        let dyn_signer: DynAgentSigner = signer.into();
-
-        let app_port = admin
-            .attach_app_interface(
-                0,
-                None,
-                AllowedOrigins::from(config.origin.clone()),
-                Some(config.installed_app_id.clone()),
-            )
-            .await
-            .map_err(connection_error)?;
-        let token = admin
-            .issue_app_auth_token(config.installed_app_id.clone().into())
-            .await
-            .map_err(connection_error)?
-            .token;
-
-        let app_ws = AppWebsocket::connect(
-            (std::net::Ipv4Addr::LOCALHOST, app_port),
-            token,
-            dyn_signer,
-            Some(config.origin),
-        )
-        .await
-        .map_err(connection_error)?;
-
-        Ok(Arc::new(AppWebsocketCaller {
-            app_ws,
-            role_name: config.role_name,
-        }))
+        let caller = credentials::ScopedCaller::connect(config, &credentials::DIRECTORY).await?;
+        Ok(Arc::new(caller))
     }
 
     /// The typed zome call every `PeerDirectory` method goes through.
@@ -260,6 +168,17 @@ impl HolochainPeerDirectory {
     /// BEFORE it signs, and `sign_admission_proof` still verifies the signer's returned agent.
     pub fn local_agent(&self) -> AgentPubKeyB64 {
         self.local()
+    }
+
+    /// Create the credential for [`Self::sign_admission_proof`] now. Call this before dialling a
+    /// publisher: it closes a connection that has not proved admission within a few seconds, and
+    /// creating the credential writes to the source chain.
+    pub async fn prepare_signing(&self) -> Result<(), DirectoryError> {
+        const CALL: &str = "sign_admission_proof";
+        self.caller
+            .prepare(CALL)
+            .await
+            .map_err(|e| translate_client_error(CALL, e))
     }
 
     /// Stage 14F: prove this agent's admission to `session_id` over `challenge`, via a
