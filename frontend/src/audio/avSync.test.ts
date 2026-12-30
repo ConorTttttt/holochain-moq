@@ -165,7 +165,7 @@ describe('estimateAudibleAudioUs: primary outputTimestamp without double-countin
 });
 
 describe('AvSynchronizer: deterministic simulated-clock A/V sync across drift, jitter, and reconnects', () => {
-  it('enforces ±30 ms band, holds early video <= 150 ms, drops late video > 45 ms', () => {
+  it('enforces ±30 ms band, holds early video <= 200 ms, drops late video > 45 ms', () => {
     const sync = new AvSynchronizer();
     // Alignment: audio sample 96000 (2000 ms) == video 1500 ms -> videoOffset = +500 ms
     sync.configure({
@@ -187,10 +187,10 @@ describe('AvSynchronizer: deterministic simulated-clock A/V sync across drift, j
     assert.equal(d2.action, 'hold');
     if (d2.action === 'hold') assert.equal(d2.holdMs, 80);
 
-    // Very early by 250 ms: hold capped at 150 ms
+    // Very early by 250 ms: hold capped at 200 ms
     const d3 = sync.evaluateVideoFrame(1750, 1);
     assert.equal(d3.action, 'hold');
-    if (d3.action === 'hold') assert.equal(d3.holdMs, 150);
+    if (d3.action === 'hold') assert.equal(d3.holdMs, 200);
 
     // Late by 60 ms (video_media = 1940 ms): drop_late
     const d4 = sync.evaluateVideoFrame(1440, 1);

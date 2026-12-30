@@ -19,6 +19,14 @@ export function recordSound() {
         return true;
       }
     });`], { type: 'text/javascript' }));
+  /** A context time, and the page time at which it is heard. */
+  function heardAt(current) {
+    const { contextTime, performanceTime } = current.getOutputTimestamp();
+    // Firefox takes the output latency off both times (AudioContext::GetOutputTimestamp in Gecko),
+    // so its pair would put the sound that much too early. Its context time is what is heard now.
+    const firefox = navigator.userAgent.includes('Firefox');
+    return { contextTime, performanceTime: firefox && performanceTime > 0 ? performance.now() : performanceTime };
+  }
   let blocks = [];
   let clock = [];
   let context = null;
@@ -46,7 +54,7 @@ export function recordSound() {
         tapped = tap(current);
         const timer = setInterval(() => {
           if (current !== context || current.state === 'closed') return clearInterval(timer);
-          const { contextTime, performanceTime } = current.getOutputTimestamp();
+          const { contextTime, performanceTime } = heardAt(current);
           if (performanceTime > 0) clock.push(performanceTime - contextTime * 1000);
           if (clock.length > 1000) clock.shift();
         }, 50);
@@ -85,7 +93,7 @@ export function recordSound() {
     // The page also decodes demo video, on canvases that are not shown.
     if (relation && heard && this.canvas.isConnected && typeof VideoFrame !== 'undefined' && source instanceof VideoFrame) {
       const now = performance.now();
-      const { contextTime, performanceTime } = heard.context.getOutputTimestamp();
+      const { contextTime, performanceTime } = heardAt(heard.context);
       const sinceAnchor = contextTime * 1000 + now - performanceTime - heard.contextFrameIndex * 1000 / heard.outputSampleRate;
       const soundMs = (heard.sourceSamplePos - relation.sample) * 1000 / relation.rate + sinceAnchor;
       offsets.push({ at: now, timestampMs: source.timestamp / 1000, ms: soundMs - (source.timestamp / 1000 - relation.videoMs) });
@@ -143,7 +151,7 @@ export function recordSound() {
       const codes = Uint16Array.from(samples, s => Math.round(Math.max(-1, Math.min(1, s)) * 32767));
       let text = '';
       for (let i = 0; i < codes.length; i += 8192) text += String.fromCharCode(...codes.subarray(i, i + 8192));
-      return { sampleRate, startMs: first / sampleRate * 1000 + offset, text };
+      return { sampleRate, startMs: first / sampleRate * 1000 + offset, latencyMs: context.outputLatency * 1000, text };
     },
   };
 }
