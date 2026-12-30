@@ -123,13 +123,14 @@ jobs:
         id: workspace-check
         run: cargo check --locked --workspace --all-targets
 
+      # The conductor crate builds all of Holochain; ci-conductor.yml tests it.
       - name: Non-E2E workspace tests (--locked)
         # Each loopback test may own a multithreaded Tokio runtime. Bound both
         # levels of parallelism to avoid starving timed audio and reconnect fixtures.
         env:
           RUST_TEST_THREADS: "2"
           TOKIO_WORKER_THREADS: "2"
-        run: cargo test --locked --workspace --exclude holochain-moq-e2e --exclude holochain-moq-app-web
+        run: cargo test --locked --workspace --exclude holochain-moq-e2e --exclude holochain-moq-app-web --exclude holochain-moq-conductor
 
       - name: Run app-web regression tests serially (--locked)
         if: ${{ !cancelled() && steps.workspace-check.outcome == 'success' }}

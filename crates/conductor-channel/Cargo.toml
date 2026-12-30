@@ -1,0 +1,16 @@
+[package]
+name = "holochain-moq-conductor-channel"
+description = "The private channel between an application and the helper program that runs Holochain (crates/conductor): starting the helper, and admin requests without an admin port. Does not depend on the conductor itself."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+holochain_conductor_api = "=0.7.3"
+holochain_serialized_bytes = "0.0.57"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
