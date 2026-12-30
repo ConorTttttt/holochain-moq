@@ -1077,8 +1077,9 @@ pub async fn watch_encoded_with_sound<D: SessionDirectory + 'static, S: EncodedV
     let admission_proof = if is_private { admission_proof } else { None };
     let result: Result<PlayEnd, AvReconnectError> = async {
         probe("watch.connect_started", None);
+        let with_sound = sound.is_some();
         let connect = async {
-            if sound.is_some() {
+            if with_sound {
                 EncodedVideoHalf::connect_live_admitted_with_sound(
                     node,
                     publisher,
