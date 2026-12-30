@@ -210,6 +210,8 @@ pub struct StreamCapabilitiesView {
     pub default_encoder: &'static str,
     pub profiles: Vec<StreamProfileView>,
     pub encoders: Vec<EncoderCapabilityView>,
+    /// The values `POST /api/share` takes as `sound` on this host.
+    pub sound_sources: Vec<&'static str>,
     pub limits: StreamLimitsView,
 }
 
@@ -317,6 +319,12 @@ impl HostCapabilities {
                     supports_in_flight: true,
                 },
             ],
+            // The microphone backend uses ALSA.
+            sound_sources: if cfg!(target_os = "linux") {
+                vec!["none", "microphone"]
+            } else {
+                vec!["none"]
+            },
             limits: StreamLimitsView {
                 min_width: MIN_WIDTH,
                 max_width: MAX_WIDTH,

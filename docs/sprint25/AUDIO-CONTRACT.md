@@ -187,8 +187,8 @@ Verified directly against `crates/audio/src/frame.rs`, `crates/audio-transport/s
 
 - **Server (`EncodedAudioQueue`, §11):** Capped at `160 ms` duration, `16` packets, and `64 KiB` payload bytes (whichever is reached first), with `160 ms` pre-send age expiry and `250 ms` per-send write deadline.
 - **Browser decode submit queue:** Capped at `<= 8` packets (`<= 160 ms`) and `<= 32 KiB`.
-- **Main -> Worklet `MessagePort` backpressure:** Explicit credit pool of `8` credits (`<= 160 ms` of transferable `Float32Array` PCM blocks) so `MessagePort` cannot grow unbounded.
-- **Worklet PCM ring buffer:** `40–60 ms` prebuffer target (default `50 ms`), `160 ms` hard ceiling.
+- **Main -> Worklet `MessagePort` backpressure:** Explicit credit pool of `8` credits (`<= 160 ms` of transferable `Float32Array` PCM blocks), or as many blocks as fill the ring when §18 has made it longer, so `MessagePort` cannot grow unbounded.
+- **Worklet PCM ring buffer:** `40–60 ms` prebuffer target (default `50 ms`), `160 ms` hard ceiling. If the picture is always later than the sound, §18 raises both together, to at most `400 ms` and `510 ms`.
 - **SAB / COOP-COEP assessment:** Neither `crates/app-web` nor `frontend/vite.config.ts` sets `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` (`crossOriginIsolated === false`), so primary browser playback uses credit-bounded `MessagePort` transfers (zero `SharedArrayBuffer` requirement). A future feature-detected SAB ring may sit behind the same worklet interface if deployment headers are later added.
 
 ## 16. Queue Overflow & Discontinuities
@@ -216,10 +216,11 @@ Honest assessment: the current native stack provides independent zero-based cloc
 1. **`audio_master`:** Active **only** when `has_av_alignment == 1`, audio is playing, and `clock_source != "unavailable"`:
    - Maps both streams onto `MediaTimeline::aligned` (`audio_offset_us = 0`, `video_offset_us = floor(align_audio_start_sample * 1e6 / sample_rate) - align_video_timestamp_ms * 1000`).
    - Target alignment window: `±30 ms`.
-   - Early video frame: hold in a 1-frame slot for at most `150 ms`.
-   - Late video frame (`> 45 ms` behind audio clock): drop in favour of current frames (`av_video_dropped_late`).
+   - Early video frame: hold for at most `150 ms`. Up to 6 frames wait at once; each is closed when painted or replaced.
+   - Late video frame (`> 45 ms` behind audio clock): drop in favour of current frames (`av_video_dropped_late`), but never more than `100 ms` of video in a row, and in the main-thread player only if a newer frame is already waiting to be decoded. The picture never freezes.
+   - Picture out of reach for 30 frames in a row (`> 45 ms` late, or `> 150 ms` early): move the sound by the smallest skew seen, by changing the prebuffer (`50` to `400 ms`). The worklet pauses until that much is buffered, or skips its oldest PCM. Nothing is flushed.
    - Sustained device-clock drift: bounded resampling correction within `±0.25%` (`[0.9975, 1.0025]`).
-   - Discontinuity (`|error| > 150 ms` or epoch change): re-anchor / rebuffer both timelines.
+   - Epoch change: re-anchor both timelines. A new `0x02` that changes only the alignment pair re-anchors without touching the decoder or any queue; publishers send it about a second after the sound starts.
 2. **`unaligned`:** Active when `has_av_alignment == 0`: audio plays smoothly on its own sample clock, video renders via `LatestFrameSlot`, and `av_skew_ms` is reported as `null` (never fabricated from arrival time).
 3. **`video_only`:** Active when muted, suspended, or audio unavailable; video renders via bounded `LatestFrameSlot` unaffected by audio state.
 

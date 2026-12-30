@@ -553,6 +553,67 @@ describe('WatchAudioController lifecycle, auth, backpressure, and teardown', () 
     h.controller.dispose();
   });
 
+  it('takes a new alignment without interrupting the sound', async () => {
+    const h = createHarness();
+    await h.controller.unmute();
+    h.sockets[0].emitBinary(validConfig(0, 1n, false));
+    await new Promise((r) => setImmediate(r));
+    h.worklets[0].posted = [];
+    const resets = h.controller.getTelemetry().decoder_resets;
+    h.worklets[0].emitAnchor({ sourceSamplePos: 0, contextFrameIndex: 47040, playing: true });
+    assert.equal(h.controller.getTelemetry().sync_mode, 'unaligned');
+
+    h.sockets[0].emitBinary(validConfig(0, 1n, true));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.controller.getTelemetry().sync_mode, 'audio_master');
+    assert.equal(h.controller.getState(), 'playing');
+    assert.equal(h.controller.getTelemetry().decoder_resets, resets);
+    assert.equal(h.decoders.length, 1);
+    assert.equal(h.worklets.length, 1);
+    assert.deepEqual(h.worklets[0].posted, []);
+
+    // Another epoch is another stream.
+    h.sockets[0].emitBinary(validConfig(1, 1n, true));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.decoders.length, 2);
+    h.controller.dispose();
+  });
+
+  it('plays the sound later when the picture is always late, up to a limit', async () => {
+    const h = createHarness();
+    await h.controller.unmute();
+    h.sockets[0].emitBinary(validConfig(0, 1n, true)); // video 1500 ms is audio 2000 ms
+    await new Promise((r) => setImmediate(r));
+    const worklet = h.worklets[0];
+    const moves = () => worklet.posted
+      .map((p) => p.message as { type: string; prebufferMs: number })
+      .filter((m) => m.type === 'prebuffer')
+      .map((m) => m.prebufferMs);
+    // The context clock says 0.98 s: audio 3000 ms is audible now, which is video 2500 ms.
+    const audible = (bufferFillMs: number) => worklet.emitAnchor({
+      sourceSamplePos: 144000, contextFrameIndex: 47040, bufferFillMs, playing: true,
+    });
+    const lateFrames = () => {
+      for (let i = 0; i < 30; i++) h.controller.evaluateVideoFrame(2300, 0);
+    };
+
+    audible(60);
+    lateFrames();
+    assert.deepEqual(moves(), [260]);
+    // Paused: there is no audio clock, so the picture is shown as it comes.
+    assert.deepEqual(h.controller.evaluateVideoFrame(2300, 0), { action: 'present', skewMs: null });
+    worklet.emitAnchor({ playing: false });
+    assert.equal(h.controller.getState(), 'buffering');
+
+    audible(260);
+    lateFrames();
+    assert.deepEqual(moves(), [260, 400]);
+    audible(380);
+    lateFrames();
+    assert.deepEqual(moves(), [260, 400], 'no more pauses at the limit');
+    h.controller.dispose();
+  });
+
   it('handles terminal close codes without retrying and uses bounded backoff for 4012', async () => {
     // 4010 -> no_audio_track (terminal)
     const h1 = createHarness();

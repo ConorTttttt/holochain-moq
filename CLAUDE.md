@@ -150,6 +150,7 @@ The realtime layer should remain usable without Holochain.
 * bounded viewer receive limits and bounded publisher backlog per viewer
 * screen-sharing CLI, application shell, local web control surface and React frontend (`crates/screenshare`, `crates/app`, `crates/app-web`, `frontend/`)
 * browser AV1 video playback
+* browser Opus playback in time with the video (`crates/app-web`, `frontend/src/audio`), not yet checked on two machines
 * separate social DNA for profiles, follows, categories and moderation (`dnas/moq_social`)
 * optional SVT-AV1 encoder (rav1e remains the default)
 
@@ -301,7 +302,7 @@ These are known and should not be accidentally reimplemented as part of unrelate
 * no production capture-device matrix
 * no recording/persistence of media
 * microphone ALSA/xrun loss occurring inside the ALSA device is not independently observable by the current capture backend
-* only the screen-sharing CLI can publish sound (`share --sound microphone`), and no application plays it yet; the application shell and the browser are video only
+* sound is the microphone only (CLI `share --sound microphone`, or the React frontend); computer sound and both together are not built. Only the React frontend plays it; the application shell and the plain page in `crates/app-web/src/static` are video only
 * no native audio output backend; `crates/playback` has only in-memory sinks for audio
 * no recorded run of the physical camera + microphone A/V tests
 * private sessions hide who is invited, not that the session exists, its title, publisher or addresses; lists published by older versions stay readable

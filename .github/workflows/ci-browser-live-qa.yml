@@ -85,7 +85,13 @@ jobs:
             linux-browser-qa-bin-${{ env.RUST_TOOLCHAIN }}-
 
       - name: Build holochain-moq-app-web (--locked)
-        run: cargo build --locked -p holochain-moq-app-web
+        # rav1e's generic code is compiled into this crate. Unoptimized, it manages 3 pictures a
+        # second, 2 s late: too slow to check that picture and sound are in time.
+        run: >-
+          cargo build --locked -p holochain-moq-app-web
+          --config 'profile.dev.package.holochain-moq-codec-av1.opt-level=3'
+          --config 'profile.dev.package.holochain-moq-codec-av1.debug-assertions=false'
+          --config 'profile.dev.package.holochain-moq-codec-av1.overflow-checks=false'
 
       - name: Upload app-web binary for browser QA jobs
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -128,6 +134,10 @@ jobs:
           npm ci --prefix frontend
           npm ci --prefix scripts/live-qa
 
+      # The app finds a microphone by this name; the QA runner replaces the program that reads it.
+      - name: Name a capture device
+        run: sudo mkdir -p /dev/snd && sudo touch /dev/snd/pcmC0D0c
+
       - name: Run two-conductor Live QA (Chromium)
         env:
           QA_BROWSER: chromium
@@ -135,6 +145,7 @@ jobs:
           # path. Playwright still launches it with the Chromium sandbox enabled.
           QA_BROWSER_BIN: /opt/google/chrome/chrome
           QA_APP_WEB: ${{ github.workspace }}/target/debug/holochain-moq-app-web
+          QA_REQUIRE_SOUND: "1"
           QA_SYNTHETIC_PROFILE: ${{ inputs.synthetic_profile || 'compact' }}
           QA_ARTIFACT_ROOT: ${{ runner.temp }}/qa-artifacts-chromium
         run: |
@@ -142,6 +153,17 @@ jobs:
           export TMPDIR="${RUNNER_TEMP}"
           mkdir -p "${QA_ARTIFACT_ROOT}"
           node scripts/live-qa/run.mjs
+
+      - name: Play beeps and flashes through the page's players (Chromium)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          QA_BROWSER: chromium
+          QA_BROWSER_BIN: /opt/google/chrome/chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          node scripts/live-qa/browser-sound.mjs
 
       - name: Upload sanitized Chromium Live QA evidence
         if: always()
@@ -155,6 +177,7 @@ jobs:
             ${{ runner.temp }}/qa-artifacts-chromium/*/browser-console.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/browser-video-recovery.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/browser-refresh.json
+            ${{ runner.temp }}/qa-artifacts-chromium/*/browser-sound.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/profile-discovery.json
             ${{ runner.temp }}/qa-artifacts-chromium/*/synthetic-profile.txt
             ${{ runner.temp }}/qa-artifacts-chromium/*/*.log
@@ -196,16 +219,39 @@ jobs:
       - name: Install Playwright Firefox with OS deps
         run: node scripts/live-qa/node_modules/playwright-core/cli.js install --with-deps firefox
 
+      # Unlike Chrome, Firefox plays nothing at all without an audio device. This one is silent.
+      - name: Start a sound server without a sound card
+        run: |
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink
+          pactl info
+
+      # The app finds a microphone by this name; the QA runner replaces the program that reads it.
+      - name: Name a capture device
+        run: sudo mkdir -p /dev/snd && sudo touch /dev/snd/pcmC0D0c
+
       - name: Run two-conductor Live QA (Firefox)
         env:
           QA_BROWSER: firefox
           QA_APP_WEB: ${{ github.workspace }}/target/debug/holochain-moq-app-web
+          QA_REQUIRE_SOUND: "1"
           QA_SYNTHETIC_PROFILE: ${{ inputs.synthetic_profile || 'compact' }}
           QA_ARTIFACT_ROOT: ${{ runner.temp }}/qa-artifacts-firefox
         run: |
           export TMPDIR="${RUNNER_TEMP}"
           mkdir -p "${QA_ARTIFACT_ROOT}"
           node scripts/live-qa/run.mjs
+
+      - name: Play beeps and flashes through the page's players (Firefox)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          QA_BROWSER: firefox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          node scripts/live-qa/browser-sound.mjs
 
       - name: Upload sanitized Firefox Live QA evidence
         if: always()
@@ -219,6 +265,7 @@ jobs:
             ${{ runner.temp }}/qa-artifacts-firefox/*/browser-console.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/browser-video-recovery.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/browser-refresh.json
+            ${{ runner.temp }}/qa-artifacts-firefox/*/browser-sound.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/profile-discovery.json
             ${{ runner.temp }}/qa-artifacts-firefox/*/synthetic-profile.txt
             ${{ runner.temp }}/qa-artifacts-firefox/*/*.log

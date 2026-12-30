@@ -34,9 +34,10 @@ clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# The id of a new session.
+uuid = { workspace = true }
 
 [dev-dependencies]
-uuid = { workspace = true }
 # Stage 15.2 tests: real Ed25519 keys in real Holochain agent-key format.
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 base64 = "0.22"

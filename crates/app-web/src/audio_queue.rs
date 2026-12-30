@@ -12,7 +12,11 @@
 
 use crate::audio_wire::{
     duration_us_for_samples, validate_native_audio_payload, AudioStreamConfig, AudioWireError,
+    AvAlignment,
 };
+use holochain_moq_audio_transport::{to_media_object, AudioInfo};
+use holochain_moq_av_reconnect::EncodedAudioSink;
+use holochain_moq_codec_opus::EncodedAudio;
 use holochain_moq_realtime::MediaObject;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -207,19 +211,29 @@ impl EncodedAudioQueue {
 
     /// Push a new media epoch / audio configuration (e.g. after transport reconnect).
     /// Clears any queued packets from the previous epoch and enqueues a `Config` marker.
+    /// If only the alignment is new, the packets are still good: they stay, and so does the
+    /// sample position the next one is checked against.
     pub fn push_config(&self, epoch: u32, config: AudioStreamConfig) -> Result<(), AudioWireError> {
         config.validate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let same_stream = st.epoch == epoch
+            && AudioStreamConfig {
+                alignment: config.alignment,
+                ..st.config
+            } == config;
         st.epoch = epoch;
         st.config = config;
-        st.last_sequence = None;
-        st.last_end_sample = None;
-        st.clear_packets(AudioDiscardReason::EpochClear);
+        if !same_stream {
+            st.last_sequence = None;
+            st.last_end_sample = None;
+            st.clear_packets(AudioDiscardReason::EpochClear);
+        }
         if st.attached_generation.is_some() {
             // Keep only the latest pending config marker if one hasn't been drained yet.
             st.items
                 .retain(|ev| !matches!(ev, AudioQueueEvent::Config { .. }));
-            st.items.push_back(AudioQueueEvent::Config { epoch, config });
+            // In front of any packets that stayed, so the browser never plays one without it.
+            st.items.push_front(AudioQueueEvent::Config { epoch, config });
         }
         Ok(())
     }
@@ -385,30 +399,133 @@ pub enum AudioBridgeState {
     Ready(Arc<EncodedAudioQueue>),
 }
 
+impl TryFrom<AudioInfo> for AudioStreamConfig {
+    type Error = AudioWireError;
+
+    /// What the browser needs to know about a share's sound.
+    fn try_from(info: AudioInfo) -> Result<Self, Self::Error> {
+        let config = Self {
+            sample_rate: info.sample_rate,
+            channels: u8::try_from(info.channels)
+                .map_err(|_| AudioWireError::InvalidChannels(u8::MAX))?,
+            frame_duration_us: duration_us_for_samples(info.samples_per_channel, info.sample_rate)
+                as u32,
+            alignment: info.sync.map(|sync| AvAlignment {
+                audio_start_sample: sync.audio_start_sample,
+                video_timestamp_ms: sync.video_timestamp_ms,
+            }),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+/// The sound of one watch, from the share to the browser. The watch task writes it (as an
+/// [`EncodedAudioSink`]) and the audio socket reads its queue.
+#[derive(Clone, Default)]
+pub struct WatchSound(Arc<Mutex<WatchSoundState>>);
+
+#[derive(Default)]
+struct WatchSoundState {
+    bridge: AudioBridgeState,
+    /// Whether the share is sending sound now.
+    live: bool,
+}
+
+impl WatchSound {
+    fn bridge(&self) -> AudioBridgeState {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bridge
+            .clone()
+    }
+
+    fn is_live(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).live
+    }
+}
+
+impl EncodedAudioSink for WatchSound {
+    fn format(&mut self, epoch: u32, info: AudioInfo) {
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = AudioStreamConfig::try_from(info).and_then(|config| {
+            // An open socket holds the queue, so a reconnect must go on with the same one.
+            let queue = match &st.bridge {
+                AudioBridgeState::Ready(queue) => queue.clone(),
+                _ => Arc::new(EncodedAudioQueue::new(config)?),
+            };
+            queue.push_config(epoch, config)?;
+            Ok(queue)
+        });
+        st.live = queue.is_ok();
+        match queue {
+            Ok(queue) => st.bridge = AudioBridgeState::Ready(queue),
+            Err(error) => {
+                tracing::warn!(%error, "the sound of the share cannot be played");
+                st.bridge = AudioBridgeState::MissingMetadata;
+            }
+        }
+    }
+
+    fn packet(&mut self, _epoch: u32, packet: EncodedAudio) {
+        if let AudioBridgeState::Ready(queue) = self.bridge() {
+            queue.push_packet(to_media_object(&packet));
+        }
+    }
+
+    fn ended(&mut self, _epoch: u32) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).live = false;
+    }
+}
+
 /// Watch-scoped slot tying `AudioBridgeState` to a specific `watch_id`.
 #[derive(Default)]
 pub struct AudioBridgeSlot {
     watch_id: Option<String>,
     state: AudioBridgeState,
+    /// Set for a watch started over HTTP, instead of a fixed `state`.
+    sound: Option<WatchSound>,
 }
 
 impl AudioBridgeSlot {
     pub fn bind_watch(&mut self, watch_id: String, state: AudioBridgeState) {
         self.watch_id = Some(watch_id);
         self.state = state;
+        self.sound = None;
+    }
+
+    pub fn bind_sound(&mut self, watch_id: String, sound: WatchSound) {
+        self.bind_watch(watch_id, AudioBridgeState::NoAudioTrack);
+        self.sound = Some(sound);
+    }
+
+    fn state(&self) -> AudioBridgeState {
+        match &self.sound {
+            Some(sound) => sound.bridge(),
+            None => self.state.clone(),
+        }
+    }
+
+    /// Whether the watched share is sending sound now.
+    pub fn is_live(&self) -> bool {
+        match &self.sound {
+            Some(sound) => sound.is_live(),
+            None => matches!(self.state, AudioBridgeState::Ready(_)),
+        }
     }
 
     pub fn state_for(&self, watch_id: &str) -> AudioBridgeState {
         if self.watch_id.as_deref() == Some(watch_id) {
-            self.state.clone()
+            self.state()
         } else {
             AudioBridgeState::NoAudioTrack
         }
     }
 
     pub fn active_queue(&self) -> Option<Arc<EncodedAudioQueue>> {
-        match &self.state {
-            AudioBridgeState::Ready(q) => Some(q.clone()),
+        match self.state() {
+            AudioBridgeState::Ready(q) => Some(q),
             _ => None,
         }
     }
@@ -416,6 +533,7 @@ impl AudioBridgeSlot {
     pub fn clear(&mut self) {
         self.watch_id = None;
         self.state = AudioBridgeState::NoAudioTrack;
+        self.sound = None;
     }
 }
 
@@ -528,6 +646,108 @@ mod tests {
         let drained = q.drain_browser(1);
         assert!(matches!(drained[0], AudioQueueEvent::Config { epoch: 1, .. }));
         assert_eq!(drained.len(), 1 + 8); // config + 8 * 20ms = 160ms
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_alignment_alone_keeps_the_queued_packets_and_their_order() {
+        let q = EncodedAudioQueue::new(cfg_48k_20ms()).unwrap();
+        q.attach_browser(1);
+        q.push_packet(make_pkt(4, 960, 48_000, 40));
+        let aligned = AudioStreamConfig {
+            alignment: Some(AvAlignment {
+                audio_start_sample: 48_000,
+                video_timestamp_ms: 900,
+            }),
+            ..cfg_48k_20ms()
+        };
+        q.push_config(0, aligned).unwrap();
+        // Still the same stream: a repeated packet is a duplicate, not a restart.
+        q.push_packet(make_pkt(4, 960, 48_000, 40));
+        let drained = q.drain_browser(1);
+        assert_eq!(drained.len(), 2);
+        assert_eq!(
+            drained[0],
+            AudioQueueEvent::Config {
+                epoch: 0,
+                config: aligned
+            }
+        );
+        assert!(matches!(&drained[1], AudioQueueEvent::Packet(p) if p.object.sequence == 4));
+        assert_eq!(q.snapshot().discards.epoch_clear, 0);
+        assert_eq!(q.snapshot().discards.out_of_order, 1);
+    }
+
+    fn info(rate: u32) -> AudioInfo {
+        AudioInfo {
+            sample_rate: rate,
+            channels: 1,
+            samples_per_channel: rate / 50,
+            sync: None,
+        }
+    }
+
+    fn opus(sequence: u64) -> EncodedAudio {
+        EncodedAudio {
+            sequence,
+            start_sample: sequence * 960,
+            timestamp_us: timestamp_us_for(sequence * 960, 48_000),
+            samples_per_channel: 960,
+            packet: vec![0xfc, 1, 2],
+        }
+    }
+
+    #[test]
+    fn the_sound_of_a_watch_appears_ends_and_returns_on_the_same_queue() {
+        let mut slot = AudioBridgeSlot::default();
+        let mut sound = WatchSound::default();
+        slot.bind_sound("w".into(), sound.clone());
+        assert!(matches!(
+            slot.state_for("w"),
+            AudioBridgeState::NoAudioTrack
+        ));
+        assert!(!slot.is_live());
+
+        sound.format(0, info(48_000));
+        let queue = slot.active_queue().expect("a format makes the queue");
+        assert!(slot.is_live());
+        assert!(matches!(
+            slot.state_for("other"),
+            AudioBridgeState::NoAudioTrack
+        ));
+        queue.attach_browser(1);
+        sound.packet(0, opus(7));
+        assert_eq!(queue.snapshot().queue_depth, 1);
+
+        // A reconnect: positions restart in a new epoch, on the queue an open socket holds.
+        sound.ended(0);
+        assert!(!slot.is_live());
+        sound.format(1, info(48_000));
+        sound.packet(1, opus(0));
+        assert!(slot.is_live());
+        assert!(Arc::ptr_eq(&queue, &slot.active_queue().unwrap()));
+        let drained = queue.drain_browser(1);
+        assert!(matches!(
+            drained[0],
+            AudioQueueEvent::Config { epoch: 1, .. }
+        ));
+        assert!(matches!(&drained[1], AudioQueueEvent::Packet(p) if p.object.sequence == 0));
+
+        slot.clear();
+        assert!(slot.active_queue().is_none());
+    }
+
+    #[test]
+    fn a_sound_format_the_browser_cannot_be_told_is_missing_metadata() {
+        let mut slot = AudioBridgeSlot::default();
+        let mut sound = WatchSound::default();
+        slot.bind_sound("w".into(), sound.clone());
+        sound.format(0, info(44_100));
+        sound.packet(0, opus(0));
+        assert!(matches!(
+            slot.state_for("w"),
+            AudioBridgeState::MissingMetadata
+        ));
+        assert!(!slot.is_live());
     }
 
     #[tokio::test(start_paused = true)]

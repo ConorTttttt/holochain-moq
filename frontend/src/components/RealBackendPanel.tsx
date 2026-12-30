@@ -34,6 +34,7 @@ import {
   SocialFollowLists,
   SocialModerationLists,
   StreamCapabilitiesView,
+  SoundSource,
   StreamProfileId,
 } from '../api/types';
 import type { RealIdentityState } from '../services/activeIdentity';
@@ -49,6 +50,7 @@ import {
 } from './ui/StatusBadge';
 import { StreamCard } from './ui/StreamCard';
 import { VideoPlayerStage } from './ui/VideoPlayerStage';
+import { ShareSoundControl } from './ui/ShareSoundControl';
 import { WatchAudioControls } from './ui/WatchAudioControls';
 import { useWatchAudio } from '../audio/hooks';
 
@@ -132,6 +134,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
   // Broadcaster studio form state
   const [shareTitle, setShareTitle] = useState('');
   const [shareSource, setShareSource] = useState<'screen' | 'synthetic'>('synthetic');
+  const [shareSound, setShareSound] = useState<SoundSource>('none');
   const [shareAccess, setShareAccess] = useState<'public' | 'allowed'>('public');
   const [allowedAgentsText, setAllowedAgentsText] = useState('');
   const [capabilities, setCapabilities] = useState<StreamCapabilitiesView | null>(null);
@@ -307,6 +310,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
     token: activeWatchToken,
     watchId: activeWatchId,
     ownsWatch: () => Boolean(activeWatchId && watchCredential.current?.id === activeWatchId),
+    available: Boolean(ownedWatch?.sound),
   });
 
   const workerVideoEnabled = new URLSearchParams(window.location.search).get('videoPipeline') === 'worker';
@@ -330,6 +334,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
       url: videoUrl,
       token: credential.token,
       ownsWatch: () => watchCredential.current === credential,
+      evaluateVideoFrame,
       isRefreshRecovery,
       drawFrame(frame) {
         const canvas = canvasRef.current;
@@ -363,6 +368,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
       const parsedQuality = shareQuality.trim() !== '' ? Number(shareQuality) : undefined;
       const next = await client.startShare({
         source: shareSource,
+        sound: shareSound,
         access: shareAccess,
         allowed_agents,
         title: shareTitle.trim() || undefined,
@@ -381,6 +387,17 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSetShareMuted = async (muted: boolean) => {
+    const sessionId = appState?.share?.session_id;
+    if (!sessionId) return;
+    setActionError(null);
+    try {
+      setAppState(await client.setShareMuted(sessionId, muted));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1147,6 +1164,12 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                       </span>
                     </div>
                   </div>
+                  {appState.share.sound && !appState.share.finished && (
+                    <ShareSoundControl
+                      sound={appState.share.sound}
+                      onSetMuted={(muted) => void handleSetShareMuted(muted)}
+                    />
+                  )}
                   {appState.share.effective_config && (
                     <div className="p-3.5 rounded-xl bg-[#0A0B0F] border border-white/[0.06] text-[11px] font-mono text-slate-300 flex flex-wrap gap-x-4 gap-y-1.5">
                       <span>
@@ -1227,6 +1250,32 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                         <option value="allowed">Invite-Only (Allowlist)</option>
                       </select>
                     </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="real-share-sound"
+                      className="block text-xs font-medium text-slate-200"
+                    >
+                      Sound
+                    </label>
+                    <select
+                      id="real-share-sound"
+                      value={shareSound}
+                      onChange={(e) => setShareSound(e.target.value as SoundSource)}
+                      aria-describedby="real-share-sound-hint"
+                      className="w-full min-h-[44px] px-3 text-sm bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
+                    >
+                      <option value="none">No sound</option>
+                      <option
+                        value="microphone"
+                        disabled={!capabilities?.sound_sources?.includes('microphone')}
+                      >
+                        Microphone
+                      </option>
+                    </select>
+                    <p id="real-share-sound-hint" className="text-xs text-slate-400">
+                      Viewers hear nothing unless you choose a sound. You can mute it while sharing.
+                    </p>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-1.5">

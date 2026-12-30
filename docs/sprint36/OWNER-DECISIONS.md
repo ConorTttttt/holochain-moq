@@ -1,13 +1,13 @@
 # Phase 1: owner decision record
 
-Status: **3, 5, 6, 7 and 9 are approved and done. 4 is approved; the split is done, revoking is not. 2 is approved; it is implemented up to the viewer library, and no application plays sound yet. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **3, 5, 6, 7 and 9 are approved and done. 4 is approved; the split is done, revoking is not. 2 is approved and implemented for the microphone, up to playing it in the browser; two real machines and computer sound are still to come. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
 | # | Decision | Recommendation | Needs a DNA change | Needs a wire change |
 |---|---|---|---|---|
 | 1 | Signer budget | Keep the fair-share model for isolated testing only | No | No |
-| 2 | Audio and video | **APPROVED 2026-12-29, publishing and receiving implemented.** One endpoint, one admission, separate tracks; implement after 5. Two separate connections remain an option | No | New track names |
+| 2 | Audio and video | **APPROVED 2026-12-29, implemented for the microphone.** One endpoint, one admission, separate tracks; implement after 5. Two separate connections remain an option | No | New track names |
 | 3 | Allowlists | **APPROVED 2026-12-29, implemented.** The list stays with the publisher; the record names nobody | No | No |
 | 4 | App credential | **APPROVED 2026-12-30, split implemented.** One credential per job; revoking them on exit follows | No | No |
 | 5 | Session namespaces | **APPROVED 2026-12-29, implemented.** One namespace per session, published in the existing record; viewers check it | No | New namespace value |
@@ -51,8 +51,8 @@ approved budget.
 `<Session.track>.audio`, in the same namespace, under one admission. `<Session.track>.audio-info` carries the audio format and the
 audio/video sync point. `crates/realtime` can carry several tracks on one connection,
 and `crates/audio-transport/src/info.rs` defines the names and the message. `Sharer::bind_with_sound` and
-`watch_encoded_with_sound` in `crates/screenshare` publish and receive both; only the CLI's `share --sound microphone` uses this so far,
-and nothing plays the sound yet.
+`watch_encoded_with_sound` in `crates/screenshare` publish and receive both. The CLI (`share --sound microphone`) and the React frontend
+share the microphone, and the React frontend plays it.
 
 **Why.** Viewers find both at the address they already have, one admission check and one revocation cover both, and both tracks reconnect
 together. The cost is new multi-track code in `crates/realtime`, and that sound and picture both stop if the connection drops. They also

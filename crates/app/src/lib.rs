@@ -80,7 +80,7 @@
 
 pub mod lifecycle;
 use crate::lifecycle::{Lifecycle, OpId, OpKind};
-use holochain_moq_av_reconnect::{EncodedVideoSink, PlayEnd};
+use holochain_moq_av_reconnect::{EncodedAudioSink, EncodedVideoSink, PlayEnd};
 use holochain_moq_node::{
     Clock, ConnectionState, NodeError, RealtimeNode, RetryPolicy, SessionDirectory,
 };
@@ -89,9 +89,10 @@ use holochain_moq_protocol::{AgentPubKeyB64, Session, SessionId};
 use holochain_moq_realtime::AdmissionIdentity;
 use holochain_moq_realtime::{LiveStats, MediaObject};
 use holochain_moq_screenshare::{
-    end_session, joinable_sessions, now_ms, system_clock, watch_encoded_probed, watch_with_status,
-    LeaseHandle, LeasePolicy, LeaseRenewalTask, LeaseStatus, Progress as WatchProgress,
-    ShareConfig, Sharer, WatchError, WatchProbe,
+    end_session, joinable_sessions, now_ms, system_clock, watch_encoded_with_sound,
+    watch_with_status, LeaseHandle, LeasePolicy, LeaseRenewalTask, LeaseStatus,
+    Progress as WatchProgress, ShareConfig, ShareSound, Sharer, SoundHandle, WatchError,
+    WatchProbe,
 };
 use std::{
     collections::VecDeque,
@@ -493,6 +494,8 @@ struct ActiveShare {
     /// OS PID of an external capture subprocess (e.g. Linux `gst-launch-1.0`), if any.
     capture_pid: Option<u32>,
     source: ShareSource,
+    /// Controls and observes the sound (`None`: the share is video-only).
+    sound: Option<SoundHandle>,
     stop_tx: Option<oneshot::Sender<()>>,
     agent: AgentPubKeyB64,
     task: tokio::task::JoinHandle<Result<u64, PublisherTaskFailure>>,
@@ -532,7 +535,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
     /// background, entering `Sharing(Live)` on success. Must be called from
     /// `Sharing(ChoosingSource)` (i.e. after [`App::choose_share`]).
     ///
-    /// This reuses `Sharer::bind`/`bind_with_allowed`, `Sharer::announce`,
+    /// This reuses `Sharer::bind_with_sound`, `Sharer::announce`,
     /// `Sharer::run`, `end_session` and `Sharer::finish` exactly as
     /// `screenshare::share_inner` composes them - the only difference is that `run`
     /// (long-lived: it drives the encoder/publication until the source ends, `Stop` is
@@ -553,13 +556,29 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         video: Box<dyn holochain_moq_video::VideoFrameSource>,
         access: AccessConfig,
     ) -> anyhow::Result<()> {
+        self.start_share_with_sound(cfg, advertise, source, video, access, None)
+            .await
+    }
+
+    /// Like [`Self::start_share`], also sending `sound` beside the video. The sound never decides
+    /// how the share goes: if it ends or fails the video continues; see [`Self::share_sound`].
+    pub async fn start_share_with_sound(
+        &mut self,
+        cfg: ShareConfig,
+        advertise: Option<String>,
+        source: ShareSource,
+        video: Box<dyn holochain_moq_video::VideoFrameSource>,
+        access: AccessConfig,
+        sound: Option<ShareSound>,
+    ) -> anyhow::Result<()> {
         let lease_policy = LeasePolicy::for_ttl(cfg.session_ttl);
-        self.start_share_with_lease_policy(
+        self.launch_share(
             cfg,
             advertise,
             source,
             video,
             access,
+            sound,
             lease_policy,
             system_clock(),
         )
@@ -576,6 +595,31 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         source: ShareSource,
         video: Box<dyn holochain_moq_video::VideoFrameSource>,
         access: AccessConfig,
+        lease_policy: Option<LeasePolicy>,
+        clock: Clock,
+    ) -> anyhow::Result<()> {
+        self.launch_share(
+            cfg,
+            advertise,
+            source,
+            video,
+            access,
+            None,
+            lease_policy,
+            clock,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_share(
+        &mut self,
+        cfg: ShareConfig,
+        advertise: Option<String>,
+        source: ShareSource,
+        video: Box<dyn holochain_moq_video::VideoFrameSource>,
+        access: AccessConfig,
+        sound: Option<ShareSound>,
         lease_policy: Option<LeasePolicy>,
         clock: Clock,
     ) -> anyhow::Result<()> {
@@ -600,13 +644,13 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         lc.event(&op, "share.accepted", None);
         lc.event(&op, "share.setup_started", Some("bind".into()));
 
-        let bind_result = match &access {
-            AccessConfig::Public => Sharer::bind(&cfg),
-            AccessConfig::Allowed(allowed) => {
-                Sharer::bind_with_allowed(&cfg, agent.clone(), allowed.clone())
-            }
+        let private = match access {
+            AccessConfig::Public => None,
+            AccessConfig::Allowed(allowed) => Some((agent.clone(), allowed)),
         };
-        let sharer = match bind_result {
+        let sound_handle = sound.as_ref().map(ShareSound::handle);
+        let session_id = SessionId(uuid::Uuid::new_v4());
+        let sharer = match Sharer::bind_with_sound(&cfg, session_id, private, sound) {
             Ok(s) => s,
             Err(e) => {
                 lc.terminal(&op, "share.failed", Some("bind_failed"), None);
@@ -741,6 +785,7 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
             media,
             capture_pid,
             source,
+            sound: sound_handle,
             stop_tx: Some(stop_tx),
             agent,
             task,
@@ -809,6 +854,11 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
 
     pub fn share_source(&self) -> Option<ShareSource> {
         self.active_share.as_ref().map(|a| a.source)
+    }
+
+    /// The sound of the active share: its state, and muting it. `None`: no share, or without sound.
+    pub fn share_sound(&self) -> Option<SoundHandle> {
+        self.active_share.as_ref()?.sound.clone()
     }
 
     /// OS PID of the active capture subprocess (e.g. Linux `gst-launch-1.0`), if any.
@@ -1503,6 +1553,19 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
         policy: RetryPolicy,
         queue_capacity: usize,
     ) -> anyhow::Result<Arc<EncodedVideoQueue>> {
+        self.start_watch_encoded_with_sound(session_id, policy, queue_capacity, None)
+            .await
+    }
+
+    /// Like [`Self::start_watch_encoded`], also giving the still-encoded sound of the share, if it
+    /// has any, to `sound`. `None` asks the publisher for the video only.
+    pub async fn start_watch_encoded_with_sound(
+        &mut self,
+        session_id: SessionId,
+        policy: RetryPolicy,
+        queue_capacity: usize,
+        mut sound: Option<Box<dyn EncodedAudioSink>>,
+    ) -> anyhow::Result<Arc<EncodedVideoQueue>> {
         let op = self.op_for(OpKind::Watch, "App::start_watch_encoded");
         let lc = self.lifecycle.clone();
         lc.set_session(&op, session_id);
@@ -1576,10 +1639,14 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
                         }
                     });
                 };
-                let result = watch_encoded_probed(
+                let sound = sound
+                    .as_mut()
+                    .map(|sound| &mut **sound as &mut dyn EncodedAudioSink);
+                let result = watch_encoded_with_sound(
                     node,
                     &session_id,
                     &mut sink,
+                    sound,
                     policy,
                     holochain_moq_screenshare::system_clock(),
                     admission_proof,

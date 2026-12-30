@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { playWatchVideo } from './watchVideo';
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, evaluateVideoFrame?: Parameters<typeof playWatchVideo>[0]['evaluateVideoFrame']) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const connections: FakeSocket[] = [];
   const decoders: FakeDecoder[] = [];
@@ -39,6 +39,7 @@ function fixture(t: TestContext) {
   class FakeDecoder {
     state: CodecState = 'unconfigured';
     decoded = 0;
+    decodeQueueSize = 0;
 
     constructor(readonly callbacks: VideoDecoderInit) {
       decoders.push(this);
@@ -66,6 +67,7 @@ function fixture(t: TestContext) {
     token,
     ownsWatch: () => ownsWatch,
     drawFrame: (frame) => { paints.push(frame); },
+    evaluateVideoFrame,
     setStatus: (status) => { statuses.push(status); },
   });
   t.after(stop);
@@ -137,4 +139,32 @@ test('consecutive failures that produce no frames exhaust the retry budget', (t)
   t.mock.timers.tick(30_000);
   assert.equal(connections.length, 6);
   assert.equal(statuses.at(-1), 'Video socket closed (1006)');
+});
+
+test('the sound decides when a frame is shown, and stopping closes the held ones', (t) => {
+  const asked: number[] = [];
+  let action: 'present' | 'hold' | 'drop_late' = 'hold';
+  const { connections, decoders, paints, stop } = fixture(t, (timestampMs) => {
+    asked.push(timestampMs);
+    return { action, holdMs: 60, skewMs: 0 };
+  });
+  connections[0].sendFrame(true);
+  const decoder = decoders[0];
+  let closed = 0;
+  const output = (timestampMs: number) => decoder.callbacks.output(
+    { timestamp: timestampMs * 1000, close: () => { closed++; } } as VideoFrame
+  );
+
+  output(100);
+  assert.deepEqual([asked, paints.length, closed], [[100], 0, 0]);
+  action = 'drop_late';
+  output(133);
+  assert.equal(paints.length, 1, 'late, but there is nothing newer to show');
+  decoder.decodeQueueSize = 1;
+  output(166);
+  assert.deepEqual([paints.length, closed], [1, 3]);
+  action = 'hold';
+  output(200);
+  stop();
+  assert.deepEqual([paints.length, closed], [1, 4]);
 });
