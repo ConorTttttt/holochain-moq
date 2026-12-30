@@ -333,6 +333,10 @@ impl VideoFrameSource for TimedVideo {
         self.inner.dropped_frames()
     }
 
+    fn delivered_size(&self) -> Option<(usize, usize)> {
+        self.inner.delivered_size()
+    }
+
     fn subprocess_pid(&self) -> Option<u32> {
         self.inner.subprocess_pid()
     }

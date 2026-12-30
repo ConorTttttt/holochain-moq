@@ -210,6 +210,8 @@ pub struct StreamCapabilitiesView {
     pub default_encoder: &'static str,
     pub profiles: Vec<StreamProfileView>,
     pub encoders: Vec<EncoderCapabilityView>,
+    /// The values `POST /api/share` takes as `source` on this host.
+    pub video_sources: Vec<&'static str>,
     /// The values `POST /api/share` takes as `sound` on this host.
     pub sound_sources: Vec<&'static str>,
     pub limits: StreamLimitsView,
@@ -319,6 +321,12 @@ impl HostCapabilities {
                     supports_in_flight: true,
                 },
             ],
+            // The camera backend uses V4L2.
+            video_sources: if cfg!(target_os = "linux") {
+                vec!["screen", "camera", "synthetic"]
+            } else {
+                vec!["screen", "synthetic"]
+            },
             // The microphone backend uses ALSA.
             sound_sources: if cfg!(target_os = "linux") {
                 vec!["none", "microphone"]
@@ -355,9 +363,10 @@ impl HostCapabilities {
 pub fn validate_source_name(source: &str) -> Result<&'static str, String> {
     match source {
         "screen" => Ok("screen"),
+        "camera" => Ok("camera"),
         "synthetic" => Ok("synthetic"),
         other => Err(format!(
-            "unrecognized source {other:?} (expected \"screen\" or \"synthetic\")"
+            "unrecognized source {other:?} (expected \"screen\", \"camera\" or \"synthetic\")"
         )),
     }
 }
@@ -690,6 +699,18 @@ mod tests {
                 .unwrap();
         assert_eq!((resolved.width, resolved.height, resolved.fps), (320, 180, 15));
         assert_eq!(resolved.effective.profile, "compact");
+    }
+
+    #[test]
+    fn a_camera_takes_the_same_quality_settings_and_unknown_sources_are_refused() {
+        let caps = caps_rav1e_only();
+        let camera =
+            resolve_stream_config("camera", None, SyntheticProfile::Compact, &caps).unwrap();
+        assert_eq!((camera.source, camera.effective.source), ("camera", "camera"));
+        assert_eq!((camera.width, camera.height, camera.fps), (1280, 720, 15));
+        let error =
+            resolve_stream_config("webcam", None, SyntheticProfile::Standard, &caps).unwrap_err();
+        assert!(error.contains("camera"), "{error}");
     }
 
     #[test]

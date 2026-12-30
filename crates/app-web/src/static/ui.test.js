@@ -279,6 +279,7 @@ test("a watch's own state is worded for a person, with the reconnect attempt", (
 
 test("the share source is named as a person would, and the synthetic source reads as a test pattern", () => {
   assert.equal(ui.describeShareSource("screen"), "Screen");
+  assert.equal(ui.describeShareSource("camera"), "Camera");
   assert.equal(ui.describeShareSource("synthetic"), "Test pattern");
   assert.equal(ui.describeShareSource("video-file"), "video-file", "an unknown source is shown as the API names it");
   assert.equal(ui.describeShareSource(undefined), "-");

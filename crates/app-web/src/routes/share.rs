@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Deserialize)]
 pub struct ShareRequest {
-    /// `"screen"` or `"synthetic"`.
+    /// `"screen"`, `"camera"` (the first one of this computer) or `"synthetic"`.
     pub source: String,
     /// `"public"` (default if omitted) or `"allowed"`.
     #[serde(default)]
@@ -139,7 +139,7 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     };
 
     let title = validate_title(req.title)?;
-    let resolved = resolve_stream_config(
+    let mut resolved = resolve_stream_config(
         &req.source,
         req.stream_config.as_ref(),
         handle.synthetic_profile,
@@ -238,6 +238,16 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
             return Err(e);
         }
     };
+
+    // A camera picks its nearest mode: report the size viewers get, not the one asked for.
+    if let Some((width, height)) = video.delivered_size() {
+        let effective = &mut resolved.effective;
+        let delivered = (width as u32, height as u32);
+        if (effective.width, effective.height) != delivered {
+            (effective.width, effective.height) = delivered;
+            effective.profile = "custom".into();
+        }
+    }
 
     app.adopt_op(op.clone());
     let config = share_config(title, handle.media_bind, &resolved);

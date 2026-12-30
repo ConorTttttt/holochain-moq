@@ -82,6 +82,8 @@
     switch (source) {
       case "screen":
         return "Screen";
+      case "camera":
+        return "Camera";
       case "synthetic":
         return "Test pattern";
       default:

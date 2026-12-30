@@ -254,6 +254,7 @@ impl ShareView {
             state: sharing_state_label(if finished { SharingState::Ended } else { state }),
             source: app.share_source().map(|s| match s {
                 holochain_moq_app::ShareSource::Screen => "screen",
+                holochain_moq_app::ShareSource::Camera => "camera",
                 holochain_moq_app::ShareSource::Synthetic => "synthetic",
             }),
             session_id: app.share_session().map(|s| s.session_id.to_string()),

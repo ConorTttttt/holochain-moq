@@ -22,6 +22,7 @@ use clap::Parser;
 use holochain_moq_app::{
     select_session, AccessConfig, App, AppState, ShareSource, SharingState, WatchingState,
 };
+use holochain_moq_camera_v4l::{CameraConfig, V4lCameraSource};
 use holochain_moq_codec_av1::Av1Config;
 use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory};
 use holochain_moq_node::{RealtimeNode, RetryPolicy};
@@ -172,13 +173,14 @@ fn print_share_outcome(outcome: &Result<u64, anyhow::Error>) {
 /// the app claiming `Live` after the fact.
 async fn run_share(app: &mut App<HolochainPeerDirectory>) -> Result<Flow> {
     let Some(source_choice) =
-        setup_prompt(app, "Choose a source:\n1. Screen\n2. Synthetic\n> ").await?
+        setup_prompt(app, "Choose a source:\n1. Screen\n2. Synthetic\n3. Camera\n> ").await?
     else {
         return Ok(Flow::Quit);
     };
     let source = match source_choice.as_str() {
         "1" => ShareSource::Screen,
         "2" => ShareSource::Synthetic,
+        "3" => ShareSource::Camera,
         other => {
             println!("unrecognized source {other:?}; returning to the menu");
             app.return_to_menu().await?;
@@ -219,6 +221,30 @@ async fn run_share(app: &mut App<HolochainPeerDirectory>) -> Result<Flow> {
         ShareSource::Synthetic => Box::new(
             SyntheticVideoFrameSource::new(WIDTH as usize, HEIGHT as usize, FPS, u64::MAX).paced(),
         ),
+        ShareSource::Camera => {
+            let capture = V4lCameraSource::start(CameraConfig {
+                device_index: None,
+                width: WIDTH,
+                height: HEIGHT,
+                fps: FPS,
+            });
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => {
+                    app.return_to_menu().await?;
+                    return Ok(Flow::Quit);
+                }
+                result = capture => match result {
+                    Ok(camera) => Box::new(camera),
+                    // No camera, or one in use, is ordinary: say so and stay open.
+                    Err(e) => {
+                        println!("\ncould not open the camera: {e}\n");
+                        app.return_to_menu().await?;
+                        return Ok(Flow::Continue);
+                    }
+                },
+            }
+        }
         ShareSource::Screen => {
             let capture = ScreenSource::open(ScreenConfig {
                 width: WIDTH,

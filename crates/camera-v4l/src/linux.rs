@@ -8,19 +8,28 @@ use std::{
         Arc, Mutex,
     },
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use v4l::{
-    buffer::Type, io::mmap::Stream as MmapStream, io::traits::CaptureStream, video::Capture,
-    Device, Format, FourCC,
+    buffer::Type, capability::Flags, io::mmap::Stream as MmapStream, io::traits::CaptureStream,
+    video::Capture, Device, Format, FourCC,
 };
 
 /// Frames buffered between the capture thread and the async consumer. Small on
 /// purpose: when the consumer lags, the oldest frame is dropped.
 const CAPTURE_QUEUE: usize = 2;
 const V4L_BUFFERS: u32 = 4;
+/// A camera that sends nothing for this long has failed. Without a limit, a stalled one would block
+/// the capture thread, and with it whoever drops the source, for ever.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const EBUSY: i32 = 16;
 
 fn map_io(context: &str, e: io::Error) -> VideoSourceError {
+    if e.raw_os_error() == Some(EBUSY) {
+        return VideoSourceError::DeviceUnavailable(format!(
+            "{context}: another program is using the camera"
+        ));
+    }
     match e.kind() {
         io::ErrorKind::PermissionDenied => {
             VideoSourceError::PermissionDenied(format!("{context}: {e}"))
@@ -30,16 +39,52 @@ fn map_io(context: &str, e: io::Error) -> VideoSourceError {
     }
 }
 
-/// Enumerate V4L2 capture nodes (empty when there is no camera).
+/// Enumerate V4L2 nodes by number (empty when there is no camera). One camera can have several,
+/// not all of which capture video.
 pub fn list_devices() -> Vec<CameraInfo> {
-    v4l::context::enum_devices()
+    let mut devices: Vec<_> = v4l::context::enum_devices()
         .into_iter()
         .map(|n| CameraInfo {
             index: n.index(),
             name: n.name().unwrap_or_default(),
             path: n.path().display().to_string(),
         })
-        .collect()
+        .collect();
+    devices.sort_by_key(|d| d.index);
+    devices
+}
+
+/// Whether a node with these capabilities delivers pictures: many webcams also have one that
+/// carries only metadata.
+fn captures_video(caps: Flags) -> bool {
+    caps.contains(Flags::VIDEO_CAPTURE | Flags::STREAMING)
+}
+
+fn open_device(index: usize) -> Result<Device, VideoSourceError> {
+    Device::new(index).map_err(|e| map_io(&format!("opening /dev/video{index}"), e))
+}
+
+/// The lowest-numbered node that captures video, else why the first refused one could not be used.
+fn open_first() -> Result<(usize, Device), VideoSourceError> {
+    let mut refused = None;
+    for CameraInfo { index, .. } in list_devices() {
+        let found = open_device(index).and_then(|dev| {
+            let caps = dev
+                .query_caps()
+                .map_err(|e| map_io(&format!("querying /dev/video{index}"), e))?;
+            Ok((dev, caps.capabilities))
+        });
+        match found {
+            Ok((dev, caps)) if captures_video(caps) => return Ok((index, dev)),
+            Ok(_) => {}
+            Err(e) => {
+                refused.get_or_insert(e);
+            }
+        }
+    }
+    Err(refused.unwrap_or_else(|| {
+        VideoSourceError::DeviceUnavailable("no /dev/video* capture device found".into())
+    }))
 }
 
 pub struct V4lCameraSource {
@@ -50,21 +95,27 @@ pub struct V4lCameraSource {
     thread: Option<JoinHandle<()>>,
     width: usize,
     height: usize,
+    first_frame: Option<RawVideoFrame>,
 }
 
 impl V4lCameraSource {
+    /// [`Self::open`] without blocking the caller's thread, then wait for the first frame: a
+    /// camera that opens but does not deliver (such as one in use) fails here.
+    pub async fn start(cfg: CameraConfig) -> Result<Self, VideoSourceError> {
+        let mut source = tokio::task::spawn_blocking(move || Self::open(cfg))
+            .await
+            .map_err(|e| VideoSourceError::DeviceUnavailable(format!("opening it: {e}")))??;
+        source.first_frame = source.next_frame().await?;
+        Ok(source)
+    }
+
     /// Open the device and start capturing on a dedicated thread. Frames are
     /// delivered as I420; the size is whatever the driver settled on.
     pub fn open(cfg: CameraConfig) -> Result<Self, VideoSourceError> {
-        let devices = list_devices();
-        let index = match cfg.device_index {
-            Some(i) => i,
-            None => devices.first().map(|d| d.index).ok_or_else(|| {
-                VideoSourceError::DeviceUnavailable("no /dev/video* capture device found".into())
-            })?,
+        let (index, dev) = match cfg.device_index {
+            Some(index) => (index, open_device(index)?),
+            None => open_first()?,
         };
-        let dev =
-            Device::new(index).map_err(|e| map_io(&format!("opening /dev/video{index}"), e))?;
 
         let requested = Format::new(cfg.width, cfg.height, FourCC::new(b"YUYV"));
         let fmt = dev
@@ -106,6 +157,7 @@ impl V4lCameraSource {
                             return;
                         }
                     };
+                stream.set_timeout(FRAME_TIMEOUT);
                 let started = Instant::now();
                 let mut sequence = 0u64;
                 while !stp.load(Ordering::SeqCst) {
@@ -151,6 +203,7 @@ impl V4lCameraSource {
             thread: Some(thread),
             width,
             height,
+            first_frame: None,
         })
     }
 
@@ -173,6 +226,9 @@ impl V4lCameraSource {
 #[async_trait]
 impl VideoFrameSource for V4lCameraSource {
     async fn next_frame(&mut self) -> Result<Option<RawVideoFrame>, VideoSourceError> {
+        if let Some(frame) = self.first_frame.take() {
+            return Ok(Some(frame));
+        }
         match self.queue.pop().await {
             Some(frame) => Ok(Some(frame)),
             None => match self.error.lock().unwrap().take() {
@@ -181,17 +237,48 @@ impl VideoFrameSource for V4lCameraSource {
             },
         }
     }
+
+    fn dropped_frames(&self) -> u64 {
+        self.queue.dropped()
+    }
+
+    fn delivered_size(&self) -> Option<(usize, usize)> {
+        Some((self.width, self.height))
+    }
 }
 
 impl Drop for V4lCameraSource {
     /// Stop capturing and release the device: the capture thread exits after
-    /// its current frame read (at most one frame period) and is joined here, so
-    /// no thread or device handle outlives the source.
+    /// its current frame read (normally one frame period, at most
+    /// `FRAME_TIMEOUT`) and is joined here, so no thread or device handle outlives the source.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.queue.close();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_node_that_streams_pictures_counts_as_a_camera() {
+        assert!(captures_video(
+            Flags::VIDEO_CAPTURE | Flags::STREAMING | Flags::EXT_PIX_FORMAT
+        ));
+        assert!(!captures_video(Flags::META_CAPTURE | Flags::STREAMING));
+        assert!(!captures_video(Flags::VIDEO_OUTPUT | Flags::STREAMING));
+    }
+
+    #[test]
+    fn a_camera_in_use_says_so() {
+        let error = map_io("starting", io::Error::from_raw_os_error(EBUSY));
+        assert!(
+            matches!(&error, VideoSourceError::DeviceUnavailable(why) if why.contains("another program")),
+            "{error:?}"
+        );
     }
 }

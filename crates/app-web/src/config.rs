@@ -1,10 +1,11 @@
-//! Capture defaults and the two existing video sources, mirrored exactly from
+//! Capture defaults and the existing video sources, mirrored exactly from
 //! `crates/app/src/main.rs` (the reference CLI shell) so the web control surface offers
 //! the same Share behavior, not a second implementation of it.
 
 use crate::routes::ApiError;
 use crate::stream_config::ResolvedStreamConfig;
 use holochain_moq_app::ShareSource;
+use holochain_moq_camera_v4l::{CameraConfig, V4lCameraSource};
 #[cfg(test)]
 use holochain_moq_playback::MemoryVideoSink;
 use holochain_moq_screen_linux::{ScreenConfig, ScreenSource};
@@ -47,7 +48,7 @@ pub fn share_config(
     }
 }
 
-/// `"screen"` / `"synthetic"` -> the matching existing `VideoFrameSource`, configured with
+/// `"screen"` / `"camera"` / `"synthetic"` -> the matching existing `VideoFrameSource`, configured with
 /// the validated `ResolvedStreamConfig`.
 pub async fn build_video_source(
     resolved: &ResolvedStreamConfig,
@@ -76,8 +77,19 @@ pub async fn build_video_source(
             .map_err(|e| ApiError::bad_request(format!("opening the screen source: {e:#}")))?;
             Ok((ShareSource::Screen, Box::new(capture)))
         }
+        "camera" => {
+            let camera = V4lCameraSource::start(CameraConfig {
+                device_index: None,
+                width: resolved.width,
+                height: resolved.height,
+                fps: resolved.fps,
+            })
+            .await
+            .map_err(|e| ApiError::bad_request(format!("opening the camera: {e:#}")))?;
+            Ok((ShareSource::Camera, Box::new(camera)))
+        }
         other => Err(ApiError::bad_request(format!(
-            "unrecognized source {other:?} (expected \"screen\" or \"synthetic\")"
+            "unrecognized source {other:?} (expected \"screen\", \"camera\" or \"synthetic\")"
         ))),
     }
 }

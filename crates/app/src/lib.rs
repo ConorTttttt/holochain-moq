@@ -85,7 +85,7 @@ use holochain_moq_node::{
     Clock, ConnectionState, NodeError, RealtimeNode, RetryPolicy, SessionDirectory,
 };
 use holochain_moq_playback::SinkEvent;
-use holochain_moq_protocol::{AgentPubKeyB64, Session, SessionId};
+use holochain_moq_protocol::{AgentPubKeyB64, Session, SessionId, StreamKind};
 use holochain_moq_realtime::AdmissionIdentity;
 use holochain_moq_realtime::{LiveStats, MediaObject};
 use holochain_moq_screenshare::{
@@ -404,12 +404,15 @@ impl<D: holochain_moq_node::PeerDirectory> App<D> {
 }
 
 /// Which existing video source a share uses. A display label only - constructing the
-/// actual `Box<dyn VideoFrameSource>` (via `holochain_moq_screen_linux::ScreenSource` or
+/// actual `Box<dyn VideoFrameSource>` (via `holochain_moq_screen_linux::ScreenSource`,
+/// `holochain_moq_camera_v4l::V4lCameraSource` or
 /// `holochain_moq_video::SyntheticVideoFrameSource`) is the caller's job, exactly as
-/// `screenshare`'s own CLI already does; this crate does not add a third source.
+/// `screenshare`'s own CLI already does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareSource {
     Screen,
+    /// A camera, instead of the screen: a share has one video.
+    Camera,
     Synthetic,
 }
 
@@ -417,6 +420,7 @@ impl std::fmt::Display for ShareSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             ShareSource::Screen => "Screen",
+            ShareSource::Camera => "Camera",
             ShareSource::Synthetic => "Synthetic",
         })
     }
@@ -657,6 +661,10 @@ impl<D: SessionDirectory + Send + Sync + 'static> App<D> {
                 self.state = AppState::Ready { agent };
                 return Err(e);
             }
+        };
+        let sharer = match source {
+            ShareSource::Camera => sharer.with_stream_kind(StreamKind::Video),
+            ShareSource::Screen | ShareSource::Synthetic => sharer,
         };
 
         let mut endpoint = sharer.endpoint();

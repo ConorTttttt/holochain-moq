@@ -118,13 +118,14 @@ export interface StreamCapabilitiesView {
   default_encoder: EncoderBackend;
   profiles: StreamProfileView[];
   encoders: EncoderCapabilityView[];
+  video_sources?: VideoSource[];
   sound_sources?: SoundSource[];
   limits: StreamLimitsView;
 }
 
 export interface EffectiveStreamConfigView {
   profile: string;
-  source: 'screen' | 'synthetic';
+  source: VideoSource;
   width: number;
   height: number;
   fps: number;
@@ -151,7 +152,7 @@ export interface ShareSoundView {
 
 export interface ShareView {
   state: ShareLifecycleState;
-  source: 'screen' | 'synthetic' | null;
+  source: VideoSource | null;
   session_id: string | null;
   title: string | null;
   created_at: number | null;
@@ -440,10 +441,12 @@ export interface SessionView {
   private: boolean;
 }
 
+export type VideoSource = 'screen' | 'camera' | 'synthetic';
+
 export type SoundSource = 'none' | 'microphone';
 
 export interface ShareRequest {
-  source: 'screen' | 'synthetic';
+  source: VideoSource;
   access?: 'public' | 'allowed';
   allowed_agents?: string[];
   title?: string;
