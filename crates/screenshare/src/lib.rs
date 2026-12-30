@@ -1053,7 +1053,7 @@ pub async fn watch_encoded_with_sound<D: SessionDirectory + 'static, S: EncodedV
         &node,
         id,
         &clock,
-        DiscoveryRetryPolicy::default(),
+        DiscoveryRetryPolicy::joining(),
         &probe,
         &mut stop,
     )

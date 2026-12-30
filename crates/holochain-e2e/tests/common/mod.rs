@@ -110,9 +110,12 @@ impl Network {
         let admin_port = self.conductors[i]
             .get_arbitrary_admin_websocket_port()
             .expect("admin port");
-        HolochainPeerDirectory::connect(self.config(i, admin_port))
+        let directory = HolochainPeerDirectory::connect(self.config(i, admin_port))
             .await
-            .expect("connect HolochainPeerDirectory")
+            .expect("connect HolochainPeerDirectory");
+        // As the viewer programs do at start, before any admission deadline runs.
+        directory.prepare_signing().await.expect("prepare signing");
+        directory
     }
 }
 

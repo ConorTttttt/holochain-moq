@@ -1247,3 +1247,161 @@ async fn existing_directory_install_adds_social_app_preserving_identity_and_data
         .unwrap();
     assert_eq!(persisted_cat, vec![agent_b64]);
 }
+
+/// Each credential of the bridge can call its own functions and nothing else, and the bridge
+/// creates one only when it is needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_credentials_are_limited_to_their_own_functions() {
+    use holochain_client::{
+        AdminWebsocket, AllowedOrigins, AppWebsocket, ClientAgentSigner, ZomeCallTarget,
+    };
+    use holochain_moq_hdk_bridge::credentials::{issue, DIRECTORY, GRANT_TAG_PREFIX, SOCIAL};
+    use holochain_moq_hdk_bridge::{ConductorConfig, HolochainSocialDirectory};
+    use holochain_moq_node::{PeerDirectory, SocialDirectory};
+    use holochain_moq_protocol::{
+        Endpoint, EndpointKind, PeerEndpoint, SessionId, TransportIdentity,
+    };
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    const APP: &str = "moq-credentials-test";
+    const ORIGIN: &str = "credentials-test";
+
+    async fn valid_tags(admin: &AdminWebsocket) -> Vec<String> {
+        let mut tags: Vec<String> = admin
+            .list_capability_grants(APP.into(), false)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .flat_map(|(_, grants)| grants)
+            .map(|g| g.cap_grant.tag)
+            .collect();
+        tags.sort();
+        tags
+    }
+    let tagged = |names: &[&str]| -> Vec<String> {
+        names
+            .iter()
+            .map(|n| format!("{GRANT_TAG_PREFIX}{n}"))
+            .collect()
+    };
+
+    let dir_dna = SweetDnaFile::from_bundle(&directory_dna_path())
+        .await
+        .unwrap();
+    let social_dna = SweetDnaFile::from_bundle(&social_dna_path())
+        .await
+        .unwrap();
+    let dir_role = dir_dna.dna_hash().to_string();
+    let social_role = social_dna.dna_hash().to_string();
+    let mut conductors = standard_conductors(1).await;
+    let app = conductors[0]
+        .setup_app(APP, &[dir_dna, social_dna])
+        .await
+        .unwrap();
+    let port = conductors[0].get_arbitrary_admin_websocket_port().unwrap();
+    let admin = AdminWebsocket::connect((Ipv4Addr::LOCALHOST, port), Some(ORIGIN.into()))
+        .await
+        .unwrap();
+
+    // 1. The bridge starts with reading only, and adds the others on first use.
+    let mut cfg = ConductorConfig::new(SocketAddr::from(([127, 0, 0, 1], port)), APP);
+    cfg.role_name = dir_role;
+    let (directory, social) =
+        HolochainSocialDirectory::connect_dual_role(cfg.clone(), social_role.clone())
+            .await
+            .unwrap();
+    assert_eq!(
+        valid_tags(&admin).await,
+        tagged(&["directory-read", "social-read"])
+    );
+    let me = directory.local_agent();
+    directory.prepare_signing().await.unwrap();
+    directory
+        .sign_admission_proof(SessionId(uuid::Uuid::from_u128(1)), [7; 32])
+        .await
+        .unwrap();
+    for port in [1, 2] {
+        directory
+            .publish_endpoint(PeerEndpoint {
+                agent: me.clone(),
+                endpoint: Endpoint {
+                    kind: EndpointKind::Direct,
+                    address: format!("127.0.0.1:{port}"),
+                    transport_identity: TransportIdentity {
+                        fingerprint: [1; 32],
+                    },
+                },
+            })
+            .await
+            .unwrap();
+    }
+    social.set_channel_category("music").await.unwrap();
+    assert_eq!(
+        valid_tags(&admin).await,
+        tagged(&[
+            "directory-publish",
+            "directory-read",
+            "directory-sign",
+            "social-read",
+            "social-write",
+        ])
+    );
+
+    // 2. Connecting again does not open another port.
+    HolochainSocialDirectory::connect_dual_role(cfg.clone(), social_role)
+        .await
+        .unwrap();
+    let ports = admin
+        .list_app_interfaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.allowed_origins == AllowedOrigins::from(cfg.origin.clone()))
+        .count();
+    assert_eq!(ports, 1);
+
+    // 3. The conductor refuses every function outside a credential's scope. The payload is `()`,
+    // so an allowed call may still fail to decode it, but it is not refused.
+    let app_port = admin
+        .attach_app_interface(0, None, AllowedOrigins::Any, Some(APP.into()))
+        .await
+        .unwrap();
+    for (cell, sweet_cell) in [(&DIRECTORY, &app.cells()[0]), (&SOCIAL, &app.cells()[1])] {
+        let cell_id = sweet_cell.cell_id();
+        for scope in cell.scopes {
+            let signer = ClientAgentSigner::default();
+            let credentials = issue(&admin, cell_id, cell.zome, scope).await.unwrap();
+            signer.add_credentials(cell_id.clone(), credentials);
+            let token = admin.issue_app_auth_token(APP.to_string().into()).await.unwrap();
+            let app_ws = AppWebsocket::connect(
+                (Ipv4Addr::LOCALHOST, app_port),
+                token.token,
+                signer.into(),
+                Some(ORIGIN.into()),
+            )
+            .await
+            .unwrap();
+            for function in cell.scopes.iter().flat_map(|s| s.functions) {
+                let result = app_ws
+                    .call_zome(
+                        ZomeCallTarget::CellId(cell_id.clone()),
+                        cell.zome.into(),
+                        (*function).into(),
+                        ExternIO::encode(()).unwrap(),
+                    )
+                    .await;
+                let refused = matches!(
+                    &result,
+                    Err(e) if format!("{e:?}").contains("ZomeCallUnauthorized")
+                );
+                assert_eq!(
+                    refused,
+                    !scope.functions.contains(function),
+                    "{} calling {function}",
+                    scope.name
+                );
+            }
+        }
+    }
+}

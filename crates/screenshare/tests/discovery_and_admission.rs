@@ -282,6 +282,63 @@ async fn joinable_sessions_propagates_directory_backend_failure_instead_of_swall
     sharer.finish().await;
 }
 
+/// The live list and a session's own record are separate DHT lookups: a viewer who picks a session
+/// as soon as it is listed must not be turned away because its record is a few seconds behind.
+#[tokio::test]
+async fn watch_encoded_waits_for_a_session_record_that_lags_behind_the_live_list() {
+    let (_, pub_agent) = keypair(9);
+    let (_, viewer_agent) = keypair(10);
+    let dir = InMemoryPeerDirectory::new(&pub_agent);
+    let pub_node = RealtimeNode::new(dir.as_agent(&pub_agent));
+    let sharer = Sharer::bind(&share_cfg("record-lag")).unwrap();
+    let session = sharer
+        .announce(&pub_node, sharer.endpoint(), None)
+        .await
+        .unwrap();
+
+    // Five misses take about 3s of backoff, beyond the default policy's four attempts.
+    let flaky = FlakyDirectory::wrap(dir.as_agent(&viewer_agent));
+    *flaky.miss_find_session_times.lock().unwrap() = 5;
+    let viewer_node = Arc::new(RealtimeNode::new(flaky));
+    assert_eq!(
+        joinable_sessions(&viewer_node, now_ms())
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the session is already listed"
+    );
+
+    // Leave as soon as the record is found: this test is about discovery, not media.
+    let found = Arc::new(tokio::sync::Notify::new());
+    let on_found = found.clone();
+    let mut sink = CountingSink::default();
+    let end = tokio::time::timeout(
+        Duration::from_secs(20),
+        watch_encoded_probed(
+            viewer_node,
+            &session.session_id,
+            &mut sink,
+            RetryPolicy::default(),
+            system_clock(),
+            None,
+            |_| {},
+            async move { found.notified().await },
+            Arc::new(move |name, _| {
+                if name == "watch.session_found" {
+                    on_found.notify_one();
+                }
+            }),
+        ),
+    )
+    .await
+    .expect("discovery never finished")
+    .expect("a lagging session record must be waited for");
+    assert_eq!(end, PlayEnd::Stopped);
+
+    sharer.finish().await;
+}
+
 #[tokio::test]
 async fn watch_encoded_is_cancellable_during_discovery_retry() {
     let (_, viewer_agent) = keypair(5);
