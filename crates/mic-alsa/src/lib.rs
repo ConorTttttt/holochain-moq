@@ -333,6 +333,24 @@ fn capture_loop(
     }
 }
 
+/// How often the device hands over samples, in microseconds. `arecord` delivers one whole period at
+/// a time and picks periods of up to 125 ms by itself, which would arrive as a burst of frames.
+const PERIOD_US: u32 = 10_000;
+
+fn arecord_args(device: &str, cfg: &MicrophoneConfig) -> Vec<String> {
+    let mut args: Vec<String> = ["-q", "-t", "raw", "-f", "S16_LE", "-D", device]
+        .map(String::from)
+        .into();
+    args.extend([
+        "-r".to_string(),
+        cfg.sample_rate.to_string(),
+        "-c".to_string(),
+        cfg.channels.to_string(),
+        format!("--period-time={PERIOD_US}"),
+    ]);
+    args
+}
+
 /// Map `arecord`'s stderr text onto a typed error.
 fn classify_failure(stderr: &str) -> AudioSourceError {
     let msg = stderr.trim().to_string();
@@ -380,9 +398,7 @@ impl MicrophoneSource {
                 })?,
         };
         let mut cmd = Command::new("arecord");
-        cmd.args(["-q", "-t", "raw", "-f", "S16_LE", "-D", &device])
-            .args(["-r", &cfg.sample_rate.to_string()])
-            .args(["-c", &cfg.channels.to_string()]);
+        cmd.args(arecord_args(&device, &cfg));
         tracing::info!(device = %device, rate = cfg.sample_rate, "opening microphone");
         Self::spawn(cmd, cfg)
     }
@@ -583,6 +599,15 @@ mod tests {
                 Err(AudioSourceError::UnsupportedFormat(_))
             ));
         }
+    }
+
+    #[test]
+    fn the_device_is_asked_for_the_exact_format_in_short_periods() {
+        let args = arecord_args("plughw:1,0", &cfg(48_000, 2, 960, 8)).join(" ");
+        assert_eq!(
+            args,
+            "-q -t raw -f S16_LE -D plughw:1,0 -r 48000 -c 2 --period-time=10000"
+        );
     }
 
     #[test]

@@ -443,13 +443,33 @@ impl<D: PeerDirectory> RealtimeNode<D> {
         subscriber: &mut MoqSubscribeNode,
         stream: &Stream,
     ) -> Result<MoqSubscription, NodeError> {
-        subscriber
-            .subscribe(&stream.track)
+        let (subscription, _) = self
+            .subscribe_to_stream_tracks(subscriber, stream, &[])
+            .await?;
+        Ok(subscription)
+    }
+
+    /// [`Self::subscribe_to_stream`] with optional tracks beside the stream's own, over the same
+    /// connection. The second value has one subscription for each entry of `added`, in that
+    /// order; see `MoqSubscribeNode::subscribe_tracks_with_cancel` for a track that is missing.
+    pub async fn subscribe_to_stream_tracks(
+        &self,
+        subscriber: &mut MoqSubscribeNode,
+        stream: &Stream,
+        added: &[String],
+    ) -> Result<(MoqSubscription, Vec<MoqSubscription>), NodeError> {
+        let names: Vec<&str> = std::iter::once(stream.track.as_str())
+            .chain(added.iter().map(String::as_str))
+            .collect();
+        let mut subscriptions = subscriber
+            .subscribe_tracks_with_cancel(&names, std::future::pending())
             .await
             .map_err(|source| NodeError::SubscriptionFailed {
                 stream_id: stream.stream_id,
                 source,
-            })
+            })?;
+        let added = subscriptions.split_off(1);
+        Ok((subscriptions.pop().expect("one for each track"), added))
     }
 }
 

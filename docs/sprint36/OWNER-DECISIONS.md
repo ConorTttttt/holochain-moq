@@ -1,13 +1,13 @@
 # Phase 1: owner decision record
 
-Status: **3, 5, 6 and 9 are approved and done. 2 is approved; its transport part is implemented, and the applications do not use it yet. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **3, 5, 6 and 9 are approved and done. 2 is approved; it is implemented up to the viewer library, and no application plays sound yet. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
 | # | Decision | Recommendation | Needs a DNA change | Needs a wire change |
 |---|---|---|---|---|
 | 1 | Signer budget | Keep the fair-share model for isolated testing only | No | No |
-| 2 | Audio and video | **APPROVED 2026-12-29, transport part implemented.** One endpoint, one admission, separate tracks; implement after 5. Two separate connections remain an option | No | New track names |
+| 2 | Audio and video | **APPROVED 2026-12-29, publishing and receiving implemented.** One endpoint, one admission, separate tracks; implement after 5. Two separate connections remain an option | No | New track names |
 | 3 | Allowlists | **APPROVED 2026-12-29, implemented.** The list stays with the publisher; the record names nobody | No | No |
 | 4 | App credential | Split into three credentials and revoke them on exit | No | No |
 | 5 | Session namespaces | **APPROVED 2026-12-29, implemented.** One namespace per session, published in the existing record; viewers check it | No | New namespace value |
@@ -50,7 +50,9 @@ approved budget.
 [the architecture note](../network-foundations/AUDIOVISUAL-PUBLICATION-ARCHITECTURE.md). Video stays on `Session.track` and audio goes on
 `<Session.track>.audio`, in the same namespace, under one admission. `<Session.track>.audio-info` carries the audio format and the
 audio/video sync point. `crates/realtime` can carry several tracks on one connection,
-and `crates/audio-transport/src/info.rs` defines the names and the message; nothing publishes or plays audio with them yet.
+and `crates/audio-transport/src/info.rs` defines the names and the message. `Sharer::bind_with_sound` and
+`watch_encoded_with_sound` in `crates/screenshare` publish and receive both; only the CLI's `share --sound microphone` uses this so far,
+and nothing plays the sound yet.
 
 **Why.** Viewers find both at the address they already have, one admission check and one revocation cover both, and both tracks reconnect
 together. The cost is new multi-track code in `crates/realtime`, and that sound and picture both stop if the connection drops. They also
