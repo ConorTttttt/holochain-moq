@@ -10,8 +10,8 @@ use holochain_moq_protocol::{AgentPubKeyB64, SessionId, StreamKind};
 use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
 use holochain_moq_screen_linux::{LumaDisplaySink, ScreenConfig, ScreenSource};
 use holochain_moq_screenshare::{
-    joinable_sessions, now_ms, share_kind, system_clock, watch_with_proof, PlayEnd, ProgressSink,
-    ShareConfig,
+    joinable_sessions, now_ms, share_with_sound, system_clock, watch_with_proof, PlayEnd,
+    ProgressSink, ShareConfig, ShareSound, SoundState,
 };
 use holochain_moq_video::{SyntheticVideoFrameSource, VideoFrameSource};
 use holochain_moq_video_file::{FileVideoConfig, FileVideoSource};
@@ -49,6 +49,15 @@ enum Source {
     File,
 }
 
+/// The sound sent with the video.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Sound {
+    /// No sound: a video-only share.
+    None,
+    /// The microphone (`--microphone` picks one). Needs `arecord`.
+    Microphone,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Share video (by default this screen) until Ctrl-C.
@@ -75,6 +84,13 @@ enum Cmd {
         /// then the *largest* picture and rate to produce (a bigger or faster file is scaled down).
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Everyone who can watch the share can hear it. `watch` below does not play sound yet.
+        #[arg(long, value_enum, default_value_t = Sound::None)]
+        sound: Sound,
+        /// The ALSA capture device for `--sound microphone`, e.g. `plughw:1,0` (default: the
+        /// first one found).
+        #[arg(long)]
+        microphone: Option<String>,
         #[arg(long)]
         title: Option<String>,
         /// How long, in seconds, the session can be joined (default 30 minutes). After
@@ -132,12 +148,17 @@ async fn main() -> Result<()> {
             fps,
             display,
             file,
+            sound,
+            microphone,
             title,
             session_ttl,
             allowed,
         } => {
             if file.is_some() && !matches!(source, Source::File) {
                 anyhow::bail!("--file is only for --source file");
+            }
+            if microphone.is_some() && sound != Sound::Microphone {
+                anyhow::bail!("--microphone is only for --sound microphone");
             }
             // Everything that can be wrong with a file (missing, empty, not a video, no decoder)
             // fails HERE, before a session is created or anything is published.
@@ -191,6 +212,16 @@ async fn main() -> Result<()> {
                         )
                     }
                 };
+            // Likewise a microphone that does not work: the share is never quietly without sound.
+            let sound = match sound {
+                Sound::None => None,
+                Sound::Microphone => tokio::select! {
+                    biased;
+                    _ = ctrl_c() => return Ok(()),
+                    result = ShareSound::microphone(microphone) => Some(result?),
+                },
+            };
+            let sound_handle = sound.as_ref().map(ShareSound::handle);
             let is_file = matches!(source, Source::File);
             let cfg = ShareConfig {
                 bind,
@@ -232,8 +263,16 @@ async fn main() -> Result<()> {
                 );
                 Some(allowed)
             };
-            let sent =
-                share_kind(&node, &cfg, advertise, allowed, kind, video, on_live, stop).await?;
+            if sound.is_some() {
+                println!("sound: microphone");
+            }
+            let sent = share_with_sound(
+                &node, &cfg, advertise, allowed, kind, video, sound, on_live, stop,
+            )
+            .await?;
+            if let Some(SoundState::Ended { error: Some(e) }) = sound_handle.map(|h| h.state()) {
+                println!("the sound stopped before the end: {e}");
+            }
             if is_file && !interrupted.load(Ordering::SeqCst) {
                 println!("end of file: the session ended normally after {sent} objects");
             } else {

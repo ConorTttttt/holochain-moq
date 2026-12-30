@@ -86,6 +86,15 @@ a fresh `watch --session <id>` refuses with "not live".
 Use `--source screen` (default) for the real screen, `--source synthetic` for a moving test
 pattern without a display, `--source file --file PATH` for a prerecorded video (below). If `sessions` shows nothing, wait a few seconds for gossip.
 
+## Sharing the microphone
+
+A share has no sound unless you ask for it: `share --sound microphone`, with `--microphone plughw:1,0` for a
+certain ALSA device. It needs `arecord` (package `alsa-utils`). A microphone that is missing, busy or forbidden
+is an error before the session is announced. If it fails later, the sound ends and the video continues.
+
+Sound uses two more tracks (`screen.audio`, `screen.audio-info`) on the video's connection, so a private share's
+allow-list covers it too. `watch` and the browser do not play sound yet; `watch_encoded_with_sound` receives it.
+
 ## Sharing a prerecorded video file (Stage 16)
 
 A video file is just another media source: `--source file --file PATH` decodes it and feeds the

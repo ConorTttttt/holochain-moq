@@ -324,6 +324,8 @@ struct Session {
     // Keeps the QUIC endpoint of this session alive.
     _node: MoqSubscribeNode,
     sub: MoqSubscription,
+    /// The added tracks, until the caller takes them.
+    added: Vec<MoqSubscription>,
     /// The path this session was established over.
     path: TransportPath,
 }
@@ -358,6 +360,8 @@ pub struct ReconnectingSubscriber<D: PeerDirectory> {
     admission_proof: AdmissionProof,
     agent: AgentPubKeyB64,
     stream: Stream,
+    /// Optional tracks subscribed beside the stream's own on every session.
+    added_tracks: Vec<String>,
     policy: RetryPolicy,
     session: Option<Session>,
     state: watch::Sender<ConnectionState>,
@@ -395,7 +399,17 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
         stream: Stream,
         policy: RetryPolicy,
     ) -> Result<Self, ReconnectError> {
-        Self::connect_with(node, agent, stream, policy, None, None, None).await
+        Self::connect_with(
+            node,
+            agent,
+            stream,
+            vec![],
+            policy,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Like [`connect`](Self::connect), but every attempt - the first and each
@@ -409,7 +423,17 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
         policy: RetryPolicy,
         clock: Clock,
     ) -> Result<Self, ReconnectError> {
-        Self::connect_with(node, agent, stream, policy, Some(clock), None, None).await
+        Self::connect_with(
+            node,
+            agent,
+            stream,
+            vec![],
+            policy,
+            Some(clock),
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`connect_live`](Self::connect_live) that also runs `admission` before every
@@ -428,6 +452,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             node,
             agent,
             stream,
+            vec![],
             policy,
             Some(clock),
             Some(admission),
@@ -449,10 +474,40 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
         admission: Admission,
         admission_proof: AdmissionProof,
     ) -> Result<Self, ReconnectError> {
+        Self::connect_live_admitted_with_tracks(
+            node,
+            agent,
+            stream,
+            vec![],
+            policy,
+            clock,
+            admission,
+            admission_proof,
+        )
+        .await
+    }
+
+    /// [`connect_live_admitted_with_proof`](Self::connect_live_admitted_with_proof) that also
+    /// subscribes to `added_tracks` of the same namespace, on the same connection, for the first
+    /// session and for each new one. [`next`](Self::next) still reads only the stream's own track,
+    /// and that track alone decides about reconnecting; the caller reads the others through
+    /// [`take_added_tracks`](Self::take_added_tracks).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_live_admitted_with_tracks(
+        node: Arc<RealtimeNode<D>>,
+        agent: AgentPubKeyB64,
+        stream: Stream,
+        added_tracks: Vec<String>,
+        policy: RetryPolicy,
+        clock: Clock,
+        admission: Admission,
+        admission_proof: AdmissionProof,
+    ) -> Result<Self, ReconnectError> {
         Self::connect_with(
             node,
             agent,
             stream,
+            added_tracks,
             policy,
             Some(clock),
             Some(admission),
@@ -461,10 +516,12 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_with(
         node: Arc<RealtimeNode<D>>,
         agent: AgentPubKeyB64,
         stream: Stream,
+        added_tracks: Vec<String>,
         policy: RetryPolicy,
         clock: Option<Clock>,
         admission: Option<Admission>,
@@ -478,6 +535,7 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             admission_proof,
             agent,
             stream,
+            added_tracks,
             policy,
             session: None,
             state,
@@ -526,6 +584,18 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
     /// session's are gone with it.
     pub fn current_stats(&self) -> Option<SubscriptionStats> {
         self.session.as_ref().map(|s| s.sub.stats())
+    }
+
+    /// The subscriptions to the added tracks of the CURRENT session, in the order they were asked
+    /// for. Empty if there is no session or they were already taken, so call it after connecting
+    /// and after each [`Event::Reconnected`]. They end with their session and are never reconnected
+    /// themselves. A track the publisher does not have fails with `TrackAbsent`. Drop them to stop:
+    /// the connection closes only when no subscription of it is left.
+    pub fn take_added_tracks(&mut self) -> Vec<MoqSubscription> {
+        self.session
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.added))
+            .unwrap_or_default()
     }
 
     /// Sessions re-established after a transport failure.
@@ -865,13 +935,14 @@ impl<D: PeerDirectory> ReconnectingSubscriber<D> {
             }
         };
         let mut node = connection.node;
-        let sub = self
+        let (sub, added) = self
             .node
-            .subscribe_to_stream(&mut node, &self.stream)
+            .subscribe_to_stream_tracks(&mut node, &self.stream, &self.added_tracks)
             .await?;
         Ok(Session {
             _node: node,
             sub,
+            added,
             path: connection.path,
         })
     }
@@ -1025,6 +1096,7 @@ mod tests {
             admission_proof: Some((holochain_moq_protocol::SessionId(uuid_like()), identity)),
             agent: "alice".to_string(),
             stream: stream(),
+            added_tracks: vec![],
             policy: policy(3),
             session: None,
             state,
