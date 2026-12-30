@@ -1,6 +1,6 @@
 # Phase 1: owner decision record
 
-Status: **3, 5, 6, 7 and 9 are approved and done. 4 is approved; the split is done, revoking is not. 2 is approved and implemented for the microphone, the computer's sound and both, up to playing it in the browser; two real machines are still to come. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **3, 4, 5, 6, 7 and 9 are approved and done. 2 is approved and implemented for the microphone, the computer's sound and both, up to playing it in the browser; two real machines are still to come. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
@@ -9,7 +9,7 @@ convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STAB
 | 1 | Signer budget | Keep the fair-share model for isolated testing only | No | No |
 | 2 | Audio and video | **APPROVED 2026-12-29, implemented.** One endpoint, one admission, separate tracks; implement after 5. Two separate connections remain an option | No | New track names |
 | 3 | Allowlists | **APPROVED 2026-12-29, implemented.** The list stays with the publisher; the record names nobody | No | No |
-| 4 | App credential | **APPROVED 2026-12-30, split implemented.** One credential per job; revoking them on exit follows | No | No |
+| 4 | App credential | **APPROVED 2026-12-30, implemented.** One credential per job, revoked on exit. Both DNAs rebuilt, so a new network | Yes | No |
 | 5 | Session namespaces | **APPROVED 2026-12-29, implemented.** One namespace per session, published in the existing record; viewers check it | No | New namespace value |
 | 6 | Windows pin | **APPROVED 2026-12-23, applied.** Point release 1.0.22: see [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) | No | No |
 | 7 | Holochain upgrade | **APPROVED 2026-12-29, applied.** 0.7.3 with rebuilt DNAs, so a new network | Yes | Yes, in Holochain itself |
@@ -112,14 +112,23 @@ records per share.
 | `social-write` | The nine others | At the first of these calls |
 
 **Implemented** in `crates/hdk-bridge/src/credentials.rs`. Each credential has its own connection, because `ClientAgentSigner` stores one
-per cell. They share one app interface, which later starts reuse. Grants carry the tag `holochain-moq/v1/<credential>`. The conductor's
+per cell. They share one app interface, which later starts reuse. Grants carry the tag `holochain-moq/v1/<credential>/<run id>`. The conductor's
 text for a refused call contains the secret, so the bridge replaces it.
 
-**Not implemented yet.** Grants are still never revoked. Next: revoke on a clean exit; at start, revoke what an earlier run left behind;
-create a credential again if another running copy revoked it.
+**Revoking.** `app-web`, `app` and `screenshare` revoke their credentials as the last step of a normal exit
+(`HolochainPeerDirectory::close`). After a crash the next start does it: connecting revokes every grant with our tag from another run, and
+leaves other programs' grants alone. That also cuts off a second copy that is still running. It gets `BadCapGrant` on its next call, creates
+a new credential and repeats the call once; the conductor checks the grant before it runs the function, so nothing happens twice.
 
-**Why revoking matters.** From reading the 0.7.3 source (`handle_call_remote`), a stolen credential also works from another node of the
-network, without access to this machine. To be tested together with revoking.
+**DNA change (owner, 2026-12-30).** Revoking a grant writes a Delete record, and both DNAs refused every Delete, which the plan had missed.
+They now accept the deletion of an agent's own capability grant and still refuse every other one. Both have new hashes: every installation
+must be made again, and old data stays on the old network.
+
+**Why revoking matters.** A stolen credential also works from another node of the network, without access to this machine
+(`a_stolen_credential_works_from_another_node_until_it_is_revoked` in `crates/holochain-e2e/tests/social_dna.rs`).
+
+**Limits.** A crashed run's credentials stay valid until the next start. Grants and revocations are permanent chain records whose
+existence, not content, is public. The conductor reads all grants ever made on each call, revoked ones too.
 
 **What it does not solve.** Whoever reaches the conductor's admin port can grant themselves everything. A dedicated OS user is not enough,
 because every local user can connect to a loopback port; it also takes a firewall rule per user, a container or a virtual machine. The

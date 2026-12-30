@@ -23,7 +23,7 @@ use holochain_moq_app::{
     select_session, AccessConfig, App, AppState, ShareSource, SharingState, WatchingState,
 };
 use holochain_moq_codec_av1::Av1Config;
-use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory};
+use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory, CLOSE_LIMIT};
 use holochain_moq_node::{RealtimeNode, RetryPolicy};
 use holochain_moq_screen_linux::{LumaDisplaySink, ScreenConfig, ScreenSource};
 use holochain_moq_screenshare::{ProgressSink, ShareConfig, DEFAULT_SESSION_TTL};
@@ -403,6 +403,15 @@ async fn run_watch(app: &mut App<HolochainPeerDirectory>) -> Result<Flow> {
     }
 }
 
+/// Revoke this run's Holochain credentials, as the last thing before the program ends.
+async fn revoke_credentials(directory: &HolochainPeerDirectory) {
+    match tokio::time::timeout(CLOSE_LIMIT, directory.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("could not revoke this run's credentials: {e}"),
+        Err(_) => tracing::warn!("gave up revoking credentials after {CLOSE_LIMIT:?}"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
@@ -421,7 +430,14 @@ async fn main() -> Result<()> {
     let directory = HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id))
         .await
         .context("connecting to the Holochain conductor")?;
-    let mut app = App::starting(RealtimeNode::new(directory));
+    let mut app = App::starting(RealtimeNode::new(directory.clone()));
+    let result = menu(&mut app).await;
+    // Whichever way the menu ended.
+    revoke_credentials(&directory).await;
+    result
+}
+
+async fn menu(app: &mut App<HolochainPeerDirectory>) -> Result<()> {
     app.connect().await.context("loading the local identity")?;
 
     loop {
@@ -440,7 +456,7 @@ async fn main() -> Result<()> {
         match choice.as_str() {
             "1" => {
                 app.choose_share();
-                let flow = match run_share(&mut app).await {
+                let flow = match run_share(app).await {
                     Ok(flow) => flow,
                     Err(e) => {
                         println!("\nshare error: {e:#}");
@@ -460,7 +476,7 @@ async fn main() -> Result<()> {
             }
             "2" => {
                 app.choose_watch();
-                let flow = match run_watch(&mut app).await {
+                let flow = match run_watch(app).await {
                     Ok(flow) => flow,
                     Err(e) => {
                         println!("\nwatch error: {e:#}");

@@ -30,7 +30,8 @@ use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use holochain_moq_app::App;
 use holochain_moq_hdk_bridge::{
-    ConductorConfig, HolochainPeerDirectory, HolochainSocialDirectory, DEFAULT_SOCIAL_ROLE_NAME,
+    ConductorConfig, HolochainPeerDirectory, HolochainSocialDirectory, CLOSE_LIMIT,
+    DEFAULT_SOCIAL_ROLE_NAME,
 };
 use holochain_moq_node::{RealtimeNode, SocialDirectory};
 use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
@@ -177,7 +178,8 @@ async fn main() -> Result<()> {
     };
     // The agent is known BEFORE signing (admission v2 checks the signer's answer against it).
     let identity = AdmissionIdentity::new(directory.local_agent(), sign);
-    let mut app = App::starting(RealtimeNode::new(directory)).with_admission_identity(identity);
+    let mut app =
+        App::starting(RealtimeNode::new(directory.clone())).with_admission_identity(identity);
     app.connect().await.context("loading the local identity")?;
     let bi = build_info::build_info();
     // The agent key is identity data: debug level only (R14).
@@ -200,8 +202,10 @@ async fn main() -> Result<()> {
         args.social_app_id.unwrap_or_else(|| args.app_id.clone()),
     );
     social_cfg.role_name = args.social_role;
+    let mut social_connection = None;
     match HolochainSocialDirectory::connect(social_cfg).await {
         Ok(social) => {
+            social_connection = Some(social.clone());
             tracing::info!("connected to durable social DNA (moq_social)");
             let social: Arc<dyn SocialDirectory> = Arc::new(social);
             handle = handle.with_social(social);
@@ -226,10 +230,8 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding the local HTTP control surface on {addr}"))?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
-    tokio::select! {
-        served = axum::serve(listener, router) => {
-            served.context("running the HTTP server")?;
-        }
+    let result = tokio::select! {
+        served = axum::serve(listener, router) => served.context("running the HTTP server"),
         _ = shutdown_signal() => {
             tracing::info!("shutdown requested");
             let clean = routes::shutdown_app(&handle_for_shutdown, SHUTDOWN_LIMIT).await;
@@ -239,7 +241,22 @@ async fn main() -> Result<()> {
             // Let an open video socket observe the end and close itself (it polls every
             // 20ms) before the runtime drops it.
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            Ok(())
         }
+    };
+    // Last, because ending a share still writes to the directory.
+    let revoke = async {
+        if let Err(e) = directory.close().await {
+            tracing::warn!("shutdown: could not revoke the directory credentials: {e}");
+        }
+        if let Some(social) = &social_connection {
+            if let Err(e) = social.close().await {
+                tracing::warn!("shutdown: could not revoke the social credentials: {e}");
+            }
+        }
+    };
+    if tokio::time::timeout(CLOSE_LIMIT, revoke).await.is_err() {
+        tracing::warn!("shutdown: gave up revoking credentials after {CLOSE_LIMIT:?}");
     }
-    Ok(())
+    result
 }

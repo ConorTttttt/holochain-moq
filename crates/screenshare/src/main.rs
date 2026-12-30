@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use holochain_moq_codec_av1::Av1Config;
-use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory};
+use holochain_moq_hdk_bridge::{ConductorConfig, HolochainPeerDirectory, CLOSE_LIMIT};
 use holochain_moq_node::{PeerDirectory, RealtimeNode, RetryPolicy};
 use holochain_moq_protocol::{AgentPubKeyB64, SessionId, StreamKind};
 use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
@@ -132,6 +132,15 @@ async fn ctrl_c() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Revoke this run's Holochain credentials, as the last thing before the program ends.
+async fn revoke_credentials(directory: &HolochainPeerDirectory) {
+    match tokio::time::timeout(CLOSE_LIMIT, directory.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("could not revoke this run's credentials: {e}"),
+        Err(_) => tracing::warn!("gave up revoking credentials after {CLOSE_LIMIT:?}"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Release builds refuse to run with SSLKEYLOGFILE set (TLS secrets would reach disk).
@@ -147,9 +156,17 @@ async fn main() -> Result<()> {
         .await
         .context("connecting to the Holochain conductor")?;
     let node = RealtimeNode::new(directory);
+    let directory = node.directory().clone();
+    let result = run(node, args.command).await;
+    // Whichever way the command ended.
+    revoke_credentials(&directory).await;
+    result
+}
+
+async fn run(node: RealtimeNode<HolochainPeerDirectory>, command: Cmd) -> Result<()> {
     println!("agent: {}", node.directory().local_identity().await?);
 
-    match args.command {
+    match command {
         Cmd::Share {
             source,
             bind,

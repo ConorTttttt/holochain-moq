@@ -114,6 +114,15 @@ pub fn genesis_self_check(_data: GenesisSelfCheckData) -> ExternResult<ValidateC
     Ok(ValidateCallbackResult::Valid)
 }
 
+/// Agents may delete their own capability grants, which is how Holochain revokes a credential.
+/// Nothing else can be deleted.
+fn deletes_own_cap_grant(action: &TypedAction<DeleteData>) -> ExternResult<bool> {
+    let deleted = must_get_action(action.deletes_address.clone())?;
+    let deleted = deleted.action();
+    Ok(deleted.author() == action.author()
+        && deleted.entry_data() == Some((&action.deletes_entry_address, &EntryType::CapGrant)))
+}
+
 #[hdk_extern]
 pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
     match op.flattened::<EntryTypes, LinkTypes>()? {
@@ -142,9 +151,15 @@ pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
         FlatOp::Update(_) => Ok(ValidateCallbackResult::Invalid(
             "moq_social entries are append-only; publish a new version instead".into(),
         )),
-        FlatOp::Delete(_) => Ok(ValidateCallbackResult::Invalid(
-            "moq_social entries are append-only and cannot be deleted".into(),
-        )),
+        FlatOp::Delete(OpDelete { action }) => {
+            if deletes_own_cap_grant(&action)? {
+                Ok(ValidateCallbackResult::Valid)
+            } else {
+                Ok(ValidateCallbackResult::Invalid(
+                    "moq_social entries are append-only and cannot be deleted".into(),
+                ))
+            }
+        }
         FlatOp::Link(OpLink::CreateLink { link_type, action }) => {
             let author = action.author().clone();
             let author_hash: AnyLinkableHash = author.clone().into();
