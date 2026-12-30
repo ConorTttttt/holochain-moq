@@ -815,8 +815,11 @@ async function main() {
     } finally {
       Object.assign(evidence, await page.evaluate(() => ({
         events: window.qaSound.events, lateMsBySecond: window.qaSound.history(),
+        lastPictures: window.qaSound.lastPictures(),
       })).catch(() => null));
       writeEvidence('browser-sound.json', JSON.stringify(evidence, null, 2));
+      const shared = (await api(publisher, '/diagnostics')).json?.media;
+      evidence.media = { publisher: shared, viewer: (await api(viewer, '/diagnostics')).json?.media };
       console.log(`Sound: ${JSON.stringify(evidence)}`);
       await context.close();
       await stopShare(id);

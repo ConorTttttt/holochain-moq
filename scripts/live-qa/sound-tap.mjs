@@ -87,7 +87,7 @@ export function recordSound() {
       const { contextTime, performanceTime } = heard.context.getOutputTimestamp();
       const sinceAnchor = contextTime * 1000 + now - performanceTime - heard.contextFrameIndex * 1000 / heard.outputSampleRate;
       const soundMs = (heard.sourceSamplePos - relation.sample) * 1000 / relation.rate + sinceAnchor;
-      offsets.push({ at: now, ms: soundMs - (source.timestamp / 1000 - relation.videoMs) });
+      offsets.push({ at: now, timestampMs: source.timestamp / 1000, ms: soundMs - (source.timestamp / 1000 - relation.videoMs) });
       if (offsets.length > 2000) offsets.shift();
     }
     return drawImage.call(this, source, ...args);
@@ -113,6 +113,10 @@ export function recordSound() {
     relate(moment) {
       relation = moment;
       note('relation to the picture known');
+    },
+    /** The newest painted pictures: when, which one, and how late. */
+    lastPictures() {
+      return offsets.slice(-40).map(({ at, timestampMs, ms }) => [at, timestampMs, ms].map(Math.round));
     },
     /** `lateMs` of `picture` for every second so far. */
     history() {
