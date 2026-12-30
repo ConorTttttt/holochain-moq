@@ -49,7 +49,8 @@ approved budget.
 **Decision (owner, 2026-12-29).** Start with one shared connection: option B of
 [the architecture note](../network-foundations/AUDIOVISUAL-PUBLICATION-ARCHITECTURE.md). Video stays on `Session.track` and audio goes on
 `<Session.track>.audio`, in the same namespace, under one admission. `<Session.track>.audio-info` carries the audio format and the
-audio/video sync point. `crates/realtime` can carry several tracks on one connection; nothing publishes or plays audio with it yet.
+audio/video sync point. `crates/realtime` can carry several tracks on one connection,
+and `crates/audio-transport/src/info.rs` defines the names and the message; nothing publishes or plays audio with them yet.
 
 **Why.** Viewers find both at the address they already have, one admission check and one revocation cover both, and both tracks reconnect
 together. The cost is new multi-track code in `crates/realtime`, and that sound and picture both stop if the connection drops. They also
