@@ -1,6 +1,6 @@
 # Phase 1: owner decision record
 
-Status: **3, 5, 6, 7 and 9 are approved and done. 2 is approved and implemented for the microphone, up to playing it in the browser; two real machines and computer sound are still to come. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **3, 5, 6, 7 and 9 are approved and done. 4 is approved; the split is done, revoking is not. 2 is approved and implemented for the microphone, up to playing it in the browser; two real machines and computer sound are still to come. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
@@ -9,7 +9,7 @@ convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STAB
 | 1 | Signer budget | Keep the fair-share model for isolated testing only | No | No |
 | 2 | Audio and video | **APPROVED 2026-12-29, implemented for the microphone.** One endpoint, one admission, separate tracks; implement after 5. Two separate connections remain an option | No | New track names |
 | 3 | Allowlists | **APPROVED 2026-12-29, implemented.** The list stays with the publisher; the record names nobody | No | No |
-| 4 | App credential | Split into three credentials and revoke them on exit | No | No |
+| 4 | App credential | **APPROVED 2026-12-30, split implemented.** One credential per job; revoking them on exit follows | No | No |
 | 5 | Session namespaces | **APPROVED 2026-12-29, implemented.** One namespace per session, published in the existing record; viewers check it | No | New namespace value |
 | 6 | Windows pin | **APPROVED 2026-12-23, applied.** Point release 1.0.22: see [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) | No | No |
 | 7 | Holochain upgrade | **APPROVED 2026-12-29, applied.** 0.7.3 with rebuilt DNAs, so a new network | Yes | Yes, in Holochain itself |
@@ -98,33 +98,31 @@ knows the salt can test all of them.
 
 ## 4. App credentials: least privilege
 
-**Today.** `connect_zome_caller` in `hdk-bridge` (and the same code in `social.rs`) asks for a credential with `functions: None`, which
-Holochain turns into a grant for all functions of the cell. Each start writes one more grant to the source chain. None is revoked.
+**Decision (owner, 2026-12-30).** One credential per job, each created when it is first needed and kept until the program exits. The
+publishing credential is not taken away after each share: that would spread credential handling over several crates and add two chain
+records per share.
 
-**Finding.** Listing "the functions the app uses" in one credential gains almost nothing: the bridge calls all 11 functions of the
-directory coordinator and all 15 of the social one. The gain comes from splitting.
-
-| Credential | Functions | Held by |
+| Credential | Functions | Created |
 |---|---|---|
-| Read | `get_session`, `list_live_sessions`, `get_peer`, `get_endpoint_advertisements`, `get_stream`, `list_streams` | Always |
-| Publish | `publish_session`, `publish_endpoint`, `publish_endpoint_advertisement`, `create_stream` | Only while sharing |
-| Sign | `sign_admission_proof` | Only the admission signer |
+| `directory-read` | `get_session`, `list_live_sessions`, `get_peer`, `get_endpoint_advertisements`, `get_stream`, `list_streams` | On connecting |
+| `directory-publish` | `publish_session`, `publish_endpoint`, `publish_endpoint_advertisement`, `create_stream` | At the first of these calls |
+| `directory-sign` | `sign_admission_proof` | At start in `app-web`, on `watch` in `screenshare` (`prepare_signing`), because of the publisher's 5 s admission deadline |
+| `social-read` | The six `get_` functions | On connecting |
+| `social-write` | The nine others | At the first of these calls |
 
-The social cell splits the same way into six reads and nine writes.
+**Implemented** in `crates/hdk-bridge/src/credentials.rs`. Each credential has its own connection, because `ClientAgentSigner` stores one
+per cell. They share one app interface, which later starts reuse. Grants carry the tag `holochain-moq/v1/<credential>`. The conductor's
+text for a refused call contains the secret, so the bridge replaces it.
 
-**Plan.** (1) Pass `GrantedFunctions::Listed` with the split above; `ConductorConfig` and the public methods stay as they are.
-(2) Create the grants with `grant_zome_call_capability` directly, so that the bridge knows each action hash and can use a tag of its own
-that includes an instance id, and revoke them on a clean exit. The helper used today hides the hash and gives every program that uses
-the client library the same tag, so "revoke older grants" would cut off a second running instance. Leftovers of a crashed instance may
-only be revoked when that instance is known to be gone.
-(3) Test on a real conductor that a read credential cannot sign or publish, that revocation works, and that a restart leaves one set.
-(4) Holochain 0.7.0 had two defects here, both gone since the upgrade to 0.7.3: `ListCapabilityGrants` with `include_revoked: false` always returned nothing (fixed upstream in
-0.7.1), and revoking one grant also invalidated others with identical content (fixed in 0.7.2). (5) Before (2), check how `ClientAgentSigner` picks a credential: it stores one per cell, so three credentials need three signers
-or a small signer of our own.
+**Not implemented yet.** Grants are still never revoked. Next: revoke on a clean exit; at start, revoke what an earlier run left behind;
+create a credential again if another running copy revoked it.
 
-**What it does not solve.** Whoever reaches the conductor's admin port can grant themselves everything. Against that only host isolation
-helps: a dedicated OS user, or an admin port that other users of the machine cannot reach. The origin check stops browsers, not programs.
-Steps (1) and (3) need no DNA change and can be one small pull request.
+**Why revoking matters.** From reading the 0.7.3 source (`handle_call_remote`), a stolen credential also works from another node of the
+network, without access to this machine. To be tested together with revoking.
+
+**What it does not solve.** Whoever reaches the conductor's admin port can grant themselves everything. A dedicated OS user is not enough,
+because every local user can connect to a loopback port; it also takes a firewall rule per user, a container or a virtual machine. The
+origin check stops browsers, not programs.
 
 ## 5. One namespace per session
 

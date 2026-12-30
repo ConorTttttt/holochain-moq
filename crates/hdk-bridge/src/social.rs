@@ -1,7 +1,7 @@
 //! [`HolochainSocialDirectory`]: a [`SocialDirectory`] backed by the standalone
 //! `moq_social` DNA (`dnas/moq_social/`) over `holochain_client::AppWebsocket`.
 //!
-//! Authorizes signing credentials explicitly for the `moq_social` cell and exposes
+//! Uses separate read and write credentials for the `moq_social` cell and exposes
 //! only typed social coordinator calls (profiles, follows, categories, moderation).
 //! Never exposes a generic arbitrary zome-call interface.
 
@@ -9,10 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use holo_hash::{ActionHash, AgentPubKey};
-use holochain_client::{
-    AdminWebsocket, AllowedOrigins, AppWebsocket, AuthorizeSigningCredentialsPayload, CellInfo,
-    ClientAgentSigner, ConductorApiError, DynAgentSigner, ExternIO, ZomeCallTarget,
-};
+use holochain_client::ExternIO;
 use holochain_moq_node::{DirectoryError, SocialDirectory};
 use holochain_moq_protocol::{
     normalize_category_slug, AgentPubKeyB64, ChannelProfile, ChannelProfileRecord,
@@ -21,35 +18,13 @@ use holochain_serialized_bytes::prelude::*;
 use holochain_zome_types::prelude::Record;
 use serde::{de::DeserializeOwned, Serialize};
 
+use crate::credentials::{ScopedCaller, SOCIAL};
 use crate::{translate_client_error, ConductorConfig, HolochainPeerDirectory, ZomeCaller};
 
 /// Name of the production coordinator zome in `dnas/moq_social/workdir/dna.yaml`.
 pub const SOCIAL_ZOME_NAME: &str = "moq_social_coordinator";
 /// Default role name for `moq_social` in a combined or standalone hApp manifest.
 pub const DEFAULT_SOCIAL_ROLE_NAME: &str = "moq_social";
-
-struct SocialAppWebsocketCaller {
-    app_ws: AppWebsocket,
-    role_name: String,
-}
-
-#[async_trait]
-impl ZomeCaller for SocialAppWebsocketCaller {
-    fn local_agent(&self) -> AgentPubKey {
-        self.app_ws.my_pub_key.clone()
-    }
-
-    async fn call(&self, fn_name: &str, payload: ExternIO) -> Result<ExternIO, ConductorApiError> {
-        self.app_ws
-            .call_zome(
-                ZomeCallTarget::RoleName(self.role_name.clone()),
-                SOCIAL_ZOME_NAME.into(),
-                fn_name.into(),
-                payload,
-            )
-            .await
-    }
-}
 
 /// Wire-compatible mirror of `moq_social_integrity::ChannelProfile` with `SerializedBytes`
 /// so `Record::entry().to_app_option()` decodes it directly.
@@ -60,10 +35,6 @@ struct WireChannelProfile {
     bio: String,
     #[serde(default)]
     avatar_url: Option<String>,
-}
-
-fn connection_error(e: impl std::error::Error + Send + Sync + 'static) -> DirectoryError {
-    DirectoryError::BackendConnectionFailed(Box::new(e))
 }
 
 fn parse_agent_key(raw: &str) -> Result<AgentPubKey, DirectoryError> {
@@ -89,83 +60,11 @@ impl HolochainSocialDirectory {
         Self { caller }
     }
 
-    /// Connect directly to a `moq_social` role on a running conductor, authorizing
-    /// signing credentials for that cell.
+    /// Connect directly to a `moq_social` role on a running conductor, with a credential
+    /// that can only read. Writing gets its own when first used.
     pub async fn connect(config: ConductorConfig) -> Result<Self, DirectoryError> {
-        let admin = AdminWebsocket::connect(config.admin_addr, Some(config.origin.clone()))
-            .await
-            .map_err(connection_error)?;
-
-        let app_info = admin
-            .list_apps(None)
-            .await
-            .map_err(connection_error)?
-            .into_iter()
-            .find(|a| a.installed_app_id == config.installed_app_id)
-            .ok_or_else(|| {
-                DirectoryError::BackendConnectionFailed(
-                    format!("app {:?} is not installed", config.installed_app_id).into(),
-                )
-            })?;
-
-        let cell_id = app_info
-            .cell_info
-            .get(&config.role_name)
-            .and_then(|cells| {
-                cells.iter().find_map(|c| match c {
-                    CellInfo::Provisioned(p) => Some(p.cell_id.clone()),
-                    _ => None,
-                })
-            })
-            .ok_or_else(|| {
-                DirectoryError::BackendConnectionFailed(
-                    format!(
-                        "app has no provisioned cell for social role {:?}",
-                        config.role_name
-                    )
-                    .into(),
-                )
-            })?;
-
-        let signer = ClientAgentSigner::default();
-        let credentials = admin
-            .authorize_signing_credentials(AuthorizeSigningCredentialsPayload {
-                cell_id: cell_id.clone(),
-                functions: None,
-            })
-            .await
-            .map_err(connection_error)?;
-        signer.add_credentials(cell_id, credentials);
-        let dyn_signer: DynAgentSigner = signer.into();
-
-        let app_port = admin
-            .attach_app_interface(
-                0,
-                None,
-                AllowedOrigins::from(config.origin.clone()),
-                Some(config.installed_app_id.clone()),
-            )
-            .await
-            .map_err(connection_error)?;
-        let token = admin
-            .issue_app_auth_token(config.installed_app_id.clone().into())
-            .await
-            .map_err(connection_error)?
-            .token;
-
-        let app_ws = AppWebsocket::connect(
-            (std::net::Ipv4Addr::LOCALHOST, app_port),
-            token,
-            dyn_signer,
-            Some(config.origin),
-        )
-        .await
-        .map_err(connection_error)?;
-
-        Ok(Self::with_caller(Arc::new(SocialAppWebsocketCaller {
-            app_ws,
-            role_name: config.role_name,
-        })))
+        let caller = ScopedCaller::connect(config, &SOCIAL).await?;
+        Ok(Self::with_caller(Arc::new(caller)))
     }
 
     /// Connect to BOTH `moq_directory` and `moq_social` roles within the same installed hApp,

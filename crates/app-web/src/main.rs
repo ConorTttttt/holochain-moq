@@ -153,6 +153,10 @@ async fn main() -> Result<()> {
         HolochainPeerDirectory::connect(ConductorConfig::new(args.admin, args.app_id.clone()))
             .await
             .context("connecting to the Holochain conductor")?;
+    directory
+        .prepare_signing()
+        .await
+        .context("creating the credential for joining private sessions")?;
     // Stage 15.2: how a browser Watch proves *this process's own* Holochain identity to a
     // private session (Stage 14F). The proof is signed through this app's own conductor
     // connection (`HolochainPeerDirectory::sign_admission_proof` - a zome call, since the
