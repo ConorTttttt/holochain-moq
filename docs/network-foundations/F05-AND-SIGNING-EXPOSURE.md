@@ -91,3 +91,8 @@ Executed on disposable hosted conductors (see `REAL-CONDUCTOR-RESULTS.md`). This
 - Restricted credentials WORK (RC-9): credentials limited to `sign_admission_proof` sign but are refused for other zome functions. They do not help against a holder of admin access.
 - Empty allowlist (RC-10), facts only: validation accepts `allowed: Some(vec![])`; the publisher still enforces its local list; revocation works; a restarted publisher reloading the empty DHT list admits nobody because nothing persists the real list. No privacy claim follows. Needs local custody and persistence, an out-of-band invitation channel and UX for "not listed in discovery". No DNA hash change was made or proposed.
 - Spec R17 (cell agent equals bridge `local_agent` equals app initial agent equals signer agent) holds on real conductors (RC-2). DNA hashes and cell identities were unchanged through a full lifecycle (RC-1, RC-11).
+
+## 6. Outcome (2026-12-29)
+
+The owner approved the empty-list option of section 3. New private sessions publish `allowed: Some(vec![])`; the publisher keeps the real
+list. Lists published by older versions stay readable. See decision 3 in [OWNER-DECISIONS.md](../sprint36/OWNER-DECISIONS.md).

@@ -1583,7 +1583,11 @@ mod private_sessions {
         )
         .await;
         let record = publ.share_session().unwrap();
-        assert_eq!(record.allowed.as_deref(), Some([bob.clone()].as_slice()));
+        assert_eq!(
+            record.allowed,
+            Some(vec![]),
+            "the published record is private and names nobody"
+        );
 
         // --- Carol: discovers it (discovery is not authorization), is refused. ---
         let c = viewer(&dir, ck, &carol).await;
@@ -1795,7 +1799,7 @@ mod private_sessions {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_state_view_reports_public_vs_private_from_the_durable_session_record() {
+    async fn the_state_view_reports_public_vs_private_and_the_publishers_own_list() {
         let (_ak, alice) = keypair(1);
         let (_bk, bob) = keypair(2);
         let dir = InMemoryPeerDirectory::new(alice.clone());

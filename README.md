@@ -30,7 +30,7 @@ benchmark scoring and recommendations for adaptive streaming.
 | 8+ | Relay | **partial** - a viewer tries direct first, then an advertised relay endpoint (`crates/node/tests/relay_fallback.rs`). There is no relay server or NAT traversal, and the applications advertise direct endpoints only |
 | 8+ | Adaptive bitrate / frame rate | **partial** - policies in `crates/video-adapt` and `crates/audio-adapt`, not used by the applications |
 | 8+ | Applications: screen and file sharing, live sessions, browser video | **done, tested** - `crates/screenshare`, `crates/app`, `crates/app-web`, `frontend/`, `crates/screen-linux`, `crates/video-file` |
-| 8+ | Permissions: private sessions with an allowlist | **done, tested** - `crates/realtime/src/admission.rs`, `access.rs`. The allowlist itself is readable by every network member |
+| 8+ | Permissions: private sessions with an allowlist | **done, tested** - `crates/realtime/src/admission.rs`, `access.rs`. The allowlist stays with the publisher; the public record only says that the session is private |
 | 8+ | Social DNA: profiles, follows, categories, moderation | **done, tested** - `dnas/moq_social`, `crates/holochain-e2e/tests/social_dna.rs` |
 | 8+ | Hardening | **partial** - admission, receive and backlog limits are in; see [PHASE1-STABILISATION.md](docs/sprint36/PHASE1-STABILISATION.md) |
 
