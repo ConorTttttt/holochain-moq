@@ -44,6 +44,17 @@ impl DiscoveryRetryPolicy {
         }
     }
 
+    /// For joining a session the viewer picked from the live list: 18 attempts, at most a second
+    /// apart (about 15s in total). A session's own record is a separate DHT lookup from the list,
+    /// so on a slow network it can arrive several seconds after the listing did.
+    pub const fn joining() -> Self {
+        Self {
+            max_attempts: 18,
+            initial_delay: Duration::from_millis(150),
+            max_delay: Duration::from_secs(1),
+        }
+    }
+
     /// Wait before `attempt` (1-based): zero before attempt 1, then exponential
     /// backoff capped at `max_delay`.
     pub fn delay_before(&self, attempt: u32) -> Duration {
@@ -145,6 +156,13 @@ mod tests {
         };
         let delays: Vec<u128> = (1..=5).map(|a| p.delay_before(a).as_millis()).collect();
         assert_eq!(delays, [0, 150, 300, 500, 500]);
+    }
+
+    #[test]
+    fn joining_waits_about_fifteen_seconds_and_no_longer() {
+        let p = DiscoveryRetryPolicy::joining();
+        let total: Duration = (1..=p.max_attempts).map(|a| p.delay_before(a)).sum();
+        assert_eq!(total, Duration::from_millis(15_050));
     }
 
     #[tokio::test(start_paused = true)]

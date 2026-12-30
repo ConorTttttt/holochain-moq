@@ -966,7 +966,7 @@ pub async fn watch_encoded_probed<D: SessionDirectory + 'static, S: EncodedVideo
         &node,
         id,
         &clock,
-        DiscoveryRetryPolicy::default(),
+        DiscoveryRetryPolicy::joining(),
         &probe,
         &mut stop,
     )
