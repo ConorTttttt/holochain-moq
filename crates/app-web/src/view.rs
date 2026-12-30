@@ -199,7 +199,8 @@ pub struct ShareView {
     /// rather than remembered separately (which closes the "no access mode on a live share"
     /// gap this crate's README used to record). `None` until a session exists.
     pub access: Option<&'static str>,
-    /// The allowlist recorded on the session; `Some` only for a private session.
+    /// The publisher's own allowlist; `Some` only for a private session. Local to this
+    /// process: the durable record says the session is private but never names anyone.
     pub allowed_agents: Option<Vec<String>>,
     pub objects_published: Option<u64>,
     pub viewers: Option<usize>,
@@ -232,7 +233,7 @@ impl ShareView {
                     "public"
                 }
             }),
-            allowed_agents: app.share_session().and_then(|s| s.allowed.clone()),
+            allowed_agents: app.share_allowed_agents().map(<[_]>::to_vec),
             objects_published: stats.as_ref().map(|s| s.objects_published()),
             viewers: stats.as_ref().map(|s| s.session_count()),
             finished,

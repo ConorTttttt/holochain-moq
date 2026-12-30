@@ -23,7 +23,8 @@
 //! Audio header: `version:u8 = 1`, `start_sample:u64`, `timestamp_us:u64`,
 //! `samples_per_channel:u32` (big-endian). Sample rate and channel count are the
 //! stream's configuration ([`OpusConfig`]), shared out of band exactly as an
-//! Opus decoder requires; they are not repeated per packet.
+//! Opus decoder requires; they are not repeated per packet. In a share, the [`AudioInfo`] message
+//! on a track of its own tells viewers.
 //!
 //! # The clock
 //!
@@ -51,8 +52,12 @@
 //! (bounded by [`MAX_PLC_DURATION_US`]) before decoding the next real packet, so
 //! the audio timeline it emits stays contiguous.
 //!
-//! Track convention: publish on [`AUDIO_TRACK`] (the namespace is chosen by the
+//! Track convention: audio beside a video track uses [`audio_track`] and [`audio_info_track`].
+//! Audio with a publication of its own uses [`AUDIO_TRACK`] (the namespace is chosen by the
 //! publisher, as for video).
+
+mod info;
+pub use info::{audio_info_track, audio_track, AudioInfo, SyncPoint, AUDIO_INFO_LEN};
 
 use bytes::{BufMut, BytesMut};
 use holochain_moq_audio::{timestamp_us_for, AudioFrame, AudioFrameSource, AudioSourceError};
@@ -61,7 +66,7 @@ use holochain_moq_realtime::{MediaObject, MediaPublication, Subscription};
 use std::{collections::VecDeque, future::Future};
 use thiserror::Error;
 
-/// Track name audio is published on.
+/// Track name of audio that is published without video.
 pub const AUDIO_TRACK: &str = "audio";
 
 const HEADER_VERSION: u8 = 1;
@@ -79,6 +84,8 @@ pub enum AudioTransportError {
     Receive(#[source] anyhow::Error),
     #[error("not an audio object: {0}")]
     MalformedObject(String),
+    #[error("not a usable audio description: {0}")]
+    MalformedInfo(String),
 }
 
 /// `EncodedAudio` -> `MediaObject`.

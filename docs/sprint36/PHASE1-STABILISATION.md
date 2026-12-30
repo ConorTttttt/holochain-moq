@@ -22,7 +22,7 @@ Status words: **Fixed** (code changed, regression test), **Owner decision** (nee
 | Agent keys in warning logs and diagnostics (R14) | Low | Error texts included them | Removed from peer, bridge and invalid-input texts. `Debug` output of the typed errors still has them | Fixed |
 | An audio socket waited for the app lock before closing | Low | Cancellation not observed while waiting | It now is, as for video | Fixed |
 | The share form did not say that the allowlist is public | Medium | Missing text | Stated next to the field | Fixed (text only) |
-| F-05: private allowlists are readable by every network member, permanently | Medium | `Session.allowed` is a public entry | None. Hiding it needs a DNA or invitation design | Owner decision |
+| F-05: private allowlists are readable by every network member, permanently | Medium | `Session.allowed` is a public entry | Private sessions now publish an empty list; the publisher keeps the real one ([decision 3](OWNER-DECISIONS.md)). Older lists stay readable | Fixed later (2026-12-29) |
 | Signing oracle: whoever reaches the conductor admin port can be admitted as the user | Medium | The zome signs any 32-byte challenge; app credentials cover all functions | None. See section 2 | Owner decision |
 | A viewer of ended private session A may be shown public session B of the same publisher, labelled as A | Low | Namespace and track are constants and a public publisher never sees the session id | One namespace per session, checked by the viewer (decision 5, approved 2026-12-29) | Fixed for upgraded publishers |
 | More than 8 sessions signing in one hour are not all guaranteed; tabs of one session share its window; budgets are per process | Low | Fixed budgets | Documented in `admission.rs` | Accepted residual |
@@ -45,7 +45,7 @@ and `0x4144` is terminal.
 | Hostile relay drains the direct path | Between paths of one session | Fallback share | The relay may still cost 6 signatures a minute | Accept |
 | Proof forwarded or replayed to another publisher | TLS channel | Exporter and certificate binding, role, session id | None known | Keep tests |
 | Local process uses the conductor admin port to sign | Host user account | Loopback bind, origin check, domain-separated context | Full impersonation of that agent on a shared host | Owner decision: split the app credential (helps against a stolen credential only), dedicated OS user |
-| Passive network member reads the allowlist | DHT | None. **Private means access-controlled, not hidden** | Invitees, publisher, times, addresses and certificate fingerprints are visible and permanent | Owner decision |
+| Passive network member reads the allowlist | DHT | The record names no invitee (since 2026-12-29). **The session itself is not hidden** | Lists from older versions, publisher, times, addresses and certificate fingerprints are visible and permanent | Accepted residual |
 | Web page drives the local control page | Browser origin | Host and Origin guard, no framing, per-watch bearer token | A browser extension or local process | Accept |
 | Revoked or expired viewer keeps receiving | Publisher registry | Policy re-check under lock at registration, close on revocation, maximum admission age (15 min) | Objects already queued, for up to 50 ms | Accept |
 | Resource use before admission | Publisher socket | 256 handshakes, 128 sessions, 8 per source, 3 s and 5 s deadlines, 128 KiB receive window | Distributed sources can fill the pool; `moq-transport` has no byte cap of its own | Accept for isolated use; release gate for internet exposure |
@@ -231,7 +231,7 @@ approved. 8 was requested and is implemented. Of the others only the signer mode
 
 1. Accept the signer fair-share model for isolated testing. It protects eight sessions; a ninth can be starved.
 2. Approve one endpoint with separate video and audio tracks, after decision 5.
-3. Keep the allowlist disclosure and approve a separate design for private lists.
+3. Allowlists: decided and implemented on 2026-12-29, see decision 3.
 4. Approve splitting the app credential. Listing the functions in one credential gains almost nothing, because the app uses all of them.
 5. Approve one namespace per session.
 6. Windows libsodium pin: **approved and applied**.

@@ -402,7 +402,8 @@ Browser -> POST /api/watch {session_id}          (no identity anywhere in the re
   `AccessConfig`. Keys are validated (`AccessConfig::allowed`: well-formed agent key, no
   duplicates, blank entries ignored; the offending value is named). An unrecognized `access`
   value is now a 400 - it used to silently become *public*. The live share shows its access
-  mode and allowlist, read from the durable session record (this closes the earlier
+  mode, read from the durable session record, and its allowlist, read from this process: the
+  record marks the session private but names nobody (this closes the earlier
   "no access mode on a live share" gap). The session list marks private sessions; a private
   session is still *listed* to everyone - discovery is not authorization.
 * `POST /api/watch/{watch_id}/stop` returns `last_error_kind` (`"unauthorized"` / `"expired"`), a typed

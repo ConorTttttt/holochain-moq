@@ -1,6 +1,6 @@
 # Phase 1: owner decision record
 
-Status: **5, 6, 7 and 9 are approved and done. 2 is approved; its transport part is implemented, and the applications do not use it yet. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
+Status: **3, 5, 6, 7 and 9 are approved and done. 2 is approved; its transport part is implemented, and the applications do not use it yet. 8 was requested and is implemented; its limits need confirmation.** Every other item is **PROPOSED**.
 Nothing here is implemented unless it says so, and nothing here authorises a change to a wire
 convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STABILISATION.md).
 
@@ -8,7 +8,7 @@ convention, a DNA or a pin. Evidence is in [PHASE1-STABILISATION.md](PHASE1-STAB
 |---|---|---|---|---|
 | 1 | Signer budget | Keep the fair-share model for isolated testing only | No | No |
 | 2 | Audio and video | **APPROVED 2026-12-29, transport part implemented.** One endpoint, one admission, separate tracks; implement after 5. Two separate connections remain an option | No | New track names |
-| 3 | Allowlists | Keep the disclosure; design private lists before internet-wide use | Yes, for the private design | Yes |
+| 3 | Allowlists | **APPROVED 2026-12-29, implemented.** The list stays with the publisher; the record names nobody | No | No |
 | 4 | App credential | Split into three credentials and revoke them on exit | No | No |
 | 5 | Session namespaces | **APPROVED 2026-12-29, implemented.** One namespace per session, published in the existing record; viewers check it | No | New namespace value |
 | 6 | Windows pin | **APPROVED 2026-12-23, applied.** Point release 1.0.22: see [LIBSODIUM-WINDOWS-PIN.md](LIBSODIUM-WINDOWS-PIN.md) | No | No |
@@ -49,7 +49,8 @@ approved budget.
 **Decision (owner, 2026-12-29).** Start with one shared connection: option B of
 [the architecture note](../network-foundations/AUDIOVISUAL-PUBLICATION-ARCHITECTURE.md). Video stays on `Session.track` and audio goes on
 `<Session.track>.audio`, in the same namespace, under one admission. `<Session.track>.audio-info` carries the audio format and the
-audio/video sync point. `crates/realtime` can carry several tracks on one connection; nothing publishes or plays audio with it yet.
+audio/video sync point. `crates/realtime` can carry several tracks on one connection,
+and `crates/audio-transport/src/info.rs` defines the names and the message; nothing publishes or plays audio with them yet.
 
 **Why.** Viewers find both at the address they already have, one admission check and one revocation cover both, and both tracks reconnect
 together. The cost is new multi-track code in `crates/realtime`, and that sound and picture both stop if the connection drops. They also
@@ -72,19 +73,26 @@ video: a missing track other than the first is reported as `TrackAbsent` and the
 
 ## 3. Allowlists
 
-**Now.** The share form says that the list is public. "Private" means access-controlled, not hidden: who is invited, by whom and when
-can be read by every member of the network, permanently. That text must stay.
+**Decision (owner, 2026-12-29), implemented.** The publisher keeps the list in its own process and publishes `allowed: Some([])`: private,
+naming nobody. No DNA, record or message change. An earlier version of this section said that a DNA change was needed; it is not, because
+the empty list is already valid (RC-10 in [REAL-CONDUCTOR-RESULTS.md](../network-foundations/REAL-CONDUCTOR-RESULTS.md)) and viewers
+only read whether a list is present.
 
-**Proposal for a separate design**, to be finished before internet-wide use:
-
-| Option | Hides invitees from the network | Cost |
+| Publisher | Viewer | Result |
 |---|---|---|
-| A. The publisher keeps the list locally; the record only says "restricted" | Yes | The viewer cannot tell in advance whether it is invited. The record type needs a new state: today `allowed = None` means public, so old viewers and publishers must fail closed. DNA change |
-| B. A, plus an invitation sent directly to each invitee | Yes, but contact between two agents may be observable | New message, delivery while the invitee is offline, revocation |
-| C. Salted hashes of agent keys in the record | No: agent keys are public, so anyone who knows the salt can test all of them | Rejected |
+| Old | Any | As before: the list is published, and stays readable |
+| New | Old or new | Works: the viewer sees a private session and presents its proof. The publisher decides |
 
-A is the smallest useful step. Admission already happens at the publisher, so enforcement does not depend on the public list.
-No option hides that a session exists, its publisher, times or addresses. Old entries stay readable whatever is chosen.
+**What stays visible.** That a session exists, that it is private, its title, publisher, times, addresses and certificate fingerprint.
+Lists published before this change can never be removed. An invited viewer who connects shows its key to the publisher only, but
+someone who observes the network can see that the two addresses communicate.
+
+**Consequences.** The record does not tell a viewer whether it is invited; no viewer showed that before either. The list lives as long as
+the share: a restarted share is a new session and needs its list again, as before.
+
+**Not decided: invitations.** Sending each invitee a direct invitation needs a separate design (new message, delivery while the invitee is
+offline, revocation, observable contact). Salted hashes of agent keys in the record stay rejected: agent keys are public, so anyone who
+knows the salt can test all of them.
 
 ## 4. App credentials: least privilege
 
