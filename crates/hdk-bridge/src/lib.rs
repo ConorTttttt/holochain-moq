@@ -46,6 +46,10 @@ pub trait ZomeCaller: Send + Sync {
     async fn prepare(&self, _fn_name: &str) -> Result<(), ConductorApiError> {
         Ok(())
     }
+    /// Give up every credential. Calls after this are refused.
+    async fn close(&self) -> Result<(), ConductorApiError> {
+        Ok(())
+    }
 }
 
 /// Where a running conductor is and which installed app to talk to.
@@ -59,6 +63,9 @@ pub struct ConductorConfig {
     pub role_name: String,
     /// Websocket `Origin` for the admin/app connections.
     pub origin: String,
+    /// Marks the credentials of this run. Every connection of one process shares it by default;
+    /// connecting revokes the credentials of other runs.
+    pub run_id: String,
 }
 
 impl ConductorConfig {
@@ -68,9 +75,14 @@ impl ConductorConfig {
             installed_app_id: installed_app_id.into(),
             role_name: DEFAULT_ROLE_NAME.to_string(),
             origin: "holochain-moq-hdk-bridge".to_string(),
+            run_id: credentials::process_run_id(),
         }
     }
 }
+
+/// How long a program should wait for [`HolochainPeerDirectory::close`] when it exits. What is not
+/// revoked by then is revoked at the next start.
+pub const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `PeerDirectory` over a real Holochain conductor. Cheap to clone.
 #[derive(Clone)]
@@ -179,6 +191,15 @@ impl HolochainPeerDirectory {
             .prepare(CALL)
             .await
             .map_err(|e| translate_client_error(CALL, e))
+    }
+
+    /// Revoke this connection's credentials. Call this last on exit: every later call through this
+    /// directory or a clone of it is refused.
+    pub async fn close(&self) -> Result<(), DirectoryError> {
+        self.caller
+            .close()
+            .await
+            .map_err(|e| translate_client_error("close", e))
     }
 
     /// Stage 14F: prove this agent's admission to `session_id` over `challenge`, via a

@@ -1274,7 +1274,8 @@ async fn bridge_credentials_are_limited_to_their_own_functions() {
             .0
             .into_iter()
             .flat_map(|(_, grants)| grants)
-            .map(|g| g.cap_grant.tag)
+            // Without the run id at the end.
+            .map(|g| g.cap_grant.tag.rsplit_once('/').unwrap().0.to_string())
             .collect();
         tags.sort();
         tags
@@ -1371,7 +1372,9 @@ async fn bridge_credentials_are_limited_to_their_own_functions() {
         let cell_id = sweet_cell.cell_id();
         for scope in cell.scopes {
             let signer = ClientAgentSigner::default();
-            let credentials = issue(&admin, cell_id, cell.zome, scope).await.unwrap();
+            let (credentials, _) = issue(&admin, cell_id, cell.zome, scope, "test")
+                .await
+                .unwrap();
             signer.add_credentials(cell_id.clone(), credentials);
             let token = admin.issue_app_auth_token(APP.to_string().into()).await.unwrap();
             let app_ws = AppWebsocket::connect(
@@ -1404,4 +1407,306 @@ async fn bridge_credentials_are_limited_to_their_own_functions() {
             }
         }
     }
+}
+
+/// A bridge config for the directory role of app `app_id`, as if a separate run of the program.
+fn directory_run(
+    admin_port: u16,
+    app_id: &str,
+    role: &str,
+    run_id: &str,
+) -> holochain_moq_hdk_bridge::ConductorConfig {
+    let mut cfg = holochain_moq_hdk_bridge::ConductorConfig::new(
+        std::net::SocketAddr::from(([127, 0, 0, 1], admin_port)),
+        app_id,
+    );
+    cfg.role_name = role.to_string();
+    cfg.run_id = run_id.to_string();
+    cfg
+}
+
+/// Tag and action hash of the app's valid grants, split into the bridge's and everyone else's.
+async fn valid_grants(
+    admin: &holochain_client::AdminWebsocket,
+    app_id: &str,
+) -> (Vec<(String, ActionHash)>, Vec<(String, ActionHash)>) {
+    admin
+        .list_capability_grants(app_id.into(), false)
+        .await
+        .unwrap()
+        .0
+        .into_iter()
+        .flat_map(|(_, grants)| grants)
+        .map(|g| (g.cap_grant.tag, g.action_hash))
+        .partition(|(tag, _)| {
+            tag.starts_with(holochain_moq_hdk_bridge::credentials::GRANT_TAG_PREFIX)
+        })
+}
+
+/// The run ids in the tags of the bridge's valid grants, one per grant, sorted.
+async fn valid_runs(admin: &holochain_client::AdminWebsocket, app_id: &str) -> Vec<String> {
+    let (ours, _) = valid_grants(admin, app_id).await;
+    let mut runs: Vec<String> = ours
+        .into_iter()
+        .map(|(tag, _)| tag.rsplit_once('/').unwrap().1.to_string())
+        .collect();
+    runs.sort();
+    runs
+}
+
+/// The valid grants that are not the bridge's.
+async fn foreign_grants(
+    admin: &holochain_client::AdminWebsocket,
+    app_id: &str,
+) -> Vec<(String, ActionHash)> {
+    valid_grants(admin, app_id).await.1
+}
+
+/// Credentials end with the run: on a clean exit at once, after a crash at the next start. A copy
+/// that is still running when another one starts makes new credentials and carries on.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_credentials_are_revoked_on_exit_and_after_a_crash() {
+    use holochain_client::AdminWebsocket;
+    use holochain_moq_hdk_bridge::HolochainPeerDirectory;
+    use holochain_moq_node::PeerDirectory;
+    use holochain_moq_protocol::{
+        Endpoint, EndpointKind, PeerEndpoint, SessionId, TransportIdentity,
+    };
+
+    const APP: &str = "moq-revoke-test";
+    let dna = SweetDnaFile::from_bundle(&directory_dna_path())
+        .await
+        .unwrap();
+    let role = dna.dna_hash().to_string();
+    let mut conductors = standard_conductors(1).await;
+    let app = conductors[0].setup_app(APP, &[dna]).await.unwrap();
+    let port = conductors[0].get_arbitrary_admin_websocket_port().unwrap();
+    let admin = AdminWebsocket::connect(
+        (std::net::Ipv4Addr::LOCALHOST, port),
+        Some("revoke-test".into()),
+    )
+    .await
+    .unwrap();
+    // Another program's grant, which must survive all of this.
+    admin
+        .authorize_signing_credentials(holochain_client::AuthorizeSigningCredentialsPayload {
+            cell_id: app.cells()[0].cell_id().clone(),
+            functions: None,
+        })
+        .await
+        .unwrap();
+    let foreign = foreign_grants(&admin, APP).await;
+    assert_eq!(foreign.len(), 1);
+
+    // 1. A clean exit revokes everything the run created, and nothing can bring it back.
+    let first = HolochainPeerDirectory::connect(directory_run(port, APP, &role, "first"))
+        .await
+        .unwrap();
+    first.prepare_signing().await.unwrap();
+    assert_eq!(valid_runs(&admin, APP).await, ["first", "first"]);
+    first.close().await.unwrap();
+    assert!(valid_runs(&admin, APP).await.is_empty());
+    first.list_streams().await.unwrap_err();
+    first.close().await.unwrap();
+    assert!(valid_runs(&admin, APP).await.is_empty());
+
+    // 2. A run that ends without `close` leaves its credentials to the next start.
+    let crashed = HolochainPeerDirectory::connect(directory_run(port, APP, &role, "crashed"))
+        .await
+        .unwrap();
+    crashed.prepare_signing().await.unwrap();
+    drop(crashed);
+    assert_eq!(valid_runs(&admin, APP).await, ["crashed", "crashed"]);
+    let running = HolochainPeerDirectory::connect(directory_run(port, APP, &role, "running"))
+        .await
+        .unwrap();
+    assert_eq!(valid_runs(&admin, APP).await, ["running"]);
+
+    // 3. A second copy cuts off the running one, which recovers for reads, signing and writes.
+    running.prepare_signing().await.unwrap();
+    let endpoint = |port: u16| PeerEndpoint {
+        agent: running.local_agent(),
+        endpoint: Endpoint {
+            kind: EndpointKind::Direct,
+            address: format!("127.0.0.1:{port}"),
+            transport_identity: TransportIdentity {
+                fingerprint: [1; 32],
+            },
+        },
+    };
+    running.publish_endpoint(endpoint(1)).await.unwrap();
+    let second = HolochainPeerDirectory::connect(directory_run(port, APP, &role, "second"))
+        .await
+        .unwrap();
+    assert_eq!(valid_runs(&admin, APP).await, ["second"]);
+    running.publish_endpoint(endpoint(2)).await.unwrap();
+    running
+        .sign_admission_proof(SessionId(uuid::Uuid::from_u128(1)), [7; 32])
+        .await
+        .unwrap();
+    let me = running.local_agent();
+    let peer = running.find_peer(&me).await.unwrap().unwrap();
+    // The refused write was repeated, not doubled: both addresses, each once.
+    assert_eq!(peer.endpoints.len(), 2);
+    second.list_streams().await.unwrap();
+    assert_eq!(
+        valid_runs(&admin, APP).await,
+        ["running", "running", "running", "second"]
+    );
+
+    // 4. Closing one copy leaves the other alone, and nobody touched the foreign grant.
+    running.close().await.unwrap();
+    second.list_streams().await.unwrap();
+    second.close().await.unwrap();
+    assert!(valid_runs(&admin, APP).await.is_empty());
+    assert_eq!(foreign_grants(&admin, APP).await, foreign);
+}
+
+/// What revoking is for: a stolen credential works from another node of the network, without
+/// access to the victim's machine, until it is revoked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stolen_credential_works_from_another_node_until_it_is_revoked() {
+    use holochain_client::{AdminWebsocket, AgentSigner, ClientAgentSigner};
+    use holochain_moq_hdk_bridge::credentials::{issue, DIRECTORY};
+
+    let dna = SweetDnaFile::from_bundle(&directory_dna_path())
+        .await
+        .unwrap();
+    let mut conductors = standard_conductors(2).await;
+    let apps = conductors
+        .setup_app("moq-stolen-test", &[dna])
+        .await
+        .unwrap()
+        .into_inner();
+    conductors.exchange_peer_info().await;
+    let victim = apps[0].cells()[0].cell_id().clone();
+    let port = conductors[0].get_arbitrary_admin_websocket_port().unwrap();
+    let admin = AdminWebsocket::connect(
+        (std::net::Ipv4Addr::LOCALHOST, port),
+        Some("stolen-test".into()),
+    )
+    .await
+    .unwrap();
+
+    let scope = &DIRECTORY.scopes[0];
+    let (stolen, grant) = issue(&admin, &victim, DIRECTORY.zome, scope, "victim")
+        .await
+        .unwrap();
+    let signer = ClientAgentSigner::default();
+    signer.add_credentials(victim.clone(), stolen);
+
+    // The thief's node sends the call over the network with the stolen secret and signature.
+    let thief = &conductors[1];
+    let call = |function: &'static str, nonce: u8| {
+        let (signer, victim) = (&signer, &victim);
+        async move {
+            let expires_at = (Timestamp::now() + Duration::from_secs(60)).unwrap();
+            let params = ZomeCallParams {
+                provenance: signer.get_provenance(victim).unwrap(),
+                cell_id: victim.clone(),
+                zome_name: DIRECTORY.zome.into(),
+                fn_name: function.into(),
+                cap_secret: signer.get_cap_secret(victim),
+                payload: ExternIO::encode(()).unwrap(),
+                nonce: Nonce256Bits::from([nonce; 32]),
+                expires_at,
+            };
+            let (bytes, hash) = params.serialize_and_hash().unwrap();
+            let signature = signer
+                .sign(victim, params.provenance.clone(), hash.into())
+                .await
+                .unwrap();
+            let response = thief
+                .holochain_p2p()
+                .call_remote(
+                    victim.dna_hash().clone(),
+                    victim.agent_pubkey().clone(),
+                    ExternIO(bytes),
+                    signature,
+                    None,
+                )
+                .await
+                .expect("the call reaches the victim's node");
+            ZomeCallResponse::try_from(response).unwrap()
+        }
+    };
+
+    let response = call("list_streams", 1).await;
+    assert!(matches!(response, ZomeCallResponse::Ok(_)), "{response:?}");
+    let response = call("sign_admission_proof", 2).await;
+    assert!(
+        matches!(response, ZomeCallResponse::Unauthorized(..)),
+        "outside its scope: {response:?}"
+    );
+
+    admin
+        .revoke_zome_call_capability(victim.clone(), grant)
+        .await
+        .unwrap();
+    let response = call("list_streams", 3).await;
+    assert!(
+        matches!(response, ZomeCallResponse::Unauthorized(..)),
+        "after revoking: {response:?}"
+    );
+}
+
+/// The conductor looks at every grant ever made, revoked ones too, on each call. Many starts must
+/// not make calls slow. The timing goes past the test harness to the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_stay_fast_after_many_revoked_credentials() {
+    use holochain_client::AdminWebsocket;
+    use holochain_moq_hdk_bridge::credentials::{issue, DIRECTORY};
+    use holochain_moq_hdk_bridge::HolochainPeerDirectory;
+    use holochain_moq_node::PeerDirectory;
+    use std::io::Write;
+    use std::time::Instant;
+
+    const APP: &str = "moq-many-grants-test";
+    const GRANTS: u32 = 300;
+    const CALLS: u32 = 20;
+
+    async fn average(directory: &HolochainPeerDirectory) -> Duration {
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            directory.list_streams().await.unwrap();
+        }
+        start.elapsed() / CALLS
+    }
+
+    let dna = SweetDnaFile::from_bundle(&directory_dna_path())
+        .await
+        .unwrap();
+    let role = dna.dna_hash().to_string();
+    let mut conductors = standard_conductors(1).await;
+    let app = conductors[0].setup_app(APP, &[dna]).await.unwrap();
+    let cell_id = app.cells()[0].cell_id();
+    let port = conductors[0].get_arbitrary_admin_websocket_port().unwrap();
+    let admin = AdminWebsocket::connect(
+        (std::net::Ipv4Addr::LOCALHOST, port),
+        Some("many-grants-test".into()),
+    )
+    .await
+    .unwrap();
+    let directory = HolochainPeerDirectory::connect(directory_run(port, APP, &role, "timing"))
+        .await
+        .unwrap();
+
+    let before = average(&directory).await;
+    for _ in 0..GRANTS {
+        let scope = &DIRECTORY.scopes[0];
+        let (_, grant) = issue(&admin, cell_id, DIRECTORY.zome, scope, "timing")
+            .await
+            .unwrap();
+        admin
+            .revoke_zome_call_capability(cell_id.clone(), grant)
+            .await
+            .unwrap();
+    }
+    let after = average(&directory).await;
+    writeln!(
+        std::io::stderr(),
+        "average call: {before:?} before, {after:?} after {GRANTS} revoked credentials"
+    )
+    .unwrap();
+    assert!(after < Duration::from_secs(1), "{before:?} -> {after:?}");
 }
