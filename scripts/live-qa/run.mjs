@@ -818,8 +818,8 @@ async function main() {
         lastPictures: window.qaSound.lastPictures(),
       })).catch(() => null));
       writeEvidence('browser-sound.json', JSON.stringify(evidence, null, 2));
-      const shared = (await api(publisher, '/diagnostics')).json?.media;
-      evidence.media = { publisher: shared, viewer: (await api(viewer, '/diagnostics')).json?.media };
+      const media = (await api(publisher, '/diagnostics').catch(() => null))?.json?.media?.publisher;
+      evidence.encoder = media && { fps: media.output_fps, encodeMs: media.encode_avg_ms, waitMs: media.queue_wait_avg_ms };
       console.log(`Sound: ${JSON.stringify(evidence)}`);
       await context.close();
       await stopShare(id);

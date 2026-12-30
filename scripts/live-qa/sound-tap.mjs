@@ -82,7 +82,8 @@ export function recordSound() {
   };
   const drawImage = CanvasRenderingContext2D.prototype.drawImage;
   CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
-    if (relation && heard && typeof VideoFrame !== 'undefined' && source instanceof VideoFrame) {
+    // The page also decodes demo video, on canvases that are not shown.
+    if (relation && heard && this.canvas.isConnected && typeof VideoFrame !== 'undefined' && source instanceof VideoFrame) {
       const now = performance.now();
       const { contextTime, performanceTime } = heard.context.getOutputTimestamp();
       const sinceAnchor = contextTime * 1000 + now - performanceTime - heard.contextFrameIndex * 1000 / heard.outputSampleRate;

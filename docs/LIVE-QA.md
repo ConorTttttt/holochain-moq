@@ -38,7 +38,7 @@ The interruption case closes the real browser media WebSocket and requires a rep
 
 ## Sound
 
-The sound case shares the synthetic picture with `sound: "microphone"`, opens it in the browser, turns the sound on and records what the page sends to its audio output. It checks the level of the tone, that at most 5% of it is missing, and that muting works on both sides. The runner puts `scripts/live-qa/arecord-tone.mjs` in front of the real `arecord`, so a constant tone is captured and never a real microphone. The app still looks for a capture device first. Without one the case is skipped, or fails with `QA_REQUIRE_SOUND=1`. On a machine without a sound card, name one:
+The sound case shares the synthetic picture with `sound: "microphone"`, opens it in the browser, turns the sound on and records what the page sends to its audio output. It checks the level of the tone, that at most 5% of it is missing, that muting works on both sides, and that the picture is at most 100 ms from its sound. An encoder without optimization is far too slow for the last one: build with `--config 'profile.dev.package.rav1e.opt-level=3' --config 'profile.dev.package.v_frame.opt-level=3'`, as CI does, or with `--release`. The runner puts `scripts/live-qa/arecord-tone.mjs` in front of the real `arecord`, so a constant tone is captured and never a real microphone. The app still looks for a capture device first. Without one the case is skipped, or fails with `QA_REQUIRE_SOUND=1`. On a machine without a sound card, name one:
 
 ```bash
 sudo mkdir -p /dev/snd && sudo touch /dev/snd/pcmC0D0c

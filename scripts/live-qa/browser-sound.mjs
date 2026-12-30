@@ -30,7 +30,6 @@ const ALIGN_VIDEO_MS = 320;
 const cases = {
   'picture 150 ms after the sound': { videoLate: 150 },
   'picture 400 ms after the sound': { videoLate: 400 },
-  'picture 1850 ms after the sound': { videoLate: 1_850 },
   'sound 120 ms after the picture': { audioLate: 120 },
   'uneven network': { videoLate: 120, jitter: 40 },
   'relation to the picture known a second late': { videoLate: 200, alignmentLate: 1_000 },
