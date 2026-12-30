@@ -19,7 +19,7 @@ The React app remains a loopback development and QA frontend. The static app-web
 
 ## Holochain compatibility
 
-- [x] Since the Holochain 0.7.3 upgrade the directory DNA hash is `uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS`; see `scripts/ci/verify-dna-artifacts.sh`. Before it, the hash was `uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`. Baseline DNA SHA-256 is `531b5aa2ccdbaea64d384616e56fd37f3701fed0a0a4d70942d7730b07ac8f71`. Baseline hApp SHA-256 is `b0def8ef1f143d437d482fce97b14bd57148565a46bd9b900fb6bb229ba99197`.
+- [x] Since credentials can be revoked (decision 4 in `docs/sprint36/OWNER-DECISIONS.md`) the directory DNA hash is `uhC0kGcz8Qkz4EG5iWZAHimDo1GBpSZm6F5KTJ2oSPCNkOKPCOKs1`; see `scripts/ci/verify-dna-artifacts.sh`. Before the Holochain 0.7.3 upgrade, the hash was `uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`. Baseline DNA SHA-256 is `531b5aa2ccdbaea64d384616e56fd37f3701fed0a0a4d70942d7730b07ac8f71`. Baseline hApp SHA-256 is `b0def8ef1f143d437d482fce97b14bd57148565a46bd9b900fb6bb229ba99197`.
 - [x] A disposable existing-install test preserved directory CellId, agent and existing endpoints while adding the social app, then verified the cells and data after conductor restart.
 - [ ] Rerun directory and social Sweettests and the boundary suite on the release candidate with Holochain 0.7.3. Verify existing directory-only and dual-role installs. Install social beside directory under the existing identity. Exercise restart and rollback on a copy of representative installation data.
 

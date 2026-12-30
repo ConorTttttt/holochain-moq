@@ -10,9 +10,9 @@ REQUIRE_HC="${REQUIRE_HC:-0}"
 
 echo "==> Verifying committed DNA and hApp SHA-256 checksums..."
 sha256sum -c <<'SHA'
-5686fd6ac5698d2020bdcf49522e3b63b645c73e1eec16fa4f04cb4ffe8c9208  dna/workdir/moq_directory.dna
-420280c8b486f9481c1bd2a1cb6710115badc0be3c69f00abfcd6c290594f282  dna/workdir/moq_directory.happ
-94f17b941a900b7e3ac56e745c2694f0dd9cd126cb700f0bbb3b6e22b26a491e  dnas/moq_social/workdir/moq_social.dna
+c23afd385f4c63c4cc20189c981b2174401db1c19941fb6de89763cb7762600a  dna/workdir/moq_directory.dna
+1782bd1139329509ddd4843cdb72e77168b6eb5aa9d0bf983d936d5d07df294a  dna/workdir/moq_directory.happ
+37c881491e281d035d1fc09b0695c6138e385eeddb655d85c2e377f4225c6345  dnas/moq_social/workdir/moq_social.dna
 SHA
 
 verify_dna_hash() {
@@ -32,8 +32,8 @@ verify_dna_hash() {
 
 if command -v hc >/dev/null 2>&1; then
   echo "==> Verifying Holochain DnaHash values via $(hc --version)..."
-  verify_dna_hash "dna/workdir/moq_directory.dna" "uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS"
-  verify_dna_hash "dnas/moq_social/workdir/moq_social.dna" "uhC0kojUVxiDJyHTRHz-qEqdpPlwQcIpA2zlgyO9-voUeamabpAYC"
+  verify_dna_hash "dna/workdir/moq_directory.dna" "uhC0kGcz8Qkz4EG5iWZAHimDo1GBpSZm6F5KTJ2oSPCNkOKPCOKs1"
+  verify_dna_hash "dnas/moq_social/workdir/moq_social.dna" "uhC0k7qBOUNVxAZkTrj3cdbGIC7jI20WR_RPVgYgbZuyl3G5yVhTE"
   # The .happ must bundle the same directory DNA, or its users end up on another network.
   unpacked="$(mktemp -d)"
   trap 'rm -rf "$unpacked"' EXIT

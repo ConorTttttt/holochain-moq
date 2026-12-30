@@ -7,10 +7,12 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
-use holo_hash::AgentPubKey;
+use holo_hash::{ActionHash, AgentPubKey};
 use holochain_client::{
     AdminWebsocket, AllowedOrigins, AppWebsocket, CellId, CellInfo, ClientAgentSigner,
     ConductorApiError, ExternIO, GrantedFunctions, SigningCredentials, ZomeCallTarget,
@@ -26,20 +28,23 @@ use tokio::sync::Mutex;
 
 use crate::{connection_error, ConductorConfig, ZomeCaller, SOCIAL_ZOME_NAME, ZOME_NAME};
 
-/// Start of the tag of every grant this crate makes.
+/// Start of the tag of every grant this crate makes. No other program may use it: [`connect`]
+/// revokes grants with this prefix that belong to another run.
+///
+/// [`connect`]: crate::HolochainPeerDirectory::connect
 pub const GRANT_TAG_PREFIX: &str = "holochain-moq/v1/";
 
 /// The functions one credential may call.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Scope {
-    /// The grant's tag is [`GRANT_TAG_PREFIX`] plus this name.
+    /// The grant's tag is [`GRANT_TAG_PREFIX`], this name, a slash and the run id.
     pub name: &'static str,
     pub functions: &'static [&'static str],
 }
 
 impl Scope {
-    pub fn tag(&self) -> String {
-        format!("{GRANT_TAG_PREFIX}{}", self.name)
+    pub fn tag(&self, run_id: &str) -> String {
+        format!("{GRANT_TAG_PREFIX}{}/{run_id}", self.name)
     }
 }
 
@@ -114,16 +119,23 @@ pub static SOCIAL: CellScopes = CellScopes {
     ],
 };
 
+/// The id of this run of the program, in the tag of its grants.
+pub(crate) fn process_run_id() -> String {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| format!("{:016x}", OsRng.next_u64())).clone()
+}
+
 /// Create a credential for `scope` only, by writing its grant to the cell's source chain.
 ///
 /// Not `AdminWebsocket::authorize_signing_credentials`: that gives every program that uses the
-/// client library the same tag.
+/// client library the same tag, and hides the action hash that revoking needs.
 pub async fn issue(
     admin: &AdminWebsocket,
     cell_id: &CellId,
     zome: &str,
     scope: &Scope,
-) -> Result<SigningCredentials, ConductorApiError> {
+    run_id: &str,
+) -> Result<(SigningCredentials, ActionHash), ConductorApiError> {
     let mut seed = [0u8; 32];
     OsRng.fill_bytes(&mut seed);
     let keypair = SigningKey::from_bytes(&seed);
@@ -136,11 +148,11 @@ pub async fn issue(
         .iter()
         .map(|f| (zome.into(), (*f).into()))
         .collect();
-    admin
+    let grant = admin
         .grant_zome_call_capability(GrantZomeCallCapabilityPayload {
             cell_id: cell_id.clone(),
             cap_grant: GrantZomeCallCapabilityGrant {
-                tag: scope.tag(),
+                tag: scope.tag(run_id),
                 constraint: GrantConstraint::Assigned {
                     secret: cap_secret.into(),
                     assignees: BTreeSet::from([signing_agent_key.clone()]),
@@ -152,11 +164,51 @@ pub async fn issue(
         })
         .await?;
 
-    Ok(SigningCredentials {
+    let credentials = SigningCredentials {
         signing_agent_key,
         keypair,
         cap_secret: cap_secret.into(),
-    })
+    };
+    Ok((credentials, grant))
+}
+
+/// Revoke the grants that earlier runs left on this cell, for example after a crash. A copy of the
+/// program that is still running loses its credentials too, and makes new ones on its next call.
+/// Best effort: what cannot be revoked now is tried again at the next start.
+async fn revoke_other_runs(admin: &AdminWebsocket, config: &ConductorConfig, cell_id: &CellId) {
+    let listed = admin
+        .list_capability_grants(config.installed_app_id.clone(), false)
+        .await;
+    let cells = match listed {
+        Ok(info) => info.0,
+        Err(e) => {
+            tracing::warn!("could not list old credentials: {e}");
+            return;
+        }
+    };
+    let own = format!("/{}", config.run_id);
+    let leftovers = cells
+        .into_iter()
+        .filter(|(id, _)| id == cell_id)
+        .flat_map(|(_, grants)| grants)
+        .filter(|g| {
+            let tag = &g.cap_grant.tag;
+            tag.starts_with(GRANT_TAG_PREFIX) && !tag.ends_with(&own)
+        });
+    for grant in leftovers {
+        if let Err(e) = admin
+            .revoke_zome_call_capability(cell_id.clone(), grant.action_hash)
+            .await
+        {
+            tracing::warn!("could not revoke an old credential: {e}");
+        }
+    }
+}
+
+/// An open scope: its connection, and the grant to revoke in the end.
+struct OpenScope {
+    app_ws: AppWebsocket,
+    grant: ActionHash,
 }
 
 /// A [`ZomeCaller`] that signs each call with the credential of the function's scope. Every scope
@@ -167,7 +219,9 @@ pub(crate) struct ScopedCaller {
     cell_id: CellId,
     agent: AgentPubKey,
     /// Same order as `cell.scopes`. `None` until the scope is first needed.
-    connections: Vec<Mutex<Option<AppWebsocket>>>,
+    connections: Vec<Mutex<Option<OpenScope>>>,
+    /// Set by `close`. No credential is created after that.
+    closed: AtomicBool,
 }
 
 impl ScopedCaller {
@@ -180,10 +234,11 @@ impl ScopedCaller {
             .await
             .map_err(connection_error)?;
         let cell_id = find_cell(&admin, &config).await?;
+        revoke_other_runs(&admin, &config, &cell_id).await;
         let first = open(&admin, &config, &cell_id, cell.zome, &cell.scopes[0])
             .await
             .map_err(connection_error)?;
-        let agent = first.my_pub_key.clone();
+        let agent = first.app_ws.my_pub_key.clone();
         let mut connections: Vec<_> = cell.scopes.iter().map(|_| Mutex::new(None)).collect();
         connections[0] = Mutex::new(Some(first));
         Ok(Self {
@@ -192,35 +247,67 @@ impl ScopedCaller {
             cell_id,
             agent,
             connections,
+            closed: AtomicBool::new(false),
         })
     }
 
-    /// The connection that may call `fn_name`, opened now if this is the first use of its scope.
-    async fn connection(&self, fn_name: &str) -> Result<AppWebsocket, ConductorApiError> {
-        let index = self
-            .cell
+    fn scope_index(&self, fn_name: &str) -> Result<usize, ConductorApiError> {
+        self.cell
             .scopes
             .iter()
             .position(|s| s.functions.contains(&fn_name))
-            .ok_or_else(|| unauthorized(fn_name))?;
+            .ok_or_else(|| unauthorized(fn_name))
+    }
+
+    async fn admin(&self) -> Result<AdminWebsocket, ConductorApiError> {
+        AdminWebsocket::connect(self.config.admin_addr, Some(self.config.origin.clone())).await
+    }
+
+    /// The connection that may call `fn_name`, opened now if this is the first use of its scope.
+    /// `refused` is a grant the conductor no longer accepts; it is replaced if still in use.
+    async fn connection(
+        &self,
+        fn_name: &str,
+        refused: Option<&ActionHash>,
+    ) -> Result<(AppWebsocket, ActionHash), ConductorApiError> {
+        let index = self.scope_index(fn_name)?;
         // Held while opening, so that concurrent first calls create one credential.
         let mut slot = self.connections[index].lock().await;
-        if let Some(app_ws) = &*slot {
-            return Ok(app_ws.clone());
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(unauthorized(fn_name));
         }
-        let admin =
-            AdminWebsocket::connect(self.config.admin_addr, Some(self.config.origin.clone()))
-                .await?;
-        let app_ws = open(
-            &admin,
+        if let Some(scope) = &*slot {
+            if refused != Some(&scope.grant) {
+                return Ok((scope.app_ws.clone(), scope.grant.clone()));
+            }
+        }
+        let scope = open(
+            &self.admin().await?,
             &self.config,
             &self.cell_id,
             self.cell.zome,
             &self.cell.scopes[index],
         )
         .await?;
-        *slot = Some(app_ws.clone());
-        Ok(app_ws)
+        let opened = (scope.app_ws.clone(), scope.grant.clone());
+        *slot = Some(scope);
+        Ok(opened)
+    }
+
+    async fn call_once(
+        &self,
+        app_ws: &AppWebsocket,
+        fn_name: &str,
+        payload: ExternIO,
+    ) -> Result<ExternIO, ConductorApiError> {
+        app_ws
+            .call_zome(
+                ZomeCallTarget::CellId(self.cell_id.clone()),
+                self.cell.zome.into(),
+                fn_name.into(),
+                payload,
+            )
+            .await
     }
 }
 
@@ -231,20 +318,41 @@ impl ZomeCaller for ScopedCaller {
     }
 
     async fn prepare(&self, fn_name: &str) -> Result<(), ConductorApiError> {
-        self.connection(fn_name).await.map(|_| ())
+        self.connection(fn_name, None).await.map(|_| ())
     }
 
     async fn call(&self, fn_name: &str, payload: ExternIO) -> Result<ExternIO, ConductorApiError> {
-        self.connection(fn_name)
-            .await?
-            .call_zome(
-                ZomeCallTarget::CellId(self.cell_id.clone()),
-                self.cell.zome.into(),
-                fn_name.into(),
-                payload,
-            )
-            .await
-            .map_err(|e| without_secret(fn_name, e))
+        let (app_ws, grant) = self.connection(fn_name, None).await?;
+        let mut result = self.call_once(&app_ws, fn_name, payload.clone()).await;
+        if matches!(&result, Err(e) if is_revoked(e)) {
+            // Another copy of the program revoked our grant when it started. The conductor checks
+            // the grant before it runs the function, so repeating the call cannot do it twice.
+            let (app_ws, _) = self.connection(fn_name, Some(&grant)).await?;
+            result = self.call_once(&app_ws, fn_name, payload).await;
+        }
+        result.map_err(|e| without_secret(fn_name, e))
+    }
+
+    async fn close(&self) -> Result<(), ConductorApiError> {
+        self.closed.store(true, Ordering::SeqCst);
+        let mut grants = Vec::new();
+        for slot in &self.connections {
+            // Waits for a scope that is being opened, so that its grant is revoked as well.
+            grants.extend(slot.lock().await.take().map(|scope| scope.grant));
+        }
+        if grants.is_empty() {
+            return Ok(());
+        }
+        let admin = self.admin().await?;
+        let mut result = Ok(());
+        for grant in grants {
+            // Try the others even if one fails.
+            let revoked = admin
+                .revoke_zome_call_capability(self.cell_id.clone(), grant)
+                .await;
+            result = result.and(revoked);
+        }
+        result
     }
 }
 
@@ -252,6 +360,15 @@ fn unauthorized(fn_name: &str) -> ConductorApiError {
     ConductorApiError::ExternalApiWireError(ExternalApiWireError::ZomeCallUnauthorized(format!(
         "no valid credential for {fn_name}"
     )))
+}
+
+/// Whether the conductor refused a call because no valid grant matches its credential.
+fn is_revoked(e: &ConductorApiError) -> bool {
+    matches!(
+        e,
+        ConductorApiError::ExternalApiWireError(ExternalApiWireError::ZomeCallUnauthorized(text))
+            if text.contains("BadCapGrant")
+    )
 }
 
 /// The conductor's text for a refused call contains the capability secret, and errors are logged.
@@ -306,9 +423,10 @@ async fn open(
     cell_id: &CellId,
     zome: &str,
     scope: &Scope,
-) -> Result<AppWebsocket, ConductorApiError> {
+) -> Result<OpenScope, ConductorApiError> {
+    let (credentials, grant) = issue(admin, cell_id, zome, scope, &config.run_id).await?;
     let signer = ClientAgentSigner::default();
-    signer.add_credentials(cell_id.clone(), issue(admin, cell_id, zome, scope).await?);
+    signer.add_credentials(cell_id.clone(), credentials);
 
     let origins = AllowedOrigins::from(config.origin.clone());
     // The conductor keeps app interfaces across restarts and never removes them, so reuse ours.
@@ -328,13 +446,14 @@ async fn open(
         .issue_app_auth_token(config.installed_app_id.clone().into())
         .await?
         .token;
-    AppWebsocket::connect(
+    let app_ws = AppWebsocket::connect(
         (Ipv4Addr::LOCALHOST, app_port),
         token,
         signer.into(),
         Some(config.origin.clone()),
     )
-    .await
+    .await?;
+    Ok(OpenScope { app_ws, grant })
 }
 
 #[cfg(test)]
@@ -378,6 +497,21 @@ mod tests {
             &SOCIAL,
             include_str!("../../../dnas/moq_social/coordinator/src/lib.rs"),
         );
+    }
+
+    #[test]
+    fn only_a_refused_grant_counts_as_revoked() {
+        let wire = |e| ConductorApiError::ExternalApiWireError(e);
+        let refused = "reason BadCapGrant, cap secret Some([1])".to_string();
+        assert!(is_revoked(&wire(
+            ExternalApiWireError::ZomeCallUnauthorized(refused.clone())
+        )));
+        assert!(!is_revoked(&wire(
+            ExternalApiWireError::ZomeCallUnauthorized("reason BadNonce".into())
+        )));
+        assert!(!is_revoked(&wire(ExternalApiWireError::RibosomeError(
+            refused
+        ))));
     }
 
     #[test]

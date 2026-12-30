@@ -116,9 +116,9 @@ MOQ_RELAY=$MOQ_BOOTSTRAP
 install -d -m 700 "$MOQ_STATE" "$MOQ_STATE/bundle"
 test ! -e "$MOQ_STATE/.hc"
 sha256sum -c <<'SHA'
-5686fd6ac5698d2020bdcf49522e3b63b645c73e1eec16fa4f04cb4ffe8c9208  dna/workdir/moq_directory.dna
-420280c8b486f9481c1bd2a1cb6710115badc0be3c69f00abfcd6c290594f282  dna/workdir/moq_directory.happ
-94f17b941a900b7e3ac56e745c2694f0dd9cd126cb700f0bbb3b6e22b26a491e  dnas/moq_social/workdir/moq_social.dna
+c23afd385f4c63c4cc20189c981b2174401db1c19941fb6de89763cb7762600a  dna/workdir/moq_directory.dna
+1782bd1139329509ddd4843cdb72e77168b6eb5aa9d0bf983d936d5d07df294a  dna/workdir/moq_directory.happ
+37c881491e281d035d1fc09b0695c6138e385eeddb655d85c2e377f4225c6345  dnas/moq_social/workdir/moq_social.dna
 SHA
 cp dna/workdir/moq_directory.dna dnas/moq_social/workdir/moq_social.dna "$MOQ_STATE/bundle/"
 sed 's|../../../dna/workdir/moq_directory.dna|./moq_directory.dna|' \
@@ -180,7 +180,7 @@ Mark each item **Pass**, **Fail**, or **Not run** and attach evidence. All physi
 | 12 | Stop the invited share. Start another invite-only share with an empty allowlist. Attempt to join from the same B identity. | The session is discoverable, B reports `unauthorized` and the browser receives zero media messages. A connectivity or TLS error fails this check. |
 | 13 | Stop the denied broadcast from A. Use B's local session endpoint and refresh Browse. | The matching session ID disappears before its lease expires. Record stop-to-removal time and verify the publisher's UDP socket closes. |
 | 14 | Follow A from B and verify it. Stop app-web and conductors cleanly, restart both with their original state, then re-read the profile and follow from B. | Same agent keys and durable profile/follow records after restart. |
-| 15 | Repeat `hc client call -p 4444 list-dnas` on both and compare with `hc dna hash dna/workdir/moq_directory.dna`. | Both installed directory hashes equal `uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS`. The installed social DNA is `uhC0kojUVxiDJyHTRHz-qEqdpPlwQcIpA2zlgyO9-voUeamabpAYC`. |
+| 15 | Repeat `hc client call -p 4444 list-dnas` on both and compare with `hc dna hash dna/workdir/moq_directory.dna`. | Both installed directory hashes equal `uhC0kGcz8Qkz4EG5iWZAHimDo1GBpSZm6F5KTJ2oSPCNkOKPCOKs1`. The installed social DNA is `uhC0k7qBOUNVxAZkTrj3cdbGIC7jI20WR_RPVgYgbZuyl3G5yVhTE`. |
 
 Local API examples for host A, with an optional API share if a control is missing from the React UI:
 

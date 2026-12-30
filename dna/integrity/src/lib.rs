@@ -215,6 +215,15 @@ fn validate_stream_index_link(
     Ok(ValidateCallbackResult::Valid)
 }
 
+/// Agents may delete their own capability grants, which is how Holochain revokes a credential.
+/// Nothing else can be deleted.
+fn deletes_own_cap_grant(action: &TypedAction<DeleteData>) -> ExternResult<bool> {
+    let deleted = must_get_action(action.deletes_address.clone())?;
+    let deleted = deleted.action();
+    Ok(deleted.author() == action.author()
+        && deleted.entry_data() == Some((&action.deletes_entry_address, &EntryType::CapGrant)))
+}
+
 #[hdk_extern]
 pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
     match op.flattened::<EntryTypes, LinkTypes>()? {
@@ -241,9 +250,15 @@ pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
         FlatOp::Update(_) => Ok(ValidateCallbackResult::Invalid(
             "entries are append-only in this DNA; publish a new one instead".into(),
         )),
-        FlatOp::Delete(_) => Ok(ValidateCallbackResult::Invalid(
-            "deleting entries is not supported in this DNA".into(),
-        )),
+        FlatOp::Delete(OpDelete { action }) => {
+            if deletes_own_cap_grant(&action)? {
+                Ok(ValidateCallbackResult::Valid)
+            } else {
+                Ok(ValidateCallbackResult::Invalid(
+                    "deleting entries is not supported in this DNA".into(),
+                ))
+            }
+        }
         FlatOp::CreateRecord(_) | FlatOp::AgentActivity(_) => Ok(ValidateCallbackResult::Valid),
     }
 }

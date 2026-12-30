@@ -462,7 +462,8 @@ deterministic `must_get_action`): entries invalid unless
 AgentToEndpoint/AgentToStream` links must have the author's own key as base
 and an author-owned action as target; index links (`StreamIdToStream`,
 `AllStreams`) must target author-owned actions. Updates, deletes and link
-deletes are rejected (append-only).
+deletes are rejected (append-only). The one exception: an agent can delete its
+own capability grants, which is how a credential is revoked.
 
 **Links**: `AgentToPeer`, `AgentToEndpoint`, `AgentToStream`,
 `StreamIdToStream`, `AllStreams`, `Anchor` (typed-path plumbing).

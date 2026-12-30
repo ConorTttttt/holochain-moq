@@ -54,9 +54,9 @@ REQUIRE_HC=1 ./scripts/ci/verify-dna-artifacts.sh
 
 | Artifact | Required SHA-256 | Required `DnaHash` |
 | --- | --- | --- |
-| `dna/workdir/moq_directory.dna` | `5686fd6ac5698d2020bdcf49522e3b63b645c73e1eec16fa4f04cb4ffe8c9208` | `uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS` |
-| `dna/workdir/moq_directory.happ` | `420280c8b486f9481c1bd2a1cb6710115badc0be3c69f00abfcd6c290594f282` | _(bundles `moq_directory.dna`)_ |
-| `dnas/moq_social/workdir/moq_social.dna` | `94f17b941a900b7e3ac56e745c2694f0dd9cd126cb700f0bbb3b6e22b26a491e` | `uhC0kojUVxiDJyHTRHz-qEqdpPlwQcIpA2zlgyO9-voUeamabpAYC` |
+| `dna/workdir/moq_directory.dna` | `c23afd385f4c63c4cc20189c981b2174401db1c19941fb6de89763cb7762600a` | `uhC0kGcz8Qkz4EG5iWZAHimDo1GBpSZm6F5KTJ2oSPCNkOKPCOKs1` |
+| `dna/workdir/moq_directory.happ` | `1782bd1139329509ddd4843cdb72e77168b6eb5aa9d0bf983d936d5d07df294a` | _(bundles `moq_directory.dna`)_ |
+| `dnas/moq_social/workdir/moq_social.dna` | `37c881491e281d035d1fc09b0695c6138e385eeddb655d85c2e377f4225c6345` | `uhC0k7qBOUNVxAZkTrj3cdbGIC7jI20WR_RPVgYgbZuyl3G5yVhTE` |
 
 ---
 
