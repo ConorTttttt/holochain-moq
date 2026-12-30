@@ -199,7 +199,7 @@ export const PhasesDnaView: React.FC<PhasesDnaViewProps> = ({ snapshot, social }
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100">
           <div>
             <h2 className="font-display text-lg font-semibold text-slate-900">
-              Holochain 0.7 DNA Patterns (hdi 0.8.0 · hdk 0.7.0)
+              Holochain 0.7 DNA Patterns (hdi 0.8.3 · hdk 0.7.3)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Grounded in holochain-agent-skills pinned to Holochain 0.7 stable releases, including CapGrant / CapClaim gating

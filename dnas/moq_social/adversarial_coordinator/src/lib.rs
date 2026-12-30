@@ -80,10 +80,10 @@ pub fn raw_create_unrestricted_cap_grant(_: ()) -> ExternResult<ActionHash> {
         ZomeName::from("moq_social_coordinator"),
         FunctionName::from("get_latest_profile"),
     ));
-    let grant = ZomeCallCapGrant {
-        tag: "adversarial-unrestricted".into(),
-        access: CapAccess::Unrestricted,
-        functions: GrantedFunctions::Listed(functions),
-    };
+    let grant = CapGrant::new_zome_call_grant(
+        "adversarial-unrestricted".into(),
+        GrantConstraint::Unrestricted,
+        GrantedFunctions::Listed(functions),
+    );
     create_cap_grant(grant)
 }

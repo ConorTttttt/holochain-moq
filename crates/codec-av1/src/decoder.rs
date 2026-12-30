@@ -501,6 +501,10 @@ impl RecoveringDecoder {
     }
 
     fn log(&mut self, stage: RecoveryStage, sequence: u64) {
+        self.log_at(stage, std::time::Instant::now(), sequence);
+    }
+
+    fn log_at(&mut self, stage: RecoveryStage, at: std::time::Instant, sequence: u64) {
         // A hostile peer can force loss episodes forever; the log keeps only the
         // most recent events.
         if self.events.len() >= MAX_RECOVERY_EVENTS {
@@ -508,7 +512,7 @@ impl RecoveringDecoder {
         }
         self.events.push(RecoveryEvent {
             stage,
-            at: std::time::Instant::now(),
+            at,
             sequence,
         });
     }
@@ -518,10 +522,13 @@ impl RecoveringDecoder {
         self.log(RecoveryStage::LossDetected, sequence);
         self.decoder.flush();
         if let Some(r) = self.requester.clone() {
+            // Taken before the call: the publisher can receive the request before
+            // the call returns here.
+            let sent_at = std::time::Instant::now();
             match r.request_keyframe() {
                 Ok(()) => {
                     self.requests_sent += 1;
-                    self.log(RecoveryStage::RequestSent, sequence);
+                    self.log_at(RecoveryStage::RequestSent, sent_at, sequence);
                 }
                 // A refused request is not retried: no request loop. Periodic
                 // keyframes still end the wait.

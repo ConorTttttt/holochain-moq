@@ -4,7 +4,7 @@
 
 `holochain-moq` maintains three strictly separate planes:
 
-1. **Directory Control Plane (`dna/`, `moq_directory`)** — peer discovery, TLS transport identity binding, stream/session lifecycle, admission proof signing. Unchanged in this milestone; its baseline DNA hash (`uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`) is preserved byte-for-byte.
+1. **Directory Control Plane (`dna/`, `moq_directory`)** — peer discovery, TLS transport identity binding, stream/session lifecycle, admission proof signing. Unchanged in this milestone; its baseline DNA hash (`uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS`) changed once, with the rebuild for Holochain 0.7.3.
 2. **Durable Social Plane (`dnas/moq_social/`, `moq_social`)** — standalone Holochain 0.7 DNA storing durable, low-frequency public social metadata (channel profiles, follow relationships, category indexes, broadcaster-owned moderator and ban lists).
 3. **Realtime Media & Future Chat Plane (`crates/realtime`, MoQ over QUIC)** — ephemeral AV1 video, Opus audio, and future authenticated live chat/presence.
 
@@ -54,7 +54,7 @@
 
 ## 6. Installation & Upgrade Compatibility
 
-- `moq_social` is an independent DNA with its own hash, leaving `moq_directory`'s DNA hash untouched (`uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY`).
+- `moq_social` is an independent DNA with its own hash, leaving `moq_directory`'s DNA hash untouched (`uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS`).
 - Existing users keep their `AgentPubKey` and `moq_directory` `CellId` and source chain intact.
 - **Fresh installations:** Install the combined two-role manifest `dnas/moq_social/workdir/happ-combined.yaml` (roles `moq_directory` + `moq_social`) under one installed app ID (e.g. `holochain_moq`) and launch `holochain-moq-app-web --app-id holochain_moq`.
 - **Existing `moq_directory` installations (verified on a disposable conductor in `social_dna::existing_directory_install_adds_social_app_preserving_identity_and_data`):**

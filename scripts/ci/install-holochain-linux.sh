@@ -2,7 +2,7 @@
 # Install pinned upstream release tools into a GitHub-hosted runner's job directory.
 set -euo pipefail
 
-release=https://github.com/holochain/holochain/releases/download/holochain-0.7.0
+release=https://github.com/holochain/holochain/releases/download/holochain-0.7.3
 bin_dir="${RUNNER_TEMP:?RUNNER_TEMP is required}/moq-holochain-bin"
 mkdir -p "$bin_dir"
 
@@ -14,13 +14,13 @@ download() {
   chmod +x "$bin_dir/$name"
 }
 
-download hc f1eca56b97bc2261324e00e0e86a274f7dc8363f73264e697fd0c0216b2aac23
-download holochain ffa40a0c6fab5ce062c4af76328dfe2de143256ddf791a504d72bca698a9ba20
+download hc cc093421f8f24046ed12a0181d739adb95fa62d4d9d674a9cb567561683b57b6
+download holochain 1221b0c240ae305f64fa34cc75abbbeb07d2a91e54b031ceb29ec0c3ee63f30a
 "$bin_dir/hc" --version
 "$bin_dir/holochain" --version
 
 if [[ "${1:-}" == "--with-bootstrap" ]]; then
-  download kitsune2-bootstrap-srv ba5a61c981300c1854e33cec5a091bfb2f9137ea977a938685eef0afa809b7be
+  download kitsune2-bootstrap-srv e4711f02a8e302bba140eb0e8a9cea2f0a51ad7fbf4b696d99c8e65bfef38991
   "$bin_dir/kitsune2-bootstrap-srv" --version
 fi
 

@@ -14,9 +14,9 @@ use holochain_moq_video::SyntheticVideoFrameSource;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const K: u64 = 5;
@@ -99,6 +99,31 @@ async fn a_single_lost_delta_triggers_one_request_and_recovers_at_the_next_keyfr
             RecoveryStage::RecoveryComplete
         ]
     );
+}
+
+/// A publisher that receives the request before `request_keyframe` returns.
+#[derive(Default)]
+struct ReceivedDuringCall(Mutex<Option<Instant>>);
+impl KeyframeRequester for ReceivedDuringCall {
+    fn request_keyframe(&self) -> Result<(), RecoveryError> {
+        *self.0.lock().unwrap() = Some(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_request_is_never_logged_as_sent_after_the_publisher_received_it() {
+    let objs = encode(25).await;
+    let req = Arc::new(ReceivedDuringCall::default());
+    let mut d = RecoveringDecoder::new()
+        .unwrap()
+        .with_requester(req.clone());
+    feed(&mut d, &objs, &[7]);
+    let at = |stage: RecoveryStage| d.events.iter().find(|e| e.stage == stage).unwrap().at;
+    let sent = at(RecoveryStage::RequestSent);
+    let received = req.0.lock().unwrap().expect("a request was made");
+    assert!(at(RecoveryStage::LossDetected) <= sent && sent <= received);
 }
 
 #[tokio::test]

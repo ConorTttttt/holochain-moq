@@ -10,6 +10,11 @@
 //!    unauthorized moderation/ban links, unauthorized link deletion, unrestricted cap grant).
 //! 4. Persistence across conductor restart.
 
+#[allow(dead_code)]
+#[path = "common/conductors.rs"]
+mod conductors;
+
+use conductors::standard_conductors;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -21,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 /// Exact baseline DNA hash captured from `dna/workdir/moq_directory.dna` at commit
 /// `fba4ccf0e11b9840d1f0fa6636d5450fe56fb1e5`.
-const BASELINE_DIRECTORY_DNA_HASH: &str = "uhC0kFIGlI4kVuIH3ldBb-qjWA8Jbe2U5xEf9ylEzW9BQ324u27IY";
+const BASELINE_DIRECTORY_DNA_HASH: &str = "uhC0k-riojI0ucsHK2m2cUrsV8JHN-NYbJsEJG2ifI2ADniAKTGbS";
 
 const COORD_ZOME: &str = "moq_social_coordinator";
 const ADV_ZOME: &str = "moq_social_adversarial_coordinator";
@@ -200,7 +205,7 @@ async fn social_dna_honest_profiles_follows_categories_moderation_and_idempotenc
     let social_dna = SweetDnaFile::from_bundle(&social_dna_path())
         .await
         .expect("pack dnas/moq_social/workdir/moq_social.dna first");
-    let mut conductors = SweetConductorBatch::standard(2).await;
+    let mut conductors = standard_conductors(2).await;
     let apps = conductors
         .setup_app("moq-social-test", &[social_dna])
         .await
@@ -442,7 +447,7 @@ async fn social_dna_adversarial_validation_rejects_forged_and_invalid_operations
     let (tmp_dir, adv_dna_path) = build_adversarial_test_dna();
     let adv_dna = SweetDnaFile::from_bundle(&adv_dna_path).await.unwrap();
 
-    let mut conductors = SweetConductorBatch::standard(2).await;
+    let mut conductors = standard_conductors(2).await;
     let apps = conductors
         .setup_app("moq-social-adv", &[adv_dna])
         .await
@@ -825,7 +830,7 @@ async fn social_dna_persists_across_conductor_restart() {
         .await
         .expect("pack dnas/moq_social/workdir/moq_social.dna first");
 
-    let mut conductors = SweetConductorBatch::standard(2).await;
+    let mut conductors = standard_conductors(2).await;
     let apps = conductors
         .setup_app("moq-social-restart", &[social_dna])
         .await
@@ -988,7 +993,7 @@ async fn dual_role_bridge_connects_directory_and_social_cells_with_preserved_ide
     let dir_role = dir_dna.dna_hash().to_string();
     let social_role = social_dna.dna_hash().to_string();
 
-    let mut conductors = SweetConductorBatch::standard(2).await;
+    let mut conductors = standard_conductors(2).await;
     let apps = conductors
         .setup_app("moq-dual-role-test", &[dir_dna, social_dna])
         .await
@@ -1115,7 +1120,7 @@ async fn existing_directory_install_adds_social_app_preserving_identity_and_data
     let social_role = social_dna.dna_hash().to_string();
 
     // 1. Existing user conductor with ONLY `moq_directory` installed.
-    let mut conductors = SweetConductorBatch::standard(1).await;
+    let mut conductors = standard_conductors(1).await;
     let conductor = &mut conductors[0];
     let existing_agent = SweetAgents::one(conductor.keystore()).await;
     let dir_app = conductor
