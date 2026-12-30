@@ -237,3 +237,18 @@ defect, and 0.17 is a breaking release that brings draft-18 changes. `vendor/moq
 `patches/moq-transport-0.16.2-subgroup-cancellation.patch`; CI proves this and allows no other override. A late group is now skipped, so
 the viewer has a gap of one group instead of a lost connection. Regression test:
 `a_group_that_arrives_late_does_not_end_the_subscription` in `crates/realtime/tests/network_impairment.rs`. Not reported upstream yet.
+
+## 10. Closing the local ports
+
+**Decision (owner, 2026-12-30).** Close both ports through which any program on the computer can act as the user: Holochain's admin port
+and the port of our browser page.
+
+- **Admin port:** Holochain runs inside a helper program of ours, `crates/conductor`, without an admin port. The application starts it and
+  talks to it over a private channel. `--admin` stays for tests and development only.
+- **Browser page:** the application opens the page with a one-time code, and the page sends a key with every request.
+- **Passphrase:** typed at each start, never stored.
+
+**Consequences.** Holochain runs only while the application is open, and only one of our programs can use an identity at a time. The
+helper contains Holochain's CAL-1.0 code, so its source must be available to whoever receives it; have this checked before a public release.
+
+**Order.** The helper; using it in `hdk-bridge` and the three programs; the browser page; the setup guides.

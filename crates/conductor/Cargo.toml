@@ -1,0 +1,33 @@
+[package]
+name = "holochain-moq-conductor"
+description = "Helper program that runs Holochain without an admin port, for the application that started it. The only shipped program that contains the conductor (CAL-1.0)."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+holochain-moq-conductor-channel = { workspace = true }
+# `encryption` is needed to open data that the official Holochain programs created.
+holochain = { version = "=0.7.3", default-features = false, features = ["encryption", "wasmer-sys-cranelift"] }
+holochain_serialized_bytes = "0.0.57"
+# The passphrase type of `ConductorBuilder`.
+sodoken = "0.1.0"
+anyhow = { workspace = true }
+clap = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+holochain-moq-hdk-bridge = { workspace = true }
+holochain-moq-node = { workspace = true }
+holochain_client = "=0.9.3"
+holochain_zome_types = "=0.7.3"
+tempfile = "3"
+url2 = "0.0.6"
+yaml_serde = "0.10"

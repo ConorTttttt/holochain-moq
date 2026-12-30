@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 holochain-moq-protocol = { workspace = true }
 holochain-moq-node = { workspace = true }
+holochain-moq-conductor-channel = { workspace = true }
 
 holochain_client = "=0.9.3"
 holochain_conductor_api = "=0.7.3"

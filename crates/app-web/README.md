@@ -44,7 +44,8 @@ in a browser.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--admin` | `127.0.0.1:4444` | the conductor's admin websocket (same as `holochain-moq-app`) |
+| `--holochain-config` | none | the `conductor-config.yaml` of your Holochain data. Runs Holochain in our own helper without an admin port and asks for the passphrase; see [`crates/conductor`](../conductor/README.md) |
+| `--admin` | none | instead of `--holochain-config`, for tests and development: the open admin port of a running conductor |
 | `--app-id` | `moq_directory` | the installed app id (same as `holochain-moq-app`) |
 | `--bind` | `127.0.0.1` | loopback address for the HTTP control surface |
 | `--port` | `4480` | port for the local HTTP control surface |

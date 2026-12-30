@@ -5,6 +5,8 @@ members = [
     "crates/realtime",
     "crates/node",
     "crates/hdk-bridge",
+    "crates/conductor-channel",
+    "crates/conductor",
     "crates/video",
     "crates/audio",
     "crates/codec-opus",
@@ -77,6 +79,7 @@ holochain-moq-protocol = { path = "crates/protocol" }
 holochain-moq-realtime = { path = "crates/realtime" }
 holochain-moq-node = { path = "crates/node" }
 holochain-moq-hdk-bridge = { path = "crates/hdk-bridge" }
+holochain-moq-conductor-channel = { path = "crates/conductor-channel" }
 holochain-moq-codec-av1 = { path = "crates/codec-av1" }
 holochain-moq-video = { path = "crates/video" }
 holochain-moq-audio = { path = "crates/audio" }

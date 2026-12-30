@@ -22,10 +22,12 @@ use holochain_moq_protocol::{
     Session, SessionId, SignAdmissionProofInput, SignAdmissionProofOutput, Stream, StreamId,
 };
 use serde::{de::DeserializeOwned, Serialize};
-use std::{net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
+pub mod admin;
 pub mod credentials;
 pub mod social;
+pub use admin::Admin;
 pub use social::{HolochainSocialDirectory, DEFAULT_SOCIAL_ROLE_NAME, SOCIAL_ZOME_NAME};
 
 /// Name of the coordinator zome in `dna/` (`dna/workdir/dna.yaml`).
@@ -55,8 +57,8 @@ pub trait ZomeCaller: Send + Sync {
 /// Where a running conductor is and which installed app to talk to.
 #[derive(Debug, Clone)]
 pub struct ConductorConfig {
-    /// The conductor's admin websocket (loopback).
-    pub admin_addr: SocketAddr,
+    /// How to reach the conductor's admin functions.
+    pub admin: Admin,
     /// `installed_app_id` the DNA's hApp was installed under.
     pub installed_app_id: String,
     /// Role of the `moq_directory` DNA within that app.
@@ -69,9 +71,9 @@ pub struct ConductorConfig {
 }
 
 impl ConductorConfig {
-    pub fn new(admin_addr: SocketAddr, installed_app_id: impl Into<String>) -> Self {
+    pub fn new(admin: impl Into<Admin>, installed_app_id: impl Into<String>) -> Self {
         Self {
-            admin_addr,
+            admin: admin.into(),
             installed_app_id: installed_app_id.into(),
             role_name: DEFAULT_ROLE_NAME.to_string(),
             origin: "holochain-moq-hdk-bridge".to_string(),
