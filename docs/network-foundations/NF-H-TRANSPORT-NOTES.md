@@ -154,6 +154,7 @@ source gets in, a third finds the pool full).
 ### P1 - distinct-source pre-admission pool pressure: MEASURED (default limits)
 `quic_transport::tests::p1_distinct_source_pool_pressure_and_recovery`, 168 distinct source addresses (127.0.2.1-168), each
 holding one TLS-complete connection with no CONNECT: pool 128, per-source cap 8, handshake deadline 3 s.
+(The figures below were measured at 3 s. The test now uses 12 s, so that a slow host fills the pool before slots expire.)
 
 | What | Value | Label |
 |---|---|---|
