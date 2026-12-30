@@ -10,6 +10,7 @@
  *   - Drop late video `> 45 ms` behind audio
  *   - Bounded device-clock drift resampling ratio within `±0.25%` (`[0.9975, 1.0025]`)
  *   - Request rebuffer/re-anchor if absolute error exceeds `150 ms`
+ *   - If the sound stays out of reach of the picture, say how much later (or earlier) to play it
  * - `unaligned`: When `hasAvAlignment === false`. Audio plays on its own sample clock; video
  *   renders immediately via `LatestFrameSlot`; `skewMs` is honestly `null`.
  * - `video_only`: When audio is muted, suspended, unsupported, or clock unavailable.
@@ -42,6 +43,11 @@ export const DEFAULT_AV_SYNC_POLICY: AvSyncPolicy = {
   driftProportionalGain: 1e-8, // 100 ms skew -> 0.001 (0.1%) slew, clamped to ±0.25%
 };
 
+/** Frames in a row that must be out of reach before the sound is moved: 1-2 s of usual video. */
+const CORRECTION_FRAMES = 30;
+/** Late frames may be skipped for at most this much video, so the picture never freezes. */
+const MAX_SKIPPED_VIDEO_MS = 100;
+
 export interface AvAlignmentConfig {
   epoch: number;
   hasAvAlignment: boolean;
@@ -62,6 +68,8 @@ export interface AvSyncSnapshot {
   videoHeld: number;
   videoDroppedLate: number;
   reanchorRecommended: boolean;
+  /** Play the sound this much later (negative: earlier) to be in time with the picture. */
+  audioDelayChangeMs: number | null;
 }
 
 export class AvSynchronizer {
@@ -80,6 +88,11 @@ export class AvSynchronizer {
   private videoHeld = 0;
   private videoDroppedLate = 0;
   private reanchorRecommended = false;
+  private lastShownVideoMs: number | null = null;
+  /** Frames in a row with the picture late (positive) or too early to hold (negative). */
+  private outOfReach = 0;
+  /** The skew closest to zero during those frames. */
+  private outOfReachUs = 0;
 
   constructor(policy: Partial<AvSyncPolicy> = {}) {
     this.policy = { ...DEFAULT_AV_SYNC_POLICY, ...policy };
@@ -98,10 +111,8 @@ export class AvSynchronizer {
           )
         )
       : 0;
-    this.smoothedSkewUs = 0;
-    this.lastSkewMs = null;
-    this.resamplerRatio = 1.0;
-    this.reanchorRecommended = false;
+    this.lastShownVideoMs = null;
+    this.onDiscontinuity();
   }
 
   /** Updates the current audio playout clock state (called periodically or per audio quantum). */
@@ -117,6 +128,7 @@ export class AvSynchronizer {
       this.lastSkewMs = null;
       this.resamplerRatio = 1.0;
       this.reanchorRecommended = false;
+      this.outOfReach = 0;
     }
   }
 
@@ -126,6 +138,7 @@ export class AvSynchronizer {
     this.lastSkewMs = null;
     this.resamplerRatio = 1.0;
     this.reanchorRecommended = false;
+    this.outOfReach = 0;
   }
 
   /** Returns the current honest sync mode. */
@@ -171,11 +184,19 @@ export class AvSynchronizer {
       this.resamplerRatio = 1.0;
     }
 
+    this.trackReach(skewUs);
+
     // Video late by > 45 ms -> drop in favour of current frames
-    if (skewUs > this.policy.maxLateDropUs) {
+    if (
+      skewUs > this.policy.maxLateDropUs &&
+      this.lastShownVideoMs !== null &&
+      videoTimestampMs - this.lastShownVideoMs < MAX_SKIPPED_VIDEO_MS
+    ) {
       this.videoDroppedLate++;
       return { action: 'drop_late', skewMs };
     }
+
+    this.lastShownVideoMs = videoTimestampMs;
 
     // Video early by > 30 ms -> hold in single-frame slot (capped at 150 ms)
     if (skewUs < -this.policy.targetBandUs) {
@@ -188,6 +209,17 @@ export class AvSynchronizer {
     return { action: 'present', skewMs };
   }
 
+  private trackReach(skewUs: number): void {
+    const side = skewUs > this.policy.maxLateDropUs ? 1 : skewUs < -this.policy.maxEarlyHoldUs ? -1 : 0;
+    if (side === 0 || Math.sign(this.outOfReach) !== side) {
+      this.outOfReach = side;
+      this.outOfReachUs = skewUs;
+      return;
+    }
+    this.outOfReach += side;
+    if (Math.abs(skewUs) < Math.abs(this.outOfReachUs)) this.outOfReachUs = skewUs;
+  }
+
   snapshot(): AvSyncSnapshot {
     return {
       syncMode: this.getSyncMode(),
@@ -196,6 +228,8 @@ export class AvSynchronizer {
       videoHeld: this.videoHeld,
       videoDroppedLate: this.videoDroppedLate,
       reanchorRecommended: this.reanchorRecommended,
+      audioDelayChangeMs:
+        Math.abs(this.outOfReach) >= CORRECTION_FRAMES ? this.outOfReachUs / 1000 : null,
     };
   }
 }

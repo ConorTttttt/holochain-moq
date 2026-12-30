@@ -14,6 +14,7 @@ use axum::Json;
 use holochain_moq_app::lifecycle::{OpId, OpKind};
 use holochain_moq_app::{AccessConfig, App, ShareSource};
 use holochain_moq_node::SessionDirectory;
+use holochain_moq_screenshare::ShareSound;
 use holochain_moq_video::VideoFrameSource;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,9 @@ pub struct ShareRequest {
     /// Omitted = existing 720p15 rav1e default.
     #[serde(default)]
     pub stream_config: Option<StreamConfigRequest>,
+    /// `"none"` (default if omitted) or `"microphone"`, which is the first one of this computer.
+    #[serde(default)]
+    pub sound: Option<String>,
 }
 
 /// Trim, treat blank as "no title", and reject what the session model itself would reject
@@ -88,9 +92,13 @@ pub async fn post_share<D: SessionDirectory + Send + Sync + 'static>(
         lifecycle,
         op.clone(),
         "share.failed",
-        share_inner(handle, req, op, async move {
-            build_video_source(&capture_cfg).await
-        }),
+        share_inner(
+            handle,
+            req,
+            op,
+            async move { build_video_source(&capture_cfg).await },
+            ShareSound::microphone(None),
+        ),
     )
     .await
 }
@@ -102,6 +110,7 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     capture: impl std::future::Future<
         Output = Result<(ShareSource, Box<dyn VideoFrameSource>), ApiError>,
     >,
+    microphone: impl std::future::Future<Output = anyhow::Result<ShareSound>>,
 ) -> Result<Json<AppStateView>, ApiError> {
     // Validate the access choice BEFORE touching the app's state: a malformed request
     // must not be able to leave the app anywhere but `Ready`, and an unrecognized `access`
@@ -114,6 +123,17 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
         Some(other) => {
             return Err(ApiError::bad_request(format!(
                 "unrecognized access {other:?} (expected \"public\" or \"allowed\")"
+            )))
+        }
+    };
+
+    // Never guessed either: someone who asked for no sound must not be heard.
+    let with_microphone = match req.sound.as_deref() {
+        None | Some("none") => false,
+        Some("microphone") => true,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "unrecognized sound {other:?} (expected \"none\" or \"microphone\")"
             )))
         }
     };
@@ -192,13 +212,26 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
         capture.await
     };
 
-    let (source, video) = match result {
-        Ok(v) => {
+    // The microphone opens last, so it is not in use while the person is still choosing a screen.
+    let result = match result {
+        Ok((source, video)) => {
             handle
                 .lifecycle
                 .event(&op, "share.capture_established", None);
-            v
+            if with_microphone {
+                microphone
+                    .await
+                    .map(|sound| (source, video, Some(sound)))
+                    .map_err(ApiError::from)
+            } else {
+                Ok((source, video, None))
+            }
         }
+        Err(e) => Err(e),
+    };
+
+    let (source, video, sound) = match result {
+        Ok(v) => v,
         Err(e) => {
             handle.publisher_control.lock().unwrap().release(&op);
             ensure_ready(&mut app).await;
@@ -210,7 +243,7 @@ pub(crate) async fn share_inner<D: SessionDirectory + Send + Sync + 'static>(
     let config = share_config(title, handle.media_bind, &resolved);
     let advertise = handle.media_advertise.map(|address| address.to_string());
     match app
-        .start_share(config, advertise, source, video, access)
+        .start_share_with_sound(config, advertise, source, video, access, sound)
         .await
     {
         Ok(()) => {
@@ -257,6 +290,31 @@ pub(super) async fn finish_publisher<D: SessionDirectory + Send + Sync + 'static
     let result = app.finish_share().await;
     control.lock().unwrap().release(op);
     result
+}
+
+#[derive(Deserialize)]
+pub struct ShareSoundRequest {
+    session_id: holochain_moq_protocol::SessionId,
+    muted: bool,
+}
+
+/// `POST /api/share/sound`: mute or unmute the sound of the running share. Names the share it is
+/// for, so a late request cannot unmute the next one.
+pub async fn post_share_sound<D: SessionDirectory + Send + Sync + 'static>(
+    State(handle): State<AppHandle<D>>,
+    Json(request): Json<ShareSoundRequest>,
+) -> Result<Json<AppStateView>, ApiError> {
+    let app = handle.app.lock().await;
+    if app.share_session().map(|s| s.session_id) != Some(request.session_id) {
+        return Err(ApiError::conflict("that share is not running"));
+    }
+    let Some(sound) = app.share_sound() else {
+        return Err(ApiError::conflict("this share has no sound"));
+    };
+    sound.set_muted(request.muted);
+    Ok(Json(
+        AppStateView::from_app(&app).with_effective_config(handle.effective_stream_config()),
+    ))
 }
 
 #[derive(Default, Deserialize)]

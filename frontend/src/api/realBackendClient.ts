@@ -254,6 +254,15 @@ export class RealBackendClient {
     return validateAppStateView(raw);
   }
 
+  /** Mute or unmute the sound of the share `sessionId`, which must still be running. */
+  async setShareMuted(sessionId: string, muted: boolean): Promise<AppStateView> {
+    const raw = await this.requestJson<unknown>('/api/share/sound', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId, muted }),
+    });
+    return validateAppStateView(raw);
+  }
+
   async startWatch(req: WatchRequest): Promise<AppStateView> {
     const raw = await this.requestJson<unknown>('/api/watch', {
       method: 'POST',

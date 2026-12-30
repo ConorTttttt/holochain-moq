@@ -13,9 +13,10 @@ use crate::routes::{router, spawn_abandoned_watch_watchdog, AppHandle};
 use bytes::{BufMut, BytesMut};
 use futures::StreamExt;
 use holochain_moq_app::{AccessConfig, App, ShareSource};
+use holochain_moq_audio::SyntheticAudioFrameSource;
 use holochain_moq_node::{InMemoryPeerDirectory, RealtimeNode, RetryPolicy};
 use holochain_moq_realtime::MediaObject;
-use holochain_moq_screenshare::ShareConfig;
+use holochain_moq_screenshare::{ShareConfig, ShareSound};
 use holochain_moq_video::{SyntheticVideoFrameSource, VideoFrameSource};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -721,4 +722,122 @@ async fn a_held_app_lock_does_not_delay_closing_the_audio_socket() {
     }
     drop(app);
     stop_publisher(publisher).await;
+}
+
+async fn json_request(
+    router: &axum::Router,
+    method: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    use http_body_util::BodyExt;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(router.clone(), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// The whole way: a share with sound, a watch started over HTTP, and the browser's audio socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sound_of_a_share_reaches_the_browser_with_its_sync_point() {
+    let pub_dir = InMemoryPeerDirectory::new("alice");
+    let watch_dir = pub_dir.as_agent("bob");
+    let mut publisher = App::starting(RealtimeNode::new(pub_dir));
+    publisher.connect().await.unwrap();
+    assert!(publisher.choose_share());
+    let tone = SyntheticAudioFrameSource::new(48_000, 1, 960, u64::MAX).paced();
+    publisher
+        .start_share_with_sound(
+            ephemeral_share_cfg("share-sound"),
+            None,
+            ShareSource::Synthetic,
+            synthetic_video(),
+            AccessConfig::Public,
+            Some(ShareSound::new(Box::new(tone), 48_000, 1, 960).unwrap()),
+        )
+        .await
+        .unwrap();
+    let session_id = publisher.share_session().unwrap().session_id.to_string();
+
+    let mut viewer = App::starting(RealtimeNode::new(watch_dir));
+    viewer.connect().await.unwrap();
+    let handle = AppHandle::new(viewer);
+    let r = router(handle.clone());
+    let listener = TcpListener::bind(loopback()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = r.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+
+    let body = serde_json::json!({ "session_id": session_id });
+    let watching = json_request(&r, "POST", "/api/watch", body).await;
+    let token = watching["watch_token"].as_str().unwrap().to_string();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let state = json_request(&r, "GET", "/api/state", serde_json::Value::Null).await;
+            if state["watch"]["sound"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the page was never told that the share has sound");
+
+    let proto = format!("moq-watch.v1, moq-watch-token.{token}");
+    let (mut ws, _) = connect_async(ws_request(addr, Some(&proto), None, None))
+        .await
+        .unwrap();
+    let (mut configs, mut packets, mut aligned) = (0, 0, false);
+    let mut next_sample = None;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !(aligned && packets >= 20) {
+            let Some(Ok(Message::Binary(bytes))) = ws.next().await else {
+                panic!("the audio socket ended early");
+            };
+            if let Ok(config) = AudioConfigFrame::decode(&bytes) {
+                configs += 1;
+                assert_eq!(config.epoch, 0);
+                assert_eq!(config.config.sample_rate, 48_000);
+                assert_eq!(config.config.channels, 1);
+                assert_eq!(config.config.frame_duration_us, 20_000);
+                aligned |= config.config.alignment.is_some();
+            } else {
+                assert!(configs > 0, "a packet before its format");
+                let packet = decode_audio_packet(&bytes, 48_000).unwrap();
+                assert_eq!(packet.epoch, 0);
+                let start = packet.sequence * 960;
+                assert!(next_sample.is_none_or(|next| start >= next));
+                next_sample = Some(start + 960);
+                packets += 1;
+            }
+        }
+    })
+    .await
+    .expect("no sound with a sync point reached the browser");
+
+    stop_publisher(publisher).await;
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Binary(_))) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("the audio socket outlived the share");
+    assert!(
+        matches!(closed, Some(Ok(Message::Close(_))) | None),
+        "{closed:?}"
+    );
 }

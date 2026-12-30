@@ -319,7 +319,9 @@ mod publisher_finalisation {
     use super::*;
     use crate::routes::share::{share_inner, ShareRequest};
     use holochain_moq_app::{lifecycle::OpKind, AppState};
+    use holochain_moq_audio::SyntheticAudioFrameSource;
     use holochain_moq_node::SessionDirectory;
+    use holochain_moq_screenshare::ShareSound;
     use std::time::Duration;
 
     type Handle = AppHandle<InMemoryPeerDirectory>;
@@ -343,7 +345,16 @@ mod publisher_finalisation {
             allowed_agents: vec![],
             title: None,
             stream_config: None,
+            sound: None,
         }
+    }
+
+    async fn no_microphone() -> anyhow::Result<ShareSound> {
+        panic!("a share without sound must not open the microphone")
+    }
+
+    async fn busy_microphone() -> anyhow::Result<ShareSound> {
+        anyhow::bail!("opening the microphone: it is busy")
     }
 
     async fn wait_ready(handle: &Handle) {
@@ -371,9 +382,13 @@ mod publisher_finalisation {
                 .paced()
                 .fail_after(4, "capture subprocess exited"),
         );
-        let started = share_inner(handle.clone(), screen_request(), op.clone(), async {
-            Ok((ShareSource::Screen, capture))
-        })
+        let started = share_inner(
+            handle.clone(),
+            screen_request(),
+            op.clone(),
+            async { Ok((ShareSource::Screen, capture)) },
+            no_microphone(),
+        )
         .await
         .unwrap()
         .0;
@@ -433,9 +448,13 @@ mod publisher_finalisation {
         // Even, valid I420 dimensions below the encoder's minimum video size.
         let capture: Box<dyn VideoFrameSource> =
             Box::new(SyntheticVideoFrameSource::new(2, 2, 30, 3).paced());
-        let _ = share_inner(handle.clone(), screen_request(), op.clone(), async {
-            Ok((ShareSource::Screen, capture))
-        })
+        let _ = share_inner(
+            handle.clone(),
+            screen_request(),
+            op.clone(),
+            async { Ok((ShareSource::Screen, capture)) },
+            no_microphone(),
+        )
         .await
         .unwrap();
 
@@ -482,6 +501,7 @@ mod publisher_finalisation {
                 opened.send(()).unwrap();
                 std::future::pending().await
             },
+            no_microphone(),
         ));
         opening.await.unwrap();
         let cancelled = post(&r, "/api/share/stop", json!({})).await;
@@ -494,9 +514,13 @@ mod publisher_finalisation {
             .begin(OpKind::Share, "test normal source end");
         let capture: Box<dyn VideoFrameSource> =
             Box::new(SyntheticVideoFrameSource::new(64, 64, 30, 2).paced());
-        let _ = share_inner(handle.clone(), screen_request(), op.clone(), async {
-            Ok((ShareSource::Screen, capture))
-        })
+        let _ = share_inner(
+            handle.clone(),
+            screen_request(),
+            op.clone(),
+            async { Ok((ShareSource::Screen, capture)) },
+            no_microphone(),
+        )
         .await
         .unwrap();
         wait_ready(&handle).await;
@@ -505,6 +529,129 @@ mod publisher_finalisation {
         assert_eq!(
             handle.lifecycle.snapshot(&op).unwrap().terminal,
             Some("share.ended")
+        );
+    }
+
+    fn with_microphone() -> ShareRequest {
+        ShareRequest {
+            sound: Some("microphone".into()),
+            ..screen_request()
+        }
+    }
+
+    fn capture() -> Box<dyn VideoFrameSource> {
+        Box::new(SyntheticVideoFrameSource::new(64, 64, 30, u64::MAX).paced())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sound_of_a_share_is_reported_and_muted_by_its_own_session_only() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let op = handle.lifecycle.begin(OpKind::Share, "test sound");
+        let started = share_inner(
+            handle.clone(),
+            with_microphone(),
+            op,
+            async { Ok((ShareSource::Screen, capture())) },
+            async {
+                let tone = SyntheticAudioFrameSource::new(48_000, 1, 960, u64::MAX).paced();
+                Ok(ShareSound::new(Box::new(tone), 48_000, 1, 960).unwrap())
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        let share = started.share.unwrap();
+        assert!(!share.sound.unwrap().muted);
+        let id = share.session_id.unwrap();
+
+        let r = router(handle.clone());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while json_body(get(&r, "/api/state").await).await["share"]["sound"]["state"] != "live"
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the sound never went live");
+
+        let set = |session_id: String, muted: bool| {
+            let r = r.clone();
+            async move {
+                let body = json!({ "session_id": session_id, "muted": muted });
+                post(&r, "/api/share/sound", body).await
+            }
+        };
+        let muted = set(id.clone(), true).await;
+        assert_eq!(muted.status(), StatusCode::OK);
+        assert_eq!(json_body(muted).await["share"]["sound"]["muted"], true);
+
+        let other = SessionId(uuid::Uuid::new_v4()).to_string();
+        assert_eq!(set(other, false).await.status(), StatusCode::CONFLICT);
+        let state = json_body(get(&r, "/api/state").await).await;
+        assert_eq!(state["share"]["sound"]["muted"], true);
+
+        assert_eq!(
+            post(&r, "/api/share/stop", json!({})).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(set(id, false).await.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_microphone_that_does_not_open_leaves_the_app_ready() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let op = handle.lifecycle.begin(OpKind::Share, "test microphone");
+        let error = share_inner(
+            handle.clone(),
+            with_microphone(),
+            op,
+            async { Ok((ShareSource::Screen, capture())) },
+            busy_microphone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:?}").contains("it is busy"));
+        let r = router(handle);
+        assert_eq!(
+            json_body(get(&r, "/api/state").await).await["state"],
+            "ready"
+        );
+        assert_eq!(
+            json_body(get(&r, "/api/sessions").await).await,
+            json!([]),
+            "nothing may be announced without the sound that was asked for"
+        );
+
+        // The next share works, and has no sound because it did not ask for any.
+        let next = json_body(post(&r, "/api/share", json!({"source": "synthetic"})).await).await;
+        assert_eq!(next["state"], "sharing", "{next}");
+        assert!(next["share"]["sound"].is_null());
+        let id = next["share"]["session_id"].clone();
+        let mute = json!({ "session_id": id, "muted": true });
+        assert_eq!(
+            post(&r, "/api/share/sound", mute).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post(&r, "/api/share/stop", json!({})).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_sound_is_refused_and_never_guessed() {
+        let handle = publisher().await;
+        let r = router(handle);
+        for sound in ["mic", "Microphone", "", "computer"] {
+            let body = json!({ "source": "synthetic", "sound": sound });
+            let refused = post(&r, "/api/share", body).await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{sound:?}");
+        }
+        assert_eq!(
+            json_body(get(&r, "/api/state").await).await["state"],
+            "ready"
         );
     }
 
@@ -6038,6 +6185,12 @@ mod streaming_quality_config {
         assert_eq!(encoders[0]["available"], true);
         assert_eq!(encoders[1]["id"], "svt_av1");
         assert_eq!(encoders[1]["available"], false);
+        let sounds = if cfg!(target_os = "linux") {
+            json!(["none", "microphone"])
+        } else {
+            json!(["none"])
+        };
+        assert_eq!(body["sound_sources"], sounds);
     }
 
     #[tokio::test]

@@ -102,11 +102,13 @@ async fn watch_inner<D: SessionDirectory + Send + Sync + 'static>(
     // `GET /api/state` once the background attempt concludes (`watch.finished == true`
     // and, after `POST /api/watch/stop`, the real error text).
     app.adopt_op(op);
+    let sound = crate::audio_queue::WatchSound::default();
     match app
-        .start_watch_encoded(
+        .start_watch_encoded_with_sound(
             session_id,
             RetryPolicy::live_recovery(),
             ENCODED_QUEUE_CAPACITY,
+            Some(Box::new(sound.clone())),
         )
         .await
     {
@@ -116,10 +118,7 @@ async fn watch_inner<D: SessionDirectory + Send + Sync + 'static>(
             // once, and is never part of `GET /api/state`; `session_id` is public and is
             // never authority.
             let (watch_id, token) = handle.registry().issue(&session_id.to_string());
-            handle.bind_audio_bridge(
-                watch_id.clone(),
-                crate::audio_queue::AudioBridgeState::NoAudioTrack,
-            );
+            handle.bind_watch_sound(watch_id.clone(), sound);
             if let Some(op) = app.watch_op() {
                 handle
                     .lifecycle

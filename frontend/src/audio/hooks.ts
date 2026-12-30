@@ -18,6 +18,8 @@ export interface UseWatchAudioOptions {
   watchId: string | null;
   /** Callback confirming this tab still owns the active watch. */
   ownsWatch: () => boolean;
+  /** Whether the watched share is sending sound now. */
+  available: boolean;
 }
 
 export interface WatchAudioControlsProps {
@@ -25,6 +27,7 @@ export interface WatchAudioControlsProps {
   telemetry: BrowserAudioTelemetry | null;
   isMuted: boolean;
   canUnmute: boolean;
+  available: boolean;
   volume: number;
   changeVolume: (volume: number) => void;
   unmute: () => Promise<void>;
@@ -48,6 +51,7 @@ export function useWatchAudio({
   token,
   watchId,
   ownsWatch,
+  available,
 }: UseWatchAudioOptions): WatchAudioControlsProps {
   const controllerRef = useRef<WatchAudioController | null>(null);
   const ownsWatchRef = useRef(ownsWatch);
@@ -116,13 +120,16 @@ export function useWatchAudio({
   );
 
   const isMuted = state === 'muted' || state === 'autoplay_suspended';
-  const canUnmute = Boolean(watchId && token) && !NON_RETRYABLE_UNMUTE_STATES.has(state);
+  // Sound that is already on can be muted even while the share sends none (e.g. it reconnects).
+  const canUnmute =
+    Boolean(watchId && token) && (available || !isMuted) && !NON_RETRYABLE_UNMUTE_STATES.has(state);
 
   return {
     state,
     telemetry,
     isMuted,
     canUnmute,
+    available,
     volume,
     changeVolume,
     unmute,

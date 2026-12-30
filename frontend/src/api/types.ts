@@ -118,6 +118,7 @@ export interface StreamCapabilitiesView {
   default_encoder: EncoderBackend;
   profiles: StreamProfileView[];
   encoders: EncoderCapabilityView[];
+  sound_sources?: SoundSource[];
   limits: StreamLimitsView;
 }
 
@@ -141,6 +142,13 @@ export interface EffectiveStreamConfigView {
   exploratory: boolean;
 }
 
+export interface ShareSoundView {
+  state: 'starting' | 'live' | 'ended';
+  muted: boolean;
+  /** Why the sound ended, unless it just did. The video goes on without it. */
+  error: string | null;
+}
+
 export interface ShareView {
   state: ShareLifecycleState;
   source: 'screen' | 'synthetic' | null;
@@ -153,6 +161,8 @@ export interface ShareView {
   objects_published: number | null;
   viewers: number | null;
   finished: boolean;
+  /** Null: the share has no sound. */
+  sound?: ShareSoundView | null;
   effective_config?: EffectiveStreamConfigView | null;
 }
 
@@ -167,6 +177,8 @@ export interface WatchView {
   width: number;
   height: number;
   finished: boolean;
+  /** Whether the share is sending sound now. */
+  sound?: boolean;
 }
 
 export interface DiagView {
@@ -428,12 +440,16 @@ export interface SessionView {
   private: boolean;
 }
 
+export type SoundSource = 'none' | 'microphone';
+
 export interface ShareRequest {
   source: 'screen' | 'synthetic';
   access?: 'public' | 'allowed';
   allowed_agents?: string[];
   title?: string;
   stream_config?: StreamConfigRequest;
+  /** Omitted: no sound. */
+  sound?: SoundSource;
 }
 
 export interface WatchRequest {

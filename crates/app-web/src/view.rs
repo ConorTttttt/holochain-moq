@@ -139,6 +139,13 @@ impl AppStateView {
         self
     }
 
+    pub fn with_watch_sound(mut self, live: bool) -> Self {
+        if let Some(watch) = self.watch.as_mut() {
+            watch.sound = live;
+        }
+        self
+    }
+
     pub fn with_watch_token(mut self, token: crate::ownership::WatchToken) -> Self {
         self.watch_token = Some(token);
         self
@@ -205,8 +212,35 @@ pub struct ShareView {
     pub objects_published: Option<u64>,
     pub viewers: Option<usize>,
     pub finished: bool,
+    /// The sound sent beside the video. `None`: the share has none.
+    pub sound: Option<ShareSoundView>,
     /// Effective streaming quality & encoder configuration for this share (additive).
     pub effective_config: Option<crate::stream_config::EffectiveStreamConfigView>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct ShareSoundView {
+    /// `"starting"`, `"live"` or `"ended"` (the video continues without it).
+    pub state: &'static str,
+    pub muted: bool,
+    /// Why the sound ended, unless it just did.
+    pub error: Option<String>,
+}
+
+impl From<holochain_moq_screenshare::SoundHandle> for ShareSoundView {
+    fn from(sound: holochain_moq_screenshare::SoundHandle) -> Self {
+        use holochain_moq_screenshare::SoundState;
+        let (state, error) = match sound.state() {
+            SoundState::Starting => ("starting", None),
+            SoundState::Live => ("live", None),
+            SoundState::Ended { error } => ("ended", error),
+        };
+        Self {
+            state,
+            muted: sound.is_muted(),
+            error,
+        }
+    }
 }
 
 impl ShareView {
@@ -237,6 +271,7 @@ impl ShareView {
             objects_published: stats.as_ref().map(|s| s.objects_published()),
             viewers: stats.as_ref().map(|s| s.session_count()),
             finished,
+            sound: app.share_sound().map(ShareSoundView::from),
             effective_config: None,
         }
     }
@@ -269,6 +304,8 @@ pub struct WatchView {
     pub width: usize,
     pub height: usize,
     pub finished: bool,
+    /// Whether the share is sending sound now, which the page then offers to play.
+    pub sound: bool,
 }
 
 impl WatchView {
@@ -297,6 +334,7 @@ impl WatchView {
             width: progress.map(|p| p.width).unwrap_or(0),
             height: progress.map(|p| p.height).unwrap_or(0),
             finished: app.watch_finished(),
+            sound: false,
         }
     }
 }

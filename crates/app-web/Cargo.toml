@@ -29,6 +29,11 @@ holochain-moq-realtime = { workspace = true }
 holochain-moq-video = { workspace = true }
 holochain-moq-screen-linux = { workspace = true }
 holochain-moq-codec-av1 = { workspace = true }
+# For the still-encoded sound `App::start_watch_encoded_with_sound` hands over: the sink trait, the
+# packet type and its wire format. This crate never decodes it.
+holochain-moq-av-reconnect = { workspace = true }
+holochain-moq-audio-transport = { workspace = true }
+holochain-moq-codec-opus = { workspace = true }
 # For the `ws` feature: `crates/app-web`'s own small binary browser-video WebSocket
 # route (see `src/video_ws.rs`), not a second HTTP framework - axum already carries
 # `tokio-tungstenite` transitively (via other workspace members), this just turns on
@@ -48,6 +53,8 @@ sha2 = { workspace = true }
 getrandom = "0.3"
 
 [dev-dependencies]
+# Test-only: a synthetic tone in place of a microphone.
+holochain-moq-audio = { workspace = true }
 # Test-only: the soak/hardening suites make far more than 8 proofs per minute for one session; they
 # lift the PRODUCTION signer budget through the test-only hook (production limits are unchanged).
 holochain-moq-realtime = { workspace = true, features = ["test-insecure"] }

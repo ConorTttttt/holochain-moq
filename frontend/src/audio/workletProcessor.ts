@@ -13,9 +13,21 @@ export const WORKLET_PROCESSOR_NAME = 'holochain-moq-opus-playout';
 
 export const DEFAULT_PREBUFFER_MS = 50; // 40–60 ms target
 export const DEFAULT_MAX_BUFFER_MS = 160; // 160 ms hard cap
+/** The sound can be played this much later than it arrives, to wait for the picture. */
+export const MAX_PREBUFFER_MS = 400;
 export const SHORT_GAP_MAX_MS = 100; // <= 100 ms -> silence fill
 export const PROLONGED_UNDERRUN_MS = 120; // > 120 ms -> flush & rebuffer near live
 export const DEFAULT_WORKLET_CREDITS = 8; // <= 160 ms in-flight across MessagePort
+
+/** The most PCM to buffer for a prebuffer: always the same margin above it. */
+export function maxBufferMsFor(prebufferMs: number): number {
+  return prebufferMs + DEFAULT_MAX_BUFFER_MS - DEFAULT_PREBUFFER_MS;
+}
+
+/** How many blocks may be in the worklet at once. */
+export function workletCreditsFor(prebufferMs: number, blockMs: number): number {
+  return Math.max(DEFAULT_WORKLET_CREDITS, Math.ceil(maxBufferMsFor(prebufferMs) / blockMs));
+}
 
 export interface PlayoutRingConfig {
   outputSampleRate: number;
@@ -75,6 +87,7 @@ interface QueuedSegment {
  * Pure bounded PCM playout ring implementing exact contract rules:
  * - Prebuffer 40–60 ms (default 50 ms) before audible playout starts
  * - Hard 160 ms maximum buffered PCM (drop-oldest on overflow)
+ * - Both move together when the sound has to wait for the picture (`setPrebuffer`)
  * - Stale/overlapping block discard (`blockEnd <= playoutCursor`)
  * - Short gap / underrun (`<= 100 ms`) filled with zero silence
  * - Large gap (`> 100 ms`) or prolonged underrun (`> 120 ms`) triggers flush + rebuffer
@@ -84,8 +97,8 @@ export class PcmPlayoutRing {
   private readonly outputSampleRate: number;
   private readonly sourceSampleRate: number;
   private readonly channels: number;
-  private readonly prebufferFrames: number;
-  private readonly maxBufferFrames: number;
+  private prebufferFrames: number;
+  private maxBufferFrames: number;
   private readonly shortGapMaxSourceSamples: number;
   private readonly prolongedUnderrunOutputFrames: number;
 
@@ -134,6 +147,22 @@ export class PcmPlayoutRing {
     this.tailSourceSample = null;
     this.consecutiveUnderrunFrames = 0;
     this.lastAnchor = null;
+  }
+
+  /**
+   * Play the sound later or earlier: pause until this much is buffered, or skip the oldest audio
+   * down to it. Nothing else is lost.
+   */
+  setPrebuffer(prebufferMs: number): void {
+    this.prebufferFrames = Math.round((prebufferMs / 1000) * this.outputSampleRate);
+    this.maxBufferFrames = Math.round((maxBufferMsFor(prebufferMs) / 1000) * this.outputSampleRate);
+    this.consecutiveUnderrunFrames = 0;
+    if (this.bufferedFrames < this.prebufferFrames) {
+      this.playing = false;
+      this.lastAnchor = null;
+    } else {
+      this.trimToPrebuffer();
+    }
   }
 
   /**
@@ -230,29 +259,7 @@ export class PcmPlayoutRing {
     // Enforce hard 160 ms max PCM buffer (drop oldest samples on overflow)
     let droppedNow = 0;
     if (this.bufferedFrames > this.maxBufferFrames) {
-      const targetFrames = this.prebufferFrames;
-      let toDrop = this.bufferedFrames - targetFrames;
-      while (toDrop > 0 && this.segments.length > 0) {
-        const head = this.segments[0];
-        const avail = head.channels[0].length - head.readOffset;
-        if (avail <= toDrop) {
-          this.segments.shift();
-          this.bufferedFrames -= avail;
-          droppedNow += avail;
-          toDrop -= avail;
-          this.playoutSourceSample = head.sourceStartSample + head.sourceSamplesPerChannel;
-        } else {
-          const fracDropped = toDrop / head.channels[0].length;
-          head.readOffset += toDrop;
-          this.bufferedFrames -= toDrop;
-          droppedNow += toDrop;
-          this.playoutSourceSample =
-            head.sourceStartSample + head.sourceSamplesPerChannel * (head.readOffset / head.channels[0].length);
-          void fracDropped;
-          toDrop = 0;
-        }
-      }
-      this.overflowDroppedFrames += droppedNow;
+      droppedNow = this.trimToPrebuffer();
     }
 
     if (!this.playing && this.bufferedFrames >= this.prebufferFrames) {
@@ -266,6 +273,30 @@ export class PcmPlayoutRing {
       triggeredRebuffer,
       overflowDroppedFrames: droppedNow,
     };
+  }
+
+  /** Drops the oldest audio down to the prebuffer; returns the dropped frames. */
+  private trimToPrebuffer(): number {
+    let dropped = 0;
+    let toDrop = this.bufferedFrames - this.prebufferFrames;
+    while (toDrop > 0 && this.segments.length > 0) {
+      const head = this.segments[0];
+      const avail = head.channels[0].length - head.readOffset;
+      const take = Math.min(avail, toDrop);
+      this.bufferedFrames -= take;
+      dropped += take;
+      toDrop -= take;
+      if (take === avail) {
+        this.segments.shift();
+        this.playoutSourceSample = head.sourceStartSample + head.sourceSamplesPerChannel;
+      } else {
+        head.readOffset += take;
+        this.playoutSourceSample =
+          head.sourceStartSample + head.sourceSamplesPerChannel * (head.readOffset / head.channels[0].length);
+      }
+    }
+    this.overflowDroppedFrames += dropped;
+    return dropped;
   }
 
   /**
@@ -412,6 +443,19 @@ class HolochainMoqOpusPlayoutProcessor extends AudioWorkletProcessor {
         this.playoutSourceSample = null;
         this.tailSourceSample = null;
         this.consecutiveUnderrunFrames = 0;
+        this.postStopped();
+        return;
+      }
+      if (msg.type === 'prebuffer') {
+        this.prebufferFrames = Math.round((msg.prebufferMs / 1000) * sampleRate);
+        this.maxBufferFrames = Math.round((msg.maxBufferMs / 1000) * sampleRate);
+        this.consecutiveUnderrunFrames = 0;
+        if (this.bufferedFrames < this.prebufferFrames) {
+          this.playing = false;
+          this.postStopped();
+        } else {
+          this.trimToPrebuffer();
+        }
         return;
       }
       if (msg.type === 'pcm' && Array.isArray(msg.channels) && msg.channels.length === this.channels) {
@@ -455,27 +499,7 @@ class HolochainMoqOpusPlayoutProcessor extends AudioWorkletProcessor {
         this.tailSourceSample = blockEnd;
 
         if (this.bufferedFrames > this.maxBufferFrames) {
-          let toDrop = this.bufferedFrames - this.prebufferFrames;
-          let credits = 0;
-          while (toDrop > 0 && this.segments.length > 0) {
-            const head = this.segments[0];
-            const avail = head.channels[0].length - head.readOffset;
-            if (avail <= toDrop) {
-              this.segments.shift();
-              this.bufferedFrames -= avail;
-              this.overflowDroppedFrames += avail;
-              toDrop -= avail;
-              this.playoutSourceSample = head.sourceStartSample + head.sourceSamplesPerChannel;
-              if (!head.synthetic) credits++;
-            } else {
-              head.readOffset += toDrop;
-              this.bufferedFrames -= toDrop;
-              this.overflowDroppedFrames += toDrop;
-              this.playoutSourceSample = head.sourceStartSample + head.sourceSamplesPerChannel * (head.readOffset / head.channels[0].length);
-              toDrop = 0;
-            }
-          }
-          if (credits > 0) this.port.postMessage({ type: 'credit', count: credits });
+          this.trimToPrebuffer();
         }
         if (!this.playing && this.bufferedFrames >= this.prebufferFrames) {
           this.playing = true;
@@ -483,6 +507,45 @@ class HolochainMoqOpusPlayoutProcessor extends AudioWorkletProcessor {
         }
       }
     };
+  }
+
+  trimToPrebuffer() {
+    let toDrop = this.bufferedFrames - this.prebufferFrames;
+    let credits = 0;
+    while (toDrop > 0 && this.segments.length > 0) {
+      const head = this.segments[0];
+      const avail = head.channels[0].length - head.readOffset;
+      const take = Math.min(avail, toDrop);
+      this.bufferedFrames -= take;
+      this.overflowDroppedFrames += take;
+      toDrop -= take;
+      if (take === avail) {
+        this.segments.shift();
+        this.playoutSourceSample = head.sourceStartSample + head.sourceSamplesPerChannel;
+        if (!head.synthetic) credits++;
+      } else {
+        head.readOffset += take;
+        this.playoutSourceSample = head.sourceStartSample + head.sourceSamplesPerChannel * (head.readOffset / head.channels[0].length);
+      }
+    }
+    if (credits > 0) this.port.postMessage({ type: 'credit', count: credits });
+  }
+
+  // Nothing is audible any more: the last anchor must not be extrapolated.
+  postStopped() {
+    this.port.postMessage({
+      type: 'anchor',
+      sourceSamplePos: this.playoutSourceSample || 0,
+      contextFrameIndex: currentFrame,
+      sourceSampleRate: this.sourceSampleRate,
+      outputSampleRate: sampleRate,
+      bufferFillMs: (this.bufferedFrames / sampleRate) * 1000,
+      playing: false,
+      underrunCount: this.underrunCount,
+      rebufferCount: this.rebufferCount,
+      silenceMs: (this.silenceFrames / sampleRate) * 1000,
+      staleBlocksDropped: this.staleBlocksDropped,
+    });
   }
 
   process(_inputs, outputs) {
@@ -529,6 +592,7 @@ class HolochainMoqOpusPlayoutProcessor extends AudioWorkletProcessor {
         this.playing = false;
         this.rebufferCount++;
         this.consecutiveUnderrunFrames = 0;
+        this.postStopped();
       }
     } else {
       this.consecutiveUnderrunFrames = 0;
