@@ -191,6 +191,9 @@ async function runCase(browser, base, media, { videoLate = 0, audioLate = 0, jit
     epoch.writeUInt32BE(1, 1);
     video.send(epoch);
     sound.send(soundConfig(alignmentLate === 0));
+    // Playwright's sockets replace the ones that the recorder reads this from.
+    await page.evaluate(moment => window.qaSound.relate(moment),
+      { rate: RATE, sample: ALIGN_SAMPLE, videoMs: ALIGN_VIDEO_MS });
     await page.waitForFunction(() => window.sound.getState() === 'buffering');
     const videoAt = jittered(videoLate, jitter);
     const soundAt = jittered(audioLate, jitter);
@@ -202,6 +205,7 @@ async function runCase(browser, base, media, { videoLate = 0, audioLate = 0, jit
     const result = await page.evaluate(() => ({
       flashes: window.flashes, paints: window.paints, recording: window.qaSound.take(),
       report: window.sound.getTelemetry(), events: window.qaSound.events,
+      picture: window.qaSound.picture(performance.now() - 3_000, performance.now()),
     }));
     assert.deepEqual(errors, []);
     return result;
@@ -235,7 +239,7 @@ try {
   });
   for (const [name, settings] of Object.entries(cases)) {
     if (only && !name.includes(only)) continue;
-    const { flashes, paints, recording, report, events } = await runCase(browser, base, media, settings);
+    const { flashes, paints, recording, report, events, picture } = await runCase(browser, base, media, settings);
     const settled = recording.startMs + 5_000;
     const ended = recording.startMs + recording.text.length * 1000 / recording.sampleRate - 500;
     const tone = toneReport(recording, HUM_HZ, settled, ended);
@@ -247,7 +251,7 @@ try {
     console.log(`${name}: beeps ${beeps.length}, picture minus sound ${off.map(Math.round).join(' ')} ms, ` +
       `hum ${tone.level.toFixed(3)}, gaps ${tone.gapMs.toFixed(0)} ms in ${tone.checkedMs.toFixed(0)}, ` +
       `${fps.toFixed(1)} fps, longest still ${longestStill.toFixed(0)} ms, ` +
-      `breaks ${report.underrun_count}, page's own offset ${report.av_skew_ms} ms`);
+      `breaks ${report.underrun_count}, page's own offset ${report.av_skew_ms} ms, by positions ${picture.lateMs} ms`);
     console.log(`  ${JSON.stringify(events)}`);
     try {
       assert.ok(beeps.length >= 4, 'too few beeps were heard');

@@ -759,15 +759,23 @@ async function main() {
         });
       // What was heard in the next seconds, after a moment for what is already on its way.
       const listen = async (ms = 5_000) => {
-        await sleep(1_500, undefined, { signal: abort.signal });
-        const from = await page.evaluate(() => {
-          window.qaSound.clear();
-          return performance.now();
-        });
-        await sleep(ms, undefined, { signal: abort.signal });
-        const recording = await page.evaluate(() => window.qaSound.take());
-        assert.ok(recording, 'the page has no audio output');
-        return { from: Math.round(from), ...toneReport(recording, 440, from, from + ms) };
+        for (let attempt = 1; ; attempt++) {
+          await sleep(1_500, undefined, { signal: abort.signal });
+          const from = await page.evaluate(() => {
+            window.qaSound.clear();
+            return performance.now();
+          });
+          await sleep(ms, undefined, { signal: abort.signal });
+          const { recording, picture, moved } = await page.evaluate(([from, to]) => ({
+            recording: window.qaSound.take(),
+            picture: window.qaSound.picture(from, to),
+            moved: window.qaSound.events.some(({ at, what }) => what === 'wait before playing' && at > from - 500),
+          }), [from, from + ms]);
+          assert.ok(recording, 'the page has no audio output');
+          // The page may pause the sound once, to let the picture catch up. That is not a fault.
+          if (moved && attempt < 3) continue;
+          return { from: Math.round(from), ...toneReport(recording, 440, from, from + ms), ...picture };
+        }
       };
       const setMuted = muted => expectStatus(publisher, '/share/sound', 200, { method: 'POST', body: { session_id: id, muted } });
       const heard = ({ level, gapMs, checkedMs }, what) => {
@@ -797,12 +805,17 @@ async function main() {
       evidence.viewerUnmuted = await listen(2_000);
       heard(evidence.viewerUnmuted, 'after the viewer unmuted');
 
+      assert.ok(Math.abs(evidence.viewerUnmuted.lateMs ?? Infinity) <= 100,
+        `the picture is ${evidence.viewerUnmuted.lateMs} ms later than the sound`);
+
       const state = await expectStatus(publisher, '/state', 200);
       assert.equal(state.share?.sound?.state, 'live');
       assert.deepEqual(exceptions, []);
       await page.getByRole('button', { name: 'Leave Stream' }).click();
     } finally {
-      evidence.events = await page.evaluate(() => window.qaSound.events).catch(() => null);
+      Object.assign(evidence, await page.evaluate(() => ({
+        events: window.qaSound.events, lateMsBySecond: window.qaSound.history(),
+      })).catch(() => null));
       writeEvidence('browser-sound.json', JSON.stringify(evidence, null, 2));
       console.log(`Sound: ${JSON.stringify(evidence)}`);
       await context.close();

@@ -63,6 +63,35 @@ export function recordSound() {
     if (message?.type === 'prebuffer') note('wait before playing', { ms: message.prebufferMs });
     return post.call(this, message, ...rest);
   };
+  // How far each painted picture is from the sound heard at that moment, by the media positions and
+  // the relation between them that the page receives, but without the page's own calculation.
+  let heard = null;
+  let relation = null;
+  let offsets = [];
+  const PageSocket = window.WebSocket;
+  window.WebSocket = class extends PageSocket {
+    constructor(...args) {
+      super(...args);
+      this.addEventListener('message', ({ data }) => {
+        if (!(data instanceof ArrayBuffer) || data.byteLength !== 39) return;
+        const view = new DataView(data);
+        if (view.getUint8(0) !== 2 || view.getUint8(1) !== 1) return;
+        window.qaSound.relate({ rate: view.getUint32(14), sample: Number(view.getBigUint64(23)), videoMs: Number(view.getBigUint64(31)) });
+      });
+    }
+  };
+  const drawImage = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
+    if (relation && heard && typeof VideoFrame !== 'undefined' && source instanceof VideoFrame) {
+      const now = performance.now();
+      const { contextTime, performanceTime } = heard.context.getOutputTimestamp();
+      const sinceAnchor = contextTime * 1000 + now - performanceTime - heard.contextFrameIndex * 1000 / heard.outputSampleRate;
+      const soundMs = (heard.sourceSamplePos - relation.sample) * 1000 / relation.rate + sinceAnchor;
+      offsets.push({ at: now, ms: soundMs - (source.timestamp / 1000 - relation.videoMs) });
+      if (offsets.length > 2000) offsets.shift();
+    }
+    return drawImage.call(this, source, ...args);
+  };
   const PageWorkletNode = window.AudioWorkletNode;
   window.AudioWorkletNode = class extends PageWorkletNode {
     constructor(...args) {
@@ -70,6 +99,7 @@ export function recordSound() {
       let last = '';
       this.port.addEventListener('message', ({ data }) => {
         if (data?.type !== 'anchor') return;
+        heard = data.playing ? { ...data, context: this.context } : null;
         const { playing, underrunCount = 0, rebufferCount = 0 } = data;
         const next = JSON.stringify({ playing, underrunCount, rebufferCount });
         if (next !== last) note('player', { ...JSON.parse(next), bufferMs: Math.round(data.bufferFillMs) });
@@ -79,6 +109,22 @@ export function recordSound() {
   };
   window.qaSound = {
     events,
+    /** This sample and this picture belong to one moment. */
+    relate(moment) {
+      relation = moment;
+      note('relation to the picture known');
+    },
+    /** `lateMs` of `picture` for every second so far. */
+    history() {
+      const seconds = [];
+      for (let at = 0; at < performance.now(); at += 1_000) seconds.push(this.picture(at, at + 1_000).lateMs);
+      return seconds;
+    },
+    /** The pictures painted between two page times, and how much later than their sound (median). */
+    picture(fromMs, toMs) {
+      const found = offsets.filter(({ at }) => at >= fromMs && at < toMs).map(({ ms }) => ms).sort((a, b) => a - b);
+      return { fps: found.length * 1000 / (toMs - fromMs), lateMs: found.length ? Math.round(found[found.length >> 1]) : null };
+    },
     /** Forget what was recorded; the recording goes on. */
     clear() { blocks = []; },
     /** The recording since then: samples without a break, and the page time at which the first was heard. */
