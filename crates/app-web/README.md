@@ -83,7 +83,7 @@ only while a Share or Watch is active - see `src/static/app.js`. No WebSocket, n
 | `GET /` `/app.js` `/video.js` `/style.css` | the static frontend (compiled into the binary) |
 | `GET /api/state` | the current `AppStateView` - readiness, identity, and (if active) the live Share or Watch view |
 | `GET /api/sessions` | `App::discover_sessions()`'s result - every session that is joinable *right now* (Stage 14D unchanged) |
-| `POST /api/share` | `{"source": "screen"\|"synthetic", "access": "public"\|"allowed", "allowed_agents": [...]}` - `access` defaults to public; an unknown value is a 400; `allowed_agents` are validated (see "Private sessions"). `"sound": "none"\|"microphone"` defaults to none; see "Sound" |
+| `POST /api/share` | `{"source": "screen"\|"camera"\|"synthetic", "access": "public"\|"allowed", "allowed_agents": [...]}` - `access` defaults to public; an unknown value is a 400; `allowed_agents` are validated (see "Private sessions"). `"sound": "none"\|"microphone"` defaults to none; see "Sound" |
 | `POST /api/share/sound` | `{"session_id": "...", "muted": true\|false}` - mutes or unmutes the running share it names; `409` for any other session or a share without sound |
 | `POST /api/share/stop` | Ends the current broadcast and waits for its drain. Pass `{ "session_id": "…" }` to scope Stop to the displayed broadcast. A repeated Stop returns the resulting state. |
 | `POST /api/watch` | `{"session_id": "..."}` - Stage 14H.5: starts the **decode-free** watch (`App::start_watch_encoded`); see "Browser video" below |
@@ -127,6 +127,15 @@ underlying error - never a Rust backtrace or panic payload.
   server-side (which would risk becoming a second, possibly-stale copy of an
   access-relevant fact) - the browser's own submitted form value is the only place this
   is currently remembered, for display only, never for any authorization decision.
+
+## Camera
+
+`source: "camera"` shares the first camera of this computer instead of the screen (Linux only;
+`GET /api/capabilities` lists `video_sources`). It must deliver a picture before anything is
+announced: without a camera, or with one that another program is using, the request fails and nothing
+is shared. The camera must offer the YUYV format. It picks its nearest picture size and frame rate,
+so `share.effective_config` reports the size it chose; the frame rate there is the one asked for.
+Viewers see the session's source as `Video`.
 
 ## Sound
 
@@ -532,7 +541,7 @@ decode pipeline and every lifecycle rule are unchanged; `/api/state` is still th
 page's live region, then the current view:
 
 * *Home* (neither tab chosen): two plain choices.
-* *Share*: source (Screen first; the moving **test pattern** is present but visibly second), optional
+* *Share*: source (Screen first, then Camera; the moving **test pattern** is present but visibly second), optional
   title, who can watch (Public, or Allowed agents only, with the agent-key guidance). While live it
   shows title, state, source, access, time left, viewers and objects, and **End session for
   everyone**, which is deliberately unlike the viewer's Leave and asks first (an inline confirmation
@@ -569,7 +578,7 @@ WCAG AA by a test that reads the stylesheet's own tokens (text 4.5:1, control bo
 
 **Deliberately not here (needs backend or protocol changes, or would be invented):**
 
-* **No video-file source in the page.** `POST /api/share` accepts `screen` and `synthetic` only; the
+* **No video-file source in the page.** `POST /api/share` accepts `screen`, `camera` and `synthetic`; the
   file source exists in the `screenshare` CLI, not in this API.
 * **Ended, expired and unavailable sessions cannot be listed.** `/api/sessions` returns live sessions
   only, so those states appear only as the *outcome* of a watch. The list also cannot tell whether a

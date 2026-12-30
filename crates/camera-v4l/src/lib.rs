@@ -72,7 +72,7 @@ pub struct CameraInfo {
 /// frames report the size actually delivered.
 #[derive(Debug, Clone)]
 pub struct CameraConfig {
-    /// `/dev/video<N>`; `None` = the first device found.
+    /// `/dev/video<N>`; `None` = the lowest-numbered one that captures video.
     pub device_index: Option<usize>,
     pub width: u32,
     pub height: u32,
@@ -102,7 +102,18 @@ mod unsupported {
         vec![]
     }
     pub struct V4lCameraSource;
+    #[async_trait::async_trait]
+    impl holochain_moq_video::VideoFrameSource for V4lCameraSource {
+        async fn next_frame(
+            &mut self,
+        ) -> Result<Option<holochain_moq_video::RawVideoFrame>, VideoSourceError> {
+            Err(VideoSourceError::Stopped)
+        }
+    }
     impl V4lCameraSource {
+        pub async fn start(cfg: CameraConfig) -> Result<Self, VideoSourceError> {
+            Self::open(cfg)
+        }
         pub fn open(_: CameraConfig) -> Result<Self, VideoSourceError> {
             Err(VideoSourceError::DeviceUnavailable(
                 "the V4L2 backend is Linux-only".into(),
@@ -140,6 +151,19 @@ mod tests {
         assert_eq!((y[0], y[4]), (7, 9));
         assert!(yuyv_to_i420(&data[..10], 4, 2, 12).is_err());
         assert!(yuyv_to_i420(&data, 3, 2, 12).is_err());
+    }
+
+    #[tokio::test]
+    async fn starting_an_absent_camera_is_a_clean_typed_error() {
+        let absent = CameraConfig {
+            device_index: Some(9_999),
+            ..Default::default()
+        };
+        let error = V4lCameraSource::start(absent).await.err().unwrap();
+        assert!(
+            matches!(error, VideoSourceError::DeviceUnavailable(_)),
+            "{error:?}"
+        );
     }
 
     #[test]

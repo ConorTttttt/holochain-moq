@@ -36,6 +36,7 @@ import {
   StreamCapabilitiesView,
   SoundSource,
   StreamProfileId,
+  VideoSource,
 } from '../api/types';
 import type { RealIdentityState } from '../services/activeIdentity';
 import { AppView } from './TopBar';
@@ -133,7 +134,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
 
   // Broadcaster studio form state
   const [shareTitle, setShareTitle] = useState('');
-  const [shareSource, setShareSource] = useState<'screen' | 'synthetic'>('synthetic');
+  const [shareSource, setShareSource] = useState<VideoSource>('synthetic');
   const [shareSound, setShareSound] = useState<SoundSource>('none');
   const [shareAccess, setShareAccess] = useState<'public' | 'allowed'>('public');
   const [allowedAgentsText, setAllowedAgentsText] = useState('');
@@ -1223,12 +1224,18 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                         id="real-share-source"
                         value={shareSource}
                         onChange={(e) =>
-                          setShareSource(e.target.value as 'screen' | 'synthetic')
+                          setShareSource(e.target.value as VideoSource)
                         }
                         className="w-full min-h-[44px] px-3 text-sm bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
                       >
                         <option value="synthetic">Synthetic Test Pattern (AV1)</option>
                         <option value="screen">Linux Screen Capture (AV1)</option>
+                        <option
+                          value="camera"
+                          disabled={!capabilities?.video_sources?.includes('camera')}
+                        >
+                          Linux Camera (AV1)
+                        </option>
                       </select>
                     </div>
                     <div className="space-y-1.5">

@@ -438,6 +438,77 @@ mod publisher_finalisation {
         );
     }
 
+    /// Stands in for a camera whose nearest mode is not the one asked for.
+    struct OwnSize(SyntheticVideoFrameSource);
+
+    // `async_trait` is not a dependency here, so the future is passed through by hand.
+    impl VideoFrameSource for OwnSize {
+        fn next_frame<'life0, 'async_trait>(
+            &'life0 mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Option<holochain_moq_video::RawVideoFrame>,
+                            holochain_moq_video::VideoSourceError,
+                        >,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.next_frame()
+        }
+
+        fn delivered_size(&self) -> Option<(usize, usize)> {
+            Some((64, 48))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_camera_share_is_labelled_as_one_and_reports_the_size_the_camera_chose() {
+        let _certs = SHARE_PORT.lock().await;
+        let handle = publisher().await;
+        let op = handle.lifecycle.begin(OpKind::Share, "test camera share");
+        let camera: Box<dyn VideoFrameSource> = Box::new(OwnSize(
+            SyntheticVideoFrameSource::new(64, 48, 30, u64::MAX).paced(),
+        ));
+        let request = ShareRequest {
+            source: "camera".into(),
+            ..screen_request()
+        };
+        let share = share_inner(
+            handle.clone(),
+            request,
+            op,
+            async { Ok((ShareSource::Camera, camera)) },
+            no_microphone(),
+        )
+        .await
+        .unwrap()
+        .0
+        .share
+        .unwrap();
+        assert_eq!(share.source, Some("camera"));
+        let config = share.effective_config.unwrap();
+        assert_eq!((config.source, config.width, config.height), ("camera", 64, 48));
+        assert_eq!(config.profile, "custom");
+
+        let r = router(handle);
+        let state = json_body(get(&r, "/api/state").await).await;
+        assert_eq!(state["share"]["source"], "camera");
+        assert_eq!(state["share"]["effective_config"]["height"], 48);
+        let sessions = json_body(get(&r, "/api/sessions").await).await;
+        assert_eq!(sessions[0]["source"], json!(StreamKind::Video));
+        assert_eq!(
+            post(&r, "/api/share/stop", json!({})).await.status(),
+            StatusCode::OK
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn encoder_failure_finalises_and_a_racing_stop_reports_the_same_error() {
         let _certs = SHARE_PORT.lock().await;
@@ -6191,6 +6262,12 @@ mod streaming_quality_config {
             json!(["none"])
         };
         assert_eq!(body["sound_sources"], sounds);
+        let videos = if cfg!(target_os = "linux") {
+            json!(["screen", "camera", "synthetic"])
+        } else {
+            json!(["screen", "synthetic"])
+        };
+        assert_eq!(body["video_sources"], videos);
     }
 
     #[tokio::test]

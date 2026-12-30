@@ -34,6 +34,12 @@ pub trait VideoFrameSource: Send {
         0
     }
 
+    /// The picture size this source delivers, when the device decides it rather than the caller
+    /// (a camera picks its nearest mode). `None` by default: the size asked for.
+    fn delivered_size(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// OS process ID of an external capture subprocess (e.g. `gst-launch-1.0`), when this
     /// source delegates capture to one. Purely observational for diagnostics; `None` by default.
     fn subprocess_pid(&self) -> Option<u32> {
