@@ -34,6 +34,7 @@ import {
   SocialFollowLists,
   SocialModerationLists,
   StreamCapabilitiesView,
+  SoundInputChange,
   SoundSource,
   StreamProfileId,
 } from '../api/types';
@@ -50,7 +51,7 @@ import {
 } from './ui/StatusBadge';
 import { StreamCard } from './ui/StreamCard';
 import { VideoPlayerStage } from './ui/VideoPlayerStage';
-import { ShareSoundControl } from './ui/ShareSoundControl';
+import { SHARE_SOUNDS, ShareSoundControl } from './ui/ShareSoundControl';
 import { WatchAudioControls } from './ui/WatchAudioControls';
 import { useWatchAudio } from '../audio/hooks';
 
@@ -390,12 +391,12 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
     }
   };
 
-  const handleSetShareMuted = async (muted: boolean) => {
+  const handleSetShareSound = async (change: SoundInputChange) => {
     const sessionId = appState?.share?.session_id;
     if (!sessionId) return;
     setActionError(null);
     try {
-      setAppState(await client.setShareMuted(sessionId, muted));
+      setAppState(await client.setShareSound(sessionId, change));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     }
@@ -1167,7 +1168,7 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                   {appState.share.sound && !appState.share.finished && (
                     <ShareSoundControl
                       sound={appState.share.sound}
-                      onSetMuted={(muted) => void handleSetShareMuted(muted)}
+                      onChange={(change) => void handleSetShareSound(change)}
                     />
                   )}
                   {appState.share.effective_config && (
@@ -1266,15 +1267,20 @@ export const RealBackendPanel: React.FC<RealBackendPanelProps> = ({
                       className="w-full min-h-[44px] px-3 text-sm bg-[#0A0B0F] border border-white/[0.14] rounded-xl text-white"
                     >
                       <option value="none">No sound</option>
-                      <option
-                        value="microphone"
-                        disabled={!capabilities?.sound_sources?.includes('microphone')}
-                      >
-                        Microphone
-                      </option>
+                      {SHARE_SOUNDS.map(({ id, label }) => (
+                        <option
+                          key={id}
+                          value={id}
+                          disabled={!capabilities?.sound_sources?.includes(id)}
+                        >
+                          {label}
+                        </option>
+                      ))}
                     </select>
                     <p id="real-share-sound-hint" className="text-xs text-slate-400">
-                      Viewers hear nothing unless you choose a sound. You can mute it while sharing.
+                      {SHARE_SOUNDS.find(({ id }) => id === shareSound)?.hint ??
+                        'Viewers hear nothing unless you choose a sound.'}{' '}
+                      You can mute it while sharing.
                     </p>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

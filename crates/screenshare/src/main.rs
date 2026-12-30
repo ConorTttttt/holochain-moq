@@ -11,7 +11,7 @@ use holochain_moq_realtime::{AdmissionIdentity, AdmissionSigner};
 use holochain_moq_screen_linux::{LumaDisplaySink, ScreenConfig, ScreenSource};
 use holochain_moq_screenshare::{
     joinable_sessions, now_ms, share_with_sound, system_clock, watch_with_proof, PlayEnd,
-    ProgressSink, ShareConfig, ShareSound, SoundState,
+    ProgressSink, ShareConfig, ShareSound, SoundInputKind,
 };
 use holochain_moq_video::{SyntheticVideoFrameSource, VideoFrameSource};
 use holochain_moq_video_file::{FileVideoConfig, FileVideoSource};
@@ -56,6 +56,18 @@ enum Sound {
     None,
     /// The microphone (`--microphone` picks one). Needs `arecord`.
     Microphone,
+    /// Everything this computer plays, every app and notification. Needs PulseAudio or PipeWire,
+    /// and `parec`.
+    Computer,
+    /// The microphone and what this computer plays. Use headphones: otherwise the microphone hears
+    /// the computer too.
+    Both,
+}
+
+impl Sound {
+    fn has_microphone(self) -> bool {
+        matches!(self, Self::Microphone | Self::Both)
+    }
 }
 
 #[derive(Subcommand)]
@@ -87,8 +99,8 @@ enum Cmd {
         /// Everyone who can watch the share can hear it. `watch` below does not play sound yet.
         #[arg(long, value_enum, default_value_t = Sound::None)]
         sound: Sound,
-        /// The ALSA capture device for `--sound microphone`, e.g. `plughw:1,0` (default: the
-        /// first one found).
+        /// The ALSA capture device for `--sound microphone` and `both`, e.g. `plughw:1,0`
+        /// (default: the first one found).
         #[arg(long)]
         microphone: Option<String>,
         #[arg(long)]
@@ -157,8 +169,8 @@ async fn main() -> Result<()> {
             if file.is_some() && !matches!(source, Source::File) {
                 anyhow::bail!("--file is only for --source file");
             }
-            if microphone.is_some() && sound != Sound::Microphone {
-                anyhow::bail!("--microphone is only for --sound microphone");
+            if microphone.is_some() && !sound.has_microphone() {
+                anyhow::bail!("--microphone is only for --sound microphone or both");
             }
             // Everything that can be wrong with a file (missing, empty, not a video, no decoder)
             // fails HERE, before a session is created or anything is published.
@@ -212,14 +224,28 @@ async fn main() -> Result<()> {
                         )
                     }
                 };
-            // Likewise a microphone that does not work: the share is never quietly without sound.
-            let sound = match sound {
+            // Likewise a sound that does not work: the share is never quietly without it.
+            let open_sound = async {
+                Ok::<_, anyhow::Error>(match sound {
+                    Sound::None => None,
+                    Sound::Microphone => Some(ShareSound::microphone(microphone).await?),
+                    Sound::Computer => Some(ShareSound::computer().await?),
+                    Sound::Both => Some(ShareSound::both(microphone).await?),
+                })
+            };
+            let sound_name = match sound {
                 Sound::None => None,
-                Sound::Microphone => tokio::select! {
-                    biased;
-                    _ = ctrl_c() => return Ok(()),
-                    result = ShareSound::microphone(microphone) => Some(result?),
-                },
+                Sound::Microphone => Some("microphone"),
+                Sound::Computer => Some("everything this computer plays, notifications included"),
+                Sound::Both => Some(
+                    "microphone, and everything this computer plays, notifications included \
+                     (use headphones, or viewers hear an echo)",
+                ),
+            };
+            let sound = tokio::select! {
+                biased;
+                _ = ctrl_c() => return Ok(()),
+                result = open_sound => result?,
             };
             let sound_handle = sound.as_ref().map(ShareSound::handle);
             let is_file = matches!(source, Source::File);
@@ -263,15 +289,23 @@ async fn main() -> Result<()> {
                 );
                 Some(allowed)
             };
-            if sound.is_some() {
-                println!("sound: microphone");
+            if let Some(name) = sound_name {
+                println!("sound: {name}");
             }
             let sent = share_with_sound(
                 &node, &cfg, advertise, allowed, kind, video, sound, on_live, stop,
             )
             .await?;
-            if let Some(SoundState::Ended { error: Some(e) }) = sound_handle.map(|h| h.state()) {
-                println!("the sound stopped before the end: {e}");
+            if let Some(handle) = sound_handle {
+                for input in handle.inputs() {
+                    if let Some(Some(e)) = input.control.ended() {
+                        let name = match input.kind {
+                            SoundInputKind::Microphone => "microphone",
+                            SoundInputKind::Computer => "computer sound",
+                        };
+                        println!("the {name} stopped before the end: {e}");
+                    }
+                }
             }
             if is_file && !interrupted.load(Ordering::SeqCst) {
                 println!("end of file: the session ended normally after {sent} objects");

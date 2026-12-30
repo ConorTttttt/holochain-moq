@@ -7,6 +7,8 @@
 //! future: microphone backend ─┴─▶ AudioFrameSource ─▶ (encoder crate) ─▶ MediaObject ─▶ MoQ
 //! ```
 //!
+//! [`MixedAudioSource`] is two sources as one.
+//!
 //! # The clock
 //!
 //! `AudioFrame::start_sample` (samples per channel since the stream started) is
@@ -19,9 +21,11 @@
 //! Nothing here knows about codecs, devices, MoQ/QUIC, video or Holochain.
 
 mod frame;
+mod mixer;
 mod synthetic;
 
 pub use frame::{timestamp_us_for, AudioFrame, AudioSourceError};
+pub use mixer::{MixedAudioSource, SourceControl};
 pub use synthetic::{synthetic_sample, SyntheticAudioFrameSource};
 
 use async_trait::async_trait;

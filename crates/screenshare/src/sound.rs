@@ -2,35 +2,36 @@
 //! the same connections, and never able to stop the video.
 //!
 //! ```text
-//! AudioFrameSource -> (silence while muted) -> Opus -> track `screen.audio`
-//! AudioInfo (format, later the sync point)          -> track `screen.audio-info`
+//! microphone, computer sound or both mixed -> mute and volume -> Opus -> track `screen.audio`
+//! AudioInfo (format, later the sync point)                            -> track `screen.audio-info`
 //! ```
 
 use anyhow::Context;
 use async_trait::async_trait;
-use holochain_moq_audio::{AudioFrameSource, AudioSourceError};
+use holochain_moq_audio::{AudioFrameSource, AudioSourceError, MixedAudioSource, SourceControl};
 use holochain_moq_audio_transport::{
     audio_info_track, audio_track, to_media_object, AudioInfo, AudioTransportError, SyncPoint,
 };
 use holochain_moq_codec_opus::AudioEncoder;
-use holochain_moq_mic_alsa::{MicrophoneConfig, MicrophoneSource};
+use holochain_moq_mic_alsa::{
+    ComputerSoundConfig, ComputerSoundSource, MicrophoneConfig, MicrophoneSource,
+};
 use holochain_moq_realtime::{MediaPublication, Publication, TrackHandle, TrackSpec};
 use holochain_moq_video::{RawVideoFrame, VideoFrameSource, VideoSourceError};
 use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 const SAMPLE_RATE: u32 = 48_000;
 /// 20 ms, the usual Opus packet.
 const PACKET_SAMPLES: u32 = 960;
-/// How much a microphone may buffer while the encoder is busy: 320 ms.
-const MICROPHONE_QUEUE: usize = 16;
-/// How long a microphone may take to deliver its first samples.
-const MICROPHONE_START: Duration = Duration::from_secs(5);
+/// How much a device may buffer while the encoder is busy: 320 ms.
+const DEVICE_QUEUE: usize = 16;
+/// How long a device may take to deliver its first samples.
+const DEVICE_START: Duration = Duration::from_secs(5);
+/// For stereo: the sound of a computer is often music.
+const STEREO_BITRATE: i32 = 128_000;
 /// Audio frames to watch both clocks for before relating them: one second of 20 ms frames.
 const SYNC_AFTER: u32 = 50;
 
@@ -42,12 +43,24 @@ pub struct ShareSound {
 }
 
 impl ShareSound {
-    /// `source` must deliver frames of exactly this format, which must be one Opus has.
+    /// Shown as a microphone. `source` must deliver frames of exactly this format, which must be
+    /// one Opus has.
     pub fn new(
         source: Box<dyn AudioFrameSource>,
         sample_rate: u32,
         channels: u16,
         samples_per_channel: u32,
+    ) -> Result<Self, AudioTransportError> {
+        let handle = SoundHandle::new(vec![SoundInput::new(SoundInputKind::Microphone)]);
+        Self::with_handle(source, sample_rate, channels, samples_per_channel, handle)
+    }
+
+    fn with_handle(
+        source: Box<dyn AudioFrameSource>,
+        sample_rate: u32,
+        channels: u16,
+        samples_per_channel: u32,
+        handle: SoundHandle,
     ) -> Result<Self, AudioTransportError> {
         let format = AudioInfo {
             sample_rate,
@@ -59,37 +72,94 @@ impl ShareSound {
         Ok(Self {
             source,
             format,
-            handle: SoundHandle::default(),
+            handle,
         })
+    }
+
+    /// Both in one stereo track, each with its own mute and volume. If one fails, the other goes
+    /// on. Both must deliver 20 ms frames at 48 kHz, in mono or stereo.
+    pub fn mixed(
+        microphone: Box<dyn AudioFrameSource>,
+        computer: Box<dyn AudioFrameSource>,
+    ) -> Result<Self, AudioTransportError> {
+        let inputs = [SoundInputKind::Microphone, SoundInputKind::Computer].map(SoundInput::new);
+        // The microphone sets the pace: a device with a clock of its own never pauses.
+        let mix = MixedAudioSource::new(
+            (microphone, inputs[0].control.clone()),
+            (computer, inputs[1].control.clone()),
+            SAMPLE_RATE,
+        );
+        let handle = SoundHandle::new(inputs.into());
+        Self::with_handle(Box::new(mix), SAMPLE_RATE, 2, PACKET_SAMPLES, handle)
     }
 
     /// Open the microphone (`None`: the first one found) in mono at 48 kHz. Returns once it really
     /// delivers samples, so a missing, busy or forbidden device is an error here and not a silent
     /// share. Needs `arecord`; see `holochain_moq_mic_alsa`.
     pub async fn microphone(device: Option<String>) -> anyhow::Result<Self> {
-        let mut source = MicrophoneSource::open(MicrophoneConfig {
-            device,
-            sample_rate: SAMPLE_RATE,
-            channels: 1,
-            frame_samples: PACKET_SAMPLES as usize,
-            queue_frames: MICROPHONE_QUEUE,
-        })
-        .context("opening the microphone")?;
-        wait_for_sound(&mut source, MICROPHONE_START)
-            .await
-            .context("opening the microphone")?;
-        Ok(Self::new(
-            Box::new(source),
+        let source = open_microphone(device).await?;
+        Ok(Self::new(source, SAMPLE_RATE, 1, PACKET_SAMPLES)?)
+    }
+
+    /// Everything this computer plays, every notification included, in stereo at 48 kHz. Returns
+    /// once it delivers samples, like [`Self::microphone`]. Needs PulseAudio or PipeWire, and
+    /// `parec`.
+    pub async fn computer() -> anyhow::Result<Self> {
+        let source = open_computer_sound().await?;
+        let handle = SoundHandle::new(vec![SoundInput::new(SoundInputKind::Computer)]);
+        Ok(Self::with_handle(
+            source,
             SAMPLE_RATE,
-            1,
+            2,
             PACKET_SAMPLES,
+            handle,
         )?)
+    }
+
+    /// [`Self::microphone`] and [`Self::computer`] at once, see [`Self::mixed`]. Both must work at
+    /// the start. Without headphones the microphone also hears the computer: there is no echo
+    /// removal.
+    pub async fn both(device: Option<String>) -> anyhow::Result<Self> {
+        let (microphone, computer) =
+            tokio::try_join!(open_microphone(device), open_computer_sound())?;
+        Ok(Self::mixed(microphone, computer)?)
     }
 
     /// Controls and observes the sound while it is shared.
     pub fn handle(&self) -> SoundHandle {
         self.handle.clone()
     }
+}
+
+async fn open_microphone(device: Option<String>) -> anyhow::Result<Box<dyn AudioFrameSource>> {
+    const WHAT: &str = "opening the microphone";
+    let mut source = MicrophoneSource::open(MicrophoneConfig {
+        device,
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+        frame_samples: PACKET_SAMPLES as usize,
+        queue_frames: DEVICE_QUEUE,
+    })
+    .context(WHAT)?;
+    wait_for_sound(&mut source, DEVICE_START)
+        .await
+        .context(WHAT)?;
+    Ok(Box::new(source))
+}
+
+async fn open_computer_sound() -> anyhow::Result<Box<dyn AudioFrameSource>> {
+    const WHAT: &str = "opening this computer's sound";
+    let mut source = ComputerSoundSource::open(ComputerSoundConfig {
+        sample_rate: SAMPLE_RATE,
+        channels: 2,
+        frame_samples: PACKET_SAMPLES as usize,
+        queue_frames: DEVICE_QUEUE,
+    })
+    .context(WHAT)?;
+    wait_for_sound(&mut source, DEVICE_START)
+        .await
+        .context(WHAT)?;
+    Ok(Box::new(source))
 }
 
 /// Take the first frame of a source, to prove that it works.
@@ -118,31 +188,63 @@ pub enum SoundState {
     Ended { error: Option<String> },
 }
 
-/// A cheap, cloneable handle on the sound of a share.
-#[derive(Clone)]
-pub struct SoundHandle {
-    muted: Arc<AtomicBool>,
-    state: Arc<Mutex<SoundState>>,
+/// What a share can take sound from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundInputKind {
+    Microphone,
+    /// What the computer plays.
+    Computer,
 }
 
-impl Default for SoundHandle {
-    fn default() -> Self {
+/// One input of the sound of a share.
+#[derive(Debug, Clone)]
+pub struct SoundInput {
+    pub kind: SoundInputKind,
+    /// Its mute and volume, and whether it is over: with two inputs, one can end before the sound.
+    pub control: SourceControl,
+}
+
+impl SoundInput {
+    fn new(kind: SoundInputKind) -> Self {
         Self {
-            muted: Arc::default(),
-            state: Arc::new(Mutex::new(SoundState::Starting)),
+            kind,
+            control: SourceControl::default(),
         }
     }
 }
 
+/// A cheap, cloneable handle on the sound of a share.
+#[derive(Clone)]
+pub struct SoundHandle {
+    inputs: Arc<[SoundInput]>,
+    state: Arc<Mutex<SoundState>>,
+}
+
 impl SoundHandle {
-    /// While muted, silence is sent instead of the source's samples. The source stays open and the
-    /// audio positions go on, so viewers stay in sync. Takes effect with the next frame.
-    pub fn set_muted(&self, muted: bool) {
-        self.muted.store(muted, Ordering::SeqCst);
+    fn new(inputs: Vec<SoundInput>) -> Self {
+        Self {
+            inputs: inputs.into(),
+            state: Arc::new(Mutex::new(SoundState::Starting)),
+        }
     }
 
+    /// The one or two inputs of this sound.
+    pub fn inputs(&self) -> &[SoundInput] {
+        &self.inputs
+    }
+
+    /// Mute or unmute every input. While muted, silence is sent instead of the source's samples.
+    /// The source stays open and the audio positions go on, so viewers stay in sync. Takes effect
+    /// with the next frame.
+    pub fn set_muted(&self, muted: bool) {
+        for input in self.inputs.iter() {
+            input.control.set_muted(muted);
+        }
+    }
+
+    /// Whether every input is muted.
     pub fn is_muted(&self) -> bool {
-        self.muted.load(Ordering::SeqCst)
+        self.inputs.iter().all(|input| input.control.is_muted())
     }
 
     pub fn state(&self) -> SoundState {
@@ -157,6 +259,9 @@ impl SoundHandle {
     fn ended(&self, error: Option<String>) {
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, SoundState::Ended { .. }) {
+            for input in self.inputs.iter() {
+                input.control.end(error.clone());
+            }
             *state = SoundState::Ended { error };
         }
     }
@@ -213,7 +318,11 @@ async fn send(
     video: &VideoClock,
 ) -> Result<(), AudioTransportError> {
     let mut format = sound.format;
-    let mut encoder = AudioEncoder::new(format.opus_config())?;
+    let mut config = format.opus_config();
+    if format.channels == 2 {
+        config = config.with_bitrate(STEREO_BITRATE);
+    }
+    let mut encoder = AudioEncoder::new(config)?;
     info.send(format.encode()?)
         .await
         .map_err(AudioTransportError::Publish)?;
@@ -249,8 +358,9 @@ async fn send(
                 }
             }
         }
-        if sound.handle.is_muted() {
-            frame.samples.fill(0);
+        // Two inputs are controlled where they are mixed.
+        if let [only] = sound.handle.inputs() {
+            only.control.apply(&mut frame.samples);
         }
         let packet = to_media_object(&encoder.encode(&frame)?);
         packets
@@ -407,6 +517,34 @@ mod tests {
         let sync = AudioInfo::decode(&info.messages[1]).unwrap().sync.unwrap();
         assert!(sync.video_timestamp_ms >= 500, "{sync:?}");
         assert!(sync.audio_start_sample >= u64::from(SYNC_AFTER) * 960);
+    }
+
+    #[tokio::test]
+    async fn two_inputs_are_one_track_and_each_has_its_own_state() {
+        let source = |frames| SyntheticAudioFrameSource::new(SAMPLE_RATE, 1, 960, frames);
+        let microphone = source(50).fail_after(2, "unplugged");
+        let mut both = ShareSound::mixed(Box::new(microphone), Box::new(source(8))).unwrap();
+        let handle = both.handle();
+        let kinds: Vec<_> = handle.inputs().iter().map(|input| input.kind).collect();
+        assert_eq!(kinds, [SoundInputKind::Microphone, SoundInputKind::Computer]);
+        handle.inputs()[0].control.set_muted(true);
+        assert!(!handle.is_muted(), "the other one can be heard");
+        handle.set_muted(true);
+        assert!(handle.is_muted());
+
+        let (mut packets, mut info) = (Recorder::default(), Recorder::default());
+        // The computer ends first, then the microphone fails, and with it the sound.
+        send(&mut both, &mut packets, &mut info, &VideoClock::default())
+            .await
+            .unwrap_err();
+        assert_eq!(packets.packets.len(), 2);
+        assert_eq!(AudioInfo::decode(&info.messages[0]).unwrap().channels, 2);
+        let [microphone, computer] = handle.inputs() else {
+            panic!("two inputs");
+        };
+        let why = microphone.control.ended().unwrap().unwrap();
+        assert!(why.contains("unplugged"), "{why}");
+        assert_eq!(computer.control.ended(), Some(None));
     }
 
     #[tokio::test]

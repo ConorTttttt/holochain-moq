@@ -319,9 +319,9 @@ impl HostCapabilities {
                     supports_in_flight: true,
                 },
             ],
-            // The microphone backend uses ALSA.
+            // The backends use ALSA, and PulseAudio or PipeWire.
             sound_sources: if cfg!(target_os = "linux") {
-                vec!["none", "microphone"]
+                vec!["none", "microphone", "computer", "both"]
             } else {
                 vec!["none"]
             },

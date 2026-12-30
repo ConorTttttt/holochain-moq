@@ -83,8 +83,8 @@ only while a Share or Watch is active - see `src/static/app.js`. No WebSocket, n
 | `GET /` `/app.js` `/video.js` `/style.css` | the static frontend (compiled into the binary) |
 | `GET /api/state` | the current `AppStateView` - readiness, identity, and (if active) the live Share or Watch view |
 | `GET /api/sessions` | `App::discover_sessions()`'s result - every session that is joinable *right now* (Stage 14D unchanged) |
-| `POST /api/share` | `{"source": "screen"\|"synthetic", "access": "public"\|"allowed", "allowed_agents": [...]}` - `access` defaults to public; an unknown value is a 400; `allowed_agents` are validated (see "Private sessions"). `"sound": "none"\|"microphone"` defaults to none; see "Sound" |
-| `POST /api/share/sound` | `{"session_id": "...", "muted": true\|false}` - mutes or unmutes the running share it names; `409` for any other session or a share without sound |
+| `POST /api/share` | `{"source": "screen"\|"synthetic", "access": "public"\|"allowed", "allowed_agents": [...]}` - `access` defaults to public; an unknown value is a 400; `allowed_agents` are validated (see "Private sessions"). `"sound": "none"\|"microphone"\|"computer"\|"both"` defaults to none; see "Sound" |
+| `POST /api/share/sound` | `{"session_id": "...", "input": "microphone"\|"computer", "muted": true\|false, "volume": 0-100}` - changes one sound input of the running share it names, or all without `input`; `muted` and `volume` are optional; `409` for any other session or a share without sound |
 | `POST /api/share/stop` | Ends the current broadcast and waits for its drain. Pass `{ "session_id": "…" }` to scope Stop to the displayed broadcast. A repeated Stop returns the resulting state. |
 | `POST /api/watch` | `{"session_id": "..."}` - Stage 14H.5: starts the **decode-free** watch (`App::start_watch_encoded`); see "Browser video" below |
 | `POST /api/watch/{watch_id}/stop` | needs `Authorization: Bearer <watch_token>`; then `request_stop_watch()` and `finish_watch()` - strictly local; never touches the publisher's session (Stage 14G.3 unchanged). Idempotent: repeating it (or a late one for an older watch) replays that watch's result and never touches a newer watch. See "Watch ownership". |
@@ -131,18 +131,21 @@ underlying error - never a Rust backtrace or panic payload.
 ## Sound
 
 ```text
-arecord -> ShareSound (Opus) -> MoqLivePublication, two more tracks -> QUIC/MoQ
+arecord, parec or both mixed -> ShareSound (Opus) -> MoqLivePublication, two more tracks -> QUIC/MoQ
         -> EncodedVideoHalf -> WatchSound -> EncodedAudioQueue (bounded, drop-oldest)
         -> GET /api/watch/audio (WebSocket) -> frontend/src/audio -> AudioDecoder -> AudioWorklet
 ```
 
-* **Sharing.** `sound: "microphone"` opens the first microphone of this computer (Linux only;
+* **Sharing.** `sound: "microphone"` opens the first microphone of this computer, `"computer"`
+  everything it plays, notifications included, and `"both"` mixes the two (Linux only;
   `GET /api/capabilities` lists `sound_sources`). It opens after the screen is chosen and before
   anything is announced: if it does not work, the request fails and nothing is shared. The device
   cannot be chosen over HTTP, because an ALSA device name can also name plugins and files.
 * **While sharing.** `share.sound` in the state is `null` without sound, else
-  `{"state": "starting"|"live"|"ended", "muted": bool, "error": string|null}`. Muted sends silence,
-  so viewers stay in sync. If the microphone stops, the video goes on.
+  `{"state": "starting"|"live"|"ended", "muted": bool, "error": string|null, "inputs": [...]}`.
+  Each input is `{"source": "microphone"|"computer", "muted": bool, "volume": 0-100, "ended": bool,
+  "error": string|null}`. Muted sends silence,
+  so viewers stay in sync. If one input stops, the other goes on; if all do, the video goes on.
 * **Watching.** `watch.sound` says whether the share sends sound now. The page starts silent and
   the viewer turns the sound on, as browsers require. The socket follows
   [the audio contract](../../docs/sprint25/AUDIO-CONTRACT.md).

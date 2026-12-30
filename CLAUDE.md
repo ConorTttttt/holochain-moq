@@ -133,6 +133,7 @@ The realtime layer should remain usable without Holochain.
 * audio sample-clock validation
 * audio timestamp continuity/drift validation
 * physical ALSA microphone capture backend
+* capture of the computer's own sound through PulseAudio or PipeWire (`crates/mic-alsa`), alone or mixed with the microphone into one track (`crates/audio/src/mixer.rs`), not yet checked on a real desktop
 * audio realtime transport over MoQ
 * bounded audio subscriber delivery
 * A/V media timeline primitives
@@ -302,7 +303,8 @@ These are known and should not be accidentally reimplemented as part of unrelate
 * no production capture-device matrix
 * no recording/persistence of media
 * microphone ALSA/xrun loss occurring inside the ALSA device is not independently observable by the current capture backend
-* sound is the microphone only (CLI `share --sound microphone`, or the React frontend); computer sound and both together are not built. Only the React frontend plays it; the application shell and the plain page in `crates/app-web/src/static` are video only
+* no echo removal: with the microphone and the computer's sound together, the sharer needs headphones
+* only the React frontend plays the sound of a share; the application shell and the plain page in `crates/app-web/src/static` are video only
 * no native audio output backend; `crates/playback` has only in-memory sinks for audio
 * no recorded run of the physical camera + microphone A/V tests
 * private sessions hide who is invited, not that the session exists, its title, publisher or addresses; lists published by older versions stay readable
@@ -359,7 +361,7 @@ realtime / MoQ
 
 `crates/audio-transport` is the existing integration point between audio, Opus, and realtime transport.
 
-`crates/mic-alsa` owns physical microphone capture.
+`crates/mic-alsa` owns physical microphone capture and capture of the computer's own sound. The latter must never fall back to an input device.
 
 Do not move codec/device concerns downward into protocol or Holochain layers.
 

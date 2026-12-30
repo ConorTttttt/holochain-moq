@@ -1,6 +1,6 @@
 [package]
 name = "holochain-moq-mic-alsa"
-description = "The one real microphone backend: ALSA capture on Linux, via the `arecord` tool. Implements holochain_moq_audio::AudioFrameSource. Knows nothing about codecs, MoQ or Holochain."
+description = "Sound capture on Linux: the microphone via the `arecord` tool and the computer's own sound via `parec`. Implements holochain_moq_audio::AudioFrameSource. Knows nothing about codecs, MoQ or Holochain."
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true

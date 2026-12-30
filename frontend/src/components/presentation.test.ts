@@ -15,7 +15,7 @@ import { EmptyState } from './ui/EmptyState';
 import { StreamGridSkeleton } from './ui/SkeletonCard';
 import { StreamCard } from './ui/StreamCard';
 import { VideoPlayerStage } from './ui/VideoPlayerStage';
-import { ShareSoundControl } from './ui/ShareSoundControl';
+import { SHARE_SOUNDS, ShareSoundControl } from './ui/ShareSoundControl';
 import { WatchAudioControls } from './ui/WatchAudioControls';
 import { AppShell } from './ui/AppShell';
 import { SettingsView } from './SettingsView';
@@ -302,11 +302,44 @@ test('Sprint 2.5 Convergence — RealBackendPanel preserves Sprint 2 capabilitie
   assert.match(src, /allow_exploratory/);
 });
 
+function shareSoundMarkup(
+  state: 'starting' | 'live' | 'ended',
+  inputs: Array<{ source: 'microphone' | 'computer'; muted?: boolean; error?: string }>
+) {
+  const views = inputs.map(({ source, muted = false, error }) => ({
+    source,
+    muted,
+    volume: 100,
+    ended: state === 'ended' || error !== undefined,
+    error: error ?? null,
+  }));
+  const sound = { state, muted: views.every((v) => v.muted), error: null, inputs: views };
+  return renderToStaticMarkup(React.createElement(ShareSoundControl, { sound, onChange: noop }));
+}
+
+test('ShareSoundControl controls computer sound and microphone separately', () => {
+  const both = shareSoundMarkup('live', [
+    { source: 'microphone', muted: true },
+    { source: 'computer' },
+  ]);
+  assert.match(both, /Microphone muted.*Unmute microphone.*Computer sound live.*Mute computer sound/);
+  assert.match(both, /aria-label="Computer sound volume"/);
+  const one = shareSoundMarkup('live', [
+    { source: 'microphone', error: 'unplugged' },
+    { source: 'computer' },
+  ]);
+  assert.match(one, /Microphone stopped, the rest continues.*unplugged.*Computer sound live/);
+});
+
+test('the sharer is told what computer sound includes, and to use headphones with both', () => {
+  const hint = (id: string) => SHARE_SOUNDS.find((sound) => sound.id === id)?.hint ?? '';
+  assert.match(hint('computer'), /everything this computer plays.*notifications/);
+  assert.match(hint('both'), /everything this computer plays.*notifications.*headphones/);
+});
+
 test('ShareSoundControl says whether the microphone can be heard', () => {
-  const render = (state: 'starting' | 'live' | 'ended', muted: boolean, error: string | null = null) =>
-    renderToStaticMarkup(
-      React.createElement(ShareSoundControl, { sound: { state, muted, error }, onSetMuted: noop })
-    );
+  const render = (state: 'starting' | 'live' | 'ended', muted: boolean, error?: string) =>
+    shareSoundMarkup(state, [{ source: 'microphone', muted, error }]);
   assert.match(render('live', false), /Microphone live.*Mute microphone/);
   assert.match(render('live', true), /Microphone muted.*Unmute microphone/);
   const ended = render('ended', false, 'the device was unplugged');

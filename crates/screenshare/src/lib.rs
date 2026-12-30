@@ -64,7 +64,7 @@ pub use lease::{
 };
 mod sound;
 use sound::{SoundPublisher, TimedVideo, VideoClock};
-pub use sound::{ShareSound, SoundHandle, SoundState};
+pub use sound::{ShareSound, SoundHandle, SoundInput, SoundInputKind, SoundState};
 
 /// Stage 15.4: an observer told, by name, each time a Watch crosses a lifecycle boundary
 /// (`watch.discovery_started`, `watch.session_found`, `watch.connect_started`, ...) with an

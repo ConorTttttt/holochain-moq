@@ -96,15 +96,15 @@ describe('RealBackendClient', () => {
     await client.stopShare(id);
   });
 
-  it('mutes only the share it names', async () => {
+  it('changes the sound only of the share and input it names', async () => {
     const id = '00000000-0000-4000-8000-000000000001';
     const client = new RealBackendClient('http://127.0.0.1:4480', async (input, init) => {
       assert.equal(String(input), 'http://127.0.0.1:4480/api/share/sound');
       assert.equal(init?.method, 'POST');
-      assert.deepEqual(JSON.parse(String(init?.body)), { session_id: id, muted: true });
+      assert.deepEqual(JSON.parse(String(init?.body)), { session_id: id, input: 'computer', volume: 40 });
       return jsonResponse({ state: 'sharing', share: null, watch: null });
     });
-    await client.setShareMuted(id, true);
+    await client.setShareSound(id, { input: 'computer', volume: 40 });
   });
 
   it('derives WebSocket URL from configured baseUrl', () => {
