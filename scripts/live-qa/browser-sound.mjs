@@ -251,7 +251,8 @@ try {
     console.log(`${name}: beeps ${beeps.length}, picture minus sound ${off.map(Math.round).join(' ')} ms, ` +
       `hum ${tone.level.toFixed(3)}, gaps ${tone.gapMs.toFixed(0)} ms in ${tone.checkedMs.toFixed(0)}, ` +
       `${fps.toFixed(1)} fps, longest still ${longestStill.toFixed(0)} ms, ` +
-      `breaks ${report.underrun_count}, page's own offset ${report.av_skew_ms} ms, by positions ${picture.lateMs} ms`);
+      `breaks ${report.underrun_count}, page's own offset ${report.av_skew_ms} ms, by positions ${picture.lateMs} ms, ` +
+      `output latency ${recording.latencyMs.toFixed(0)} ms`);
     console.log(`  ${JSON.stringify(events)}`);
     try {
       assert.ok(beeps.length >= 4, 'too few beeps were heard');

@@ -54,6 +54,8 @@ node scripts/live-qa/browser-sound.mjs 'uneven network'
 
 Firefox needs an audio device for both, for example a PulseAudio server with `module-null-sink`. Chromium does without.
 
+Firefox subtracts the output latency from both times of `getOutputTimestamp()`, so the pair says the sound is heard that much too early. The recorder in `sound-tap.mjs` corrects for that. The player uses only the first time, which is right in Firefox.
+
 Neither script includes the delay of real loudspeakers or a real screen.
 
 

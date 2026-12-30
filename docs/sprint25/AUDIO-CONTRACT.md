@@ -216,9 +216,9 @@ Honest assessment: the current native stack provides independent zero-based cloc
 1. **`audio_master`:** Active **only** when `has_av_alignment == 1`, audio is playing, and `clock_source != "unavailable"`:
    - Maps both streams onto `MediaTimeline::aligned` (`audio_offset_us = 0`, `video_offset_us = floor(align_audio_start_sample * 1e6 / sample_rate) - align_video_timestamp_ms * 1000`).
    - Target alignment window: `±30 ms`.
-   - Early video frame: hold for at most `150 ms`. Up to 6 frames wait at once; each is closed when painted or replaced.
+   - Early video frame: hold for at most `200 ms`. Up to 6 frames wait at once; each is closed when painted or replaced.
    - Late video frame (`> 45 ms` behind audio clock): drop in favour of current frames (`av_video_dropped_late`), but never more than `100 ms` of video in a row, and in the main-thread player only if a newer frame is already waiting to be decoded. The picture never freezes.
-   - Picture out of reach for 30 frames in a row (`> 45 ms` late, or `> 150 ms` early): move the sound by the smallest skew seen, by changing the prebuffer (`50` to `400 ms`). The worklet pauses until that much is buffered, or skips its oldest PCM. Nothing is flushed.
+   - Picture out of reach for 30 frames in a row (`> 45 ms` late, or `> 200 ms` early): move the sound by the smallest skew seen, by changing the prebuffer (`50` to `400 ms`). The worklet pauses until that much is buffered, or skips its oldest PCM. Nothing is flushed.
    - Sustained device-clock drift: bounded resampling correction within `±0.25%` (`[0.9975, 1.0025]`).
    - Epoch change: re-anchor both timelines. A new `0x02` that changes only the alignment pair re-anchors without touching the decoder or any queue; publishers send it about a second after the sound starts.
 2. **`unaligned`:** Active when `has_av_alignment == 0`: audio plays smoothly on its own sample clock, video renders via `LatestFrameSlot`, and `av_skew_ms` is reported as `null` (never fabricated from arrival time).
